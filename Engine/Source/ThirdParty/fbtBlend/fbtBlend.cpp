@@ -48,6 +48,9 @@
 #  pragma GCC diagnostic ignored "-Wunused-parameter"
 #  pragma GCC diagnostic ignored "-Wsign-compare"
 #  pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#  if defined(__clang__)
+#    pragma clang diagnostic ignored "-Wshorten-64-to-32"
+#  endif
 #endif
 
 #define FBTBLEND_IMPLEMENTATION

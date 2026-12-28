@@ -48,9 +48,7 @@
 #include <vector>
 
 #if defined(GE_HAVE_FBTBLEND)
-// fbtBlend.h emits MSVC narrowing warnings (size_t -> int, etc.) that would be
-// promoted to errors under the engine's default /WX. Suppress at the include
-// boundary so this TU stays warnings-clean.
+// Keep the vendored header's narrowing warnings at the include boundary.
 #  if defined(_MSC_VER)
 #    pragma warning(push)
 #    pragma warning(disable: 4244)
@@ -59,10 +57,15 @@
 #    pragma warning(disable: 4309)
 #    pragma warning(disable: 4838)
 #    pragma warning(disable: 4996)
+#  elif defined(__clang__)
+#    pragma clang diagnostic push
+#    pragma clang diagnostic ignored "-Wshorten-64-to-32"
 #  endif
 #  include "fbtBlend.h"
 #  if defined(_MSC_VER)
 #    pragma warning(pop)
+#  elif defined(__clang__)
+#    pragma clang diagnostic pop
 #  endif
 #endif
 
