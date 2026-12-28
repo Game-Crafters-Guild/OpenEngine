@@ -9,8 +9,8 @@ namespace GameEngine::ComponentScanner
 {
 
 // The file-system helpers every scan shares. Paths are UTF-8 text on every platform: the
-// command line's encoding (main converts the Windows wide arguments), never the Windows ANSI
-// code page a std::string path would mean.
+// command line's encoding (main converts the Windows wide arguments), never the code page of
+// the system.
 
 // A path from UTF-8 text.
 std::filesystem::path PathFromUtf8(std::string_view text);
@@ -26,8 +26,10 @@ std::string Utf8(const std::filesystem::path& path);
 // by wasm's POSIX path rules.
 std::filesystem::path FullPath(const std::filesystem::path& path);
 
-// Every file under `dir` whose extension passes `accept`, sorted case-insensitively by path.
-std::vector<std::filesystem::path> ListFiles(const std::filesystem::path& dir, bool (*accept)(const std::string&));
+// Every file under `dir` whose extension passes `accept`, sorted case-insensitively by path. No file is in a folder whose
+// name starts with a dot, or in the folder `skippedFolder`: a path relative to `dir`, in any letter case, empty for none.
+std::vector<std::filesystem::path> ListFiles(const std::filesystem::path& dir, bool (*accept)(const std::string&),
+                                             std::string_view skippedFolder);
 
 // The file's bytes, a UTF-8 byte-order mark dropped; false when it cannot be opened.
 bool ReadText(const std::filesystem::path& path, std::string& outText);

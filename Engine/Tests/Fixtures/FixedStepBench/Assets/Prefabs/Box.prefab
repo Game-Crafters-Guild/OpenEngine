@@ -1,0 +1,13 @@
+[prefab version=1]
+
+[entity id="root"]
+Name.value = "Box"
+MeshRenderer.meshPrimitive = Cube
+MeshRenderer.material = [path="Materials/Default.material"]
+PhysicsBody.motionType = 2
+PhysicsBody.allowSleep = false
+PhysicsCollider.layer = 1
+BoxColliderShape.halfExtents = (0.5, 0.5, 0.5)
+Transform.position = (0, 0, 0)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (0.8, 0.8, 0.8)

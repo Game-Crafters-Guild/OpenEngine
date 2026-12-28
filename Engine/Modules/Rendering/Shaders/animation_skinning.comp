@@ -53,8 +53,6 @@ struct AnimInstance {
     uint clipGPUIndex;
     float time;
     uint atlasOutputOffset;
-    uint runtimeId; // index into RuntimeVisible[] for the visibility gate
-    uint _pad[3];
 };
 
 layout(set = 0, binding = 0, std430) restrict readonly buffer SkeletonHeaders {
@@ -81,21 +79,11 @@ layout(set = 0, binding = 5, std430) restrict GE_STORAGE_WRITEONLY buffer BonePa
     vec4 rows[];
 } BonePaletteAtlas;
 
-// Phase 6-iii: per-runtime visibility flags written by runtime_visibility_aggregate.comp.
-// Non-zero iff any GPUInstance with this runtimeId was visible to any view this frame.
-// When pc.gateEnabled != 0 the skinning compute early-outs for runtimes whose entities
-// are all off-screen, recovering animation/skinning GPU time on crowd scenes.
-layout(set = 0, binding = 6, std430) restrict readonly buffer RuntimeVisibleSSBO {
-    uint runtimeVisible[];
-} RuntimeVisible;
-
 #define GE_BONE_PALETTE_WRITABLE
 #include "Includes/bone_palette.glsl"
 
 layout(push_constant) uniform PushConstants {
     uint instanceCount;
-    uint gateEnabled;        // Phase 6-iii: 1 to enable visibility-gated early-out, 0 to disable
-    uint runtimeVisibleCap;  // Phase 6-iii: capacity of RuntimeVisible[] in element units (bounds-check)
 };
 
 // ---------------------------------------------------------------------------
@@ -188,7 +176,7 @@ vec4 qslerp(vec4 q0, vec4 q1, float t) {
     return w0 * q0 + w1 * q1;
 }
 
-// Cubic Hermite evaluation matching CPU (AnimationSampling.cpp:31).
+// The cubic segment of a key pair: a copy of Math::WeightedKeyBezier (Mathematics/Interpolation.h).
 float evalCubicHermite(float v0, float outTan, float outWt,
                        float v1, float inTan, float inWt,
                        float dt, float alpha) {
@@ -208,12 +196,18 @@ float evalCubicHermite(float v0, float outTan, float outWt,
 // Keyframe sampling
 // ---------------------------------------------------------------------------
 
-// Keyframe layout: 28 floats (7 x vec4) per keyframe.
+// Keyframe layout: kKeyWords words (7 x vec4) per keyframe, as AppendGPUKey (GPUAnimationDataStore) writes them.
 // [0]=time, [1..3]=translation, [4..7]=rotation(xyzw), [8..10]=scale,
-// [11..14]=inTangent, [15..18]=outTangent, [19..22]=inWeight, [23..26]=outWeight, [27]=pad
+// [11..14]=inTangent, [15..18]=outTangent, [19..22]=inWeight, [23..26]=outWeight,
+// [kKeySegmentInterpWord]=the interpolation of the segment that starts at the key (a uint).
+const uint kKeyWords = 28u;
+const uint kKeySegmentInterpWord = 27u;
+const uint kInterpStep = 0u;
+const uint kInterpCubic = 2u;
 
 // Samples one channel into the bone's translation, rotation or scale and
-// marks the bone as moved.
+// marks the bone as moved. k0 is the last key at or before `time`, so at a
+// key's own time the pose is that key. Of two keys at one time, the later shows.
 void sampleChannel(uint clipDataBase, uint channelDescBase, float time,
                    inout vec3 translation, inout vec4 rotation, inout vec3 scale, inout bool moved) {
     uint descBase = channelDescBase; // already points to the 4-uint32 GPUChannelDesc in clipData
@@ -224,32 +218,32 @@ void sampleChannel(uint clipDataBase, uint channelDescBase, float time,
     if (kfCount == 0) return;
 
     uint path   = pathInterp & 3u;       // 0=T, 1=R, 2=S
-    uint interp = (pathInterp >> 2) & 3u; // 0=step, 1=linear, 2=cubic
 
-    // Linear scan for the bracketing keyframes.
+    // Linear scan for the first key after `time`.
     uint kfBase = clipDataBase + kfOffset;
     uint lo = 0, hi = 0;
     for (hi = 0; hi < kfCount; ++hi) {
-        float kTime = readClipFloat(kfBase + hi * 28);
-        if (kTime >= time) break;
+        float kTime = readClipFloat(kfBase + hi * kKeyWords);
+        if (kTime > time) break;
     }
-    if (hi >= kfCount) hi = kfCount - 1;
     lo = (hi == 0) ? 0 : hi - 1;
+    if (hi >= kfCount) hi = kfCount - 1;
 
-    // Read bracketing keyframes.
-    uint k0Base = kfBase + lo * 28;
-    uint k1Base = kfBase + hi * 28;
+    // Read bracketing keyframes. The segment's interpolation is k0's own.
+    uint k0Base = kfBase + lo * kKeyWords;
+    uint k1Base = kfBase + hi * kKeyWords;
     float t0 = readClipFloat(k0Base);
     float t1 = readClipFloat(k1Base);
     float dt = t1 - t0;
     float alpha = (dt > 0.0) ? clamp((time - t0) / dt, 0.0, 1.0) : 0.0;
-    bool useStep = (interp == 0) || (dt <= 0.0);
+    uint interp = clipData.data[k0Base + kKeySegmentInterpWord];
+    bool useStep = (interp == kInterpStep) || (alpha <= 0.0);
 
     if (path == 0) { // Translation
         vec3 v0 = vec3(readClipFloat(k0Base+1), readClipFloat(k0Base+2), readClipFloat(k0Base+3));
         if (useStep) {
             translation = v0;
-        } else if (interp == 2) { // Cubic
+        } else if (interp == kInterpCubic) { // Cubic
             vec3 v1 = vec3(readClipFloat(k1Base+1), readClipFloat(k1Base+2), readClipFloat(k1Base+3));
             translation = vec3(
                 evalCubicHermite(v0.x, readClipFloat(k0Base+15), readClipFloat(k0Base+23), v1.x, readClipFloat(k1Base+11), readClipFloat(k1Base+19), dt, alpha),
@@ -263,8 +257,9 @@ void sampleChannel(uint clipDataBase, uint channelDescBase, float time,
     else if (path == 1) { // Rotation (xyzw)
         vec4 q0 = vec4(readClipFloat(k0Base+4), readClipFloat(k0Base+5), readClipFloat(k0Base+6), readClipFloat(k0Base+7));
         if (useStep) {
-            rotation = q0;
-        } else if (interp == 2) { // Cubic — interpolate components, normalize
+            // A cubic key can be off unit length; the cubic path below normalizes too.
+            rotation = (interp == kInterpCubic) ? normalize(q0) : q0;
+        } else if (interp == kInterpCubic) { // Cubic — interpolate components, normalize
             vec4 q1 = vec4(readClipFloat(k1Base+4), readClipFloat(k1Base+5), readClipFloat(k1Base+6), readClipFloat(k1Base+7));
             rotation = normalize(vec4(
                 evalCubicHermite(q0.x, readClipFloat(k0Base+15), readClipFloat(k0Base+23), q1.x, readClipFloat(k1Base+11), readClipFloat(k1Base+19), dt, alpha),
@@ -280,7 +275,7 @@ void sampleChannel(uint clipDataBase, uint channelDescBase, float time,
         vec3 v0 = vec3(readClipFloat(k0Base+8), readClipFloat(k0Base+9), readClipFloat(k0Base+10));
         if (useStep) {
             scale = v0;
-        } else if (interp == 2) { // Cubic
+        } else if (interp == kInterpCubic) { // Cubic
             vec3 v1 = vec3(readClipFloat(k1Base+8), readClipFloat(k1Base+9), readClipFloat(k1Base+10));
             scale = vec3(
                 evalCubicHermite(v0.x, readClipFloat(k0Base+15), readClipFloat(k0Base+23), v1.x, readClipFloat(k1Base+11), readClipFloat(k1Base+19), dt, alpha),
@@ -332,10 +327,8 @@ void composeLevel(uint levelOffsetsOffset, uint parentsOffset, uint level, uint 
 void main() {
     uint instanceIdx = gl_WorkGroupID.x;
 #if defined(GE_COMPAT_PROFILE)
-    // Over-dispatch and the visibility gate are workgroup-uniform skips, but
-    // the phase barriers below must be reached in control flow WGSL can prove
-    // uniform — so skipped workgroups clamp to a real instance, run every
-    // phase with zero bones/joints, and write nothing.
+    // Keep the barriers uniform for WGSL. Excess workgroups read a valid record
+    // and run the phases with no bones or joints to write.
     bool instanceActive = instanceIdx < instanceCount;
     instanceIdx = min(instanceIdx, max(instanceCount, 1u) - 1u);
 #else
@@ -344,20 +337,6 @@ void main() {
 
     AnimInstance inst = animInstances.instances[instanceIdx];
 
-    // Phase 6-iii: skip skinning when no entity using this runtime is visible
-    // to any view (main camera, thumbnails, shadow cascades). Bounds-check the
-    // runtime id against the buffer capacity so a sparse-id mismatch never
-    // reads OOB. runtimeId == 0 means "unskinned" / "no runtime" — treat as
-    // visible (don't skip) to avoid breaking degenerate inputs.
-    if (gateEnabled != 0u && inst.runtimeId != 0u && inst.runtimeId < runtimeVisibleCap) {
-        if (RuntimeVisible.runtimeVisible[inst.runtimeId] == 0u) {
-#if defined(GE_COMPAT_PROFILE)
-            instanceActive = false;
-#else
-            return;
-#endif
-        }
-    }
     SkeletonHeader skel = skelHeaders.headers[inst.skeletonGPUIndex];
     ClipHeader clip = clipHeaders.headers[inst.clipGPUIndex];
 

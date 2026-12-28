@@ -9,7 +9,9 @@
 #include "ECS/Component/ComponentFieldRegistry.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/ReflectionJson.h"
+#include "Editor/Entities/EntityDisplayName.h"
 #include "Types/FormatNumber.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include "UI/Controls/FloatField.h"
 
@@ -73,7 +75,7 @@ std::string FormatReference(const std::string& value)
         AssetMetadata metadata;
         if (assets && assets->GetRegistry().TryGetAssetMetadata(guid, metadata))
         {
-            const std::string name = metadata.Name.empty() ? metadata.Path.stem().string() : metadata.Name;
+            const std::string name = metadata.Name.empty() ? metadata.Path.OnDisk().stem().string() : metadata.Name;
             if (!name.empty())
                 return Json(name).dump(-1, ' ', false, Json::error_handler_t::replace);
         }
@@ -290,7 +292,7 @@ FieldChanges CompareComponent(ECS::ComponentTypeId typeId, std::span<const std::
     }
     if (before.empty() != after.empty())
     {
-        const std::string label = IdentifierToWords(UnqualifiedName(ECS::ComponentFieldRegistry::GetCanonicalName(typeId)));
+        const std::string label = ComponentTypeAsWords(typeId);
         AppendChange(changes, label.empty() ? "Component" : label,
             before.empty() ? "absent" : "present", after.empty() ? "absent" : "present");
         return changes;
@@ -347,6 +349,8 @@ FieldChanges CompareComponent(ECS::ComponentTypeId typeId, std::span<const std::
 FieldChanges CompareMaterial(std::span<const std::uint8_t> before, std::span<const std::uint8_t> after,
                              const std::filesystem::path& path)
 {
+    // A texture that one file names by its path only and the other by GUID and path is one texture on both sides.
+    const AssetManager::ScopedThreadAssetManager assets(EngineCore::GetInstance().TryGetAssetManager());
     MaterialAsset oldMaterial(GUID::Null(), path);
     MaterialAsset newMaterial(GUID::Null(), path);
     if (!oldMaterial.LoadFromData(std::vector<std::uint8_t>(before.begin(), before.end())) ||
@@ -421,5 +425,14 @@ std::string HistoryValueFormatter::ObjectList(std::span<const std::string> names
     if (names.size() == 1)
         return names.front();
     return std::format("{} and {} more", names.front(), names.size() - 1);
+}
+
+std::string HistoryValueFormatter::FileNames(std::span<const std::filesystem::path> paths)
+{
+    std::vector<std::string> names;
+    names.reserve(paths.size());
+    for (const std::filesystem::path& path : paths)
+        names.push_back(PathToUtf8(path.filename()));
+    return ObjectList(names);
 }
 } // namespace GameEngine::Editor

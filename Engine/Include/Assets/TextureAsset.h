@@ -9,14 +9,21 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine {
 
+namespace Image
+{
+enum class DecodeChannels : uint8_t;
+}
+class AssetManager;
 class AssetRegistry;
 class ByteBuffer;
 struct AssetLoadState;
 struct AssetLoadStep;
+struct EmbeddedTextureLoad;
 
 /**
  * @brief Texture format types
@@ -114,6 +121,16 @@ enum class TextureColorSpace : uint8 {
 // Shared extension default used before per-asset metadata overrides it.
 TextureColorSpace GuessTextureColorSpace(const std::string& extensionLower);
 
+/// Returns the format name when `extension` (dotted, e.g. ".dds") is a texture
+/// format that the engine does not decode, or an empty view otherwise.
+[[nodiscard]] std::string_view FindUnsupportedTextureExtensionFormat(std::string_view extension);
+
+/// Formats the refusal message for a texture format that the engine does not decode.
+/// Uses `assetName` when non-empty, otherwise `assetPath`'s file stem.
+[[nodiscard]] std::string FormatUnsupportedTextureMessage(std::string_view assetName,
+                                                          const std::filesystem::path& assetPath,
+                                                          std::string_view formatName);
+
 // Parse a color-space meta string. Returns true and sets `out` for an explicit
 // "srgb"/"linear"; returns false for "auto"/empty/unrecognized (caller keeps the guess).
 bool ParseTextureColorSpaceMeta(const std::string& value, TextureColorSpace& out);
@@ -203,6 +220,11 @@ public:
     static AssetLoadStep NextLoadStep(const AssetMetadata& metadata, AssetLoadState& state,
                                       const AssetRegistry& registry);
 
+    /** The next batch of reads of an embedded image's load (AssetManager::LoadEmbeddedTexture): the artifacts of its
+     * cook plan. The decode (LoadEmbeddedSource) gets them and the plan. */
+    static AssetLoadStep NextEmbeddedLoadStep(const EmbeddedTextureLoad& load, AssetLoadState& state,
+                                              const AssetRegistry& registry);
+
     /**
      * @brief Load texture from file
      */
@@ -214,15 +236,29 @@ public:
     bool LoadFromData(std::span<const uint8> data) override;
 
     /**
+     * @brief Load an image embedded in a model file from `bytes`, the encoded image, through the import cook, as
+     * a source file loads. Only in the decode of AssetManager::LoadEmbeddedTexture, whose steps resolved the cook
+     * plan. This texture's GUID keys the artifact, and its path names the image in messages. A failure logs one
+     * error.
+     */
+    bool LoadEmbeddedSource(std::span<const uint8> bytes);
+
+    /**
      * @brief Unload texture from memory
      */
     void Unload() override;
+
+    /// The bytes of the pixels in memory, the variance companion's included. 0 after the pixels are released.
+    size_t GetMemoryUsage() const override;
 
     /**
      * @brief Textures hot-reload through the async pipeline: decode on a
      * worker, adopt the decoded payload in place on the main thread.
      */
     bool SupportsAsyncReload() const override { return true; }
+
+    /** The file name of the cooked artifact, whose name holds the hashes of the source and of the cook settings. */
+    String GetPayloadName() const override { return m_CookArtifactName; }
 
     /**
      * @brief Get texture width
@@ -365,19 +401,9 @@ private:
 
     /**
      * @brief Loads the source image file's bytes through the cook, or decodes them with
-     * the Image module (the file's own channels; float for .hdr).
+     * the Image module (`ldrChannels` of an 8-bit image; float with the file's own channels for .hdr).
      */
-    bool DecodeSourceBytes(std::span<const uint8> data);
-
-    /**
-     * @brief Load DDS texture
-     */
-    bool LoadDDS();
-
-    /**
-     * @brief Load DDS texture from memory data
-     */
-    bool LoadDDSFromData(std::span<const uint8> data);
+    bool DecodeSourceBytes(std::span<const uint8> data, Image::DecodeChannels ldrChannels);
 
 #if defined(GE_HAVE_KTX)
     /**
@@ -439,6 +465,8 @@ private:
 	    uint64 m_DataSize;
 	    bool m_HasMipmaps;
 	    bool m_SwizzleBaked = false;
+    // The cooked artifact that the payload came from; empty for a payload that no cook made.
+    String m_CookArtifactName;
 	    uint32 m_MipmapLevels;
 	    std::vector<TextureMipDesc> m_MipChain;
 	    std::unique_ptr<TextureAsset> m_NormalVarianceCompanion;

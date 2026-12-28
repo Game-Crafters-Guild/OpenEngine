@@ -38,6 +38,18 @@ inline bool HasTerrainHandle(const Components::Terrain& terrain)
            terrain.TiledTerrainGeneration != 0;
 }
 
+// Gives `terrain` what extraction keeps for the terrain `owner`: its handles and its draw order. A terrain with the
+// handles of another one draws and frees that one's ground. A default `owner` leaves none, and extraction then provisions
+// the terrain.
+inline void TakeTerrainRuntimeState(Components::Terrain& terrain, const Components::Terrain& owner)
+{
+    terrain.TerrainDataHandle = owner.TerrainDataHandle;
+    terrain.TerrainDataGeneration = owner.TerrainDataGeneration;
+    terrain.TiledTerrainHandle = owner.TiledTerrainHandle;
+    terrain.TiledTerrainGeneration = owner.TiledTerrainGeneration;
+    terrain.DrawOrderFrame = owner.DrawOrderFrame;
+}
+
 // Terrains the world considers live, counted with the SAME filter the extraction system applies:
 // the query engine's own exclusion of disabled entities and switched-off terrains. A terrain
 // extraction never visits must not be counted, or one hierarchy disable fabricates a render
@@ -78,6 +90,33 @@ inline ECS::EntityHandle FindDrawnTerrain(ECS::World& world)
             }
         });
     return drawn;
+}
+
+// The planet of a world, and how many enabled spherical terrains it has.
+struct ActivePlanet
+{
+    ECS::EntityHandle Entity{}; // Invalid when Count is 0.
+    uint32 Count = 0;
+};
+
+// The active planet: the enabled spherical terrain with the smallest DrawOrderKey, as only one terrain draws. The
+// planet's page bodies, the wind and a sky with no camera read this one.
+inline ActivePlanet FindActivePlanet(ECS::World& world)
+{
+    ActivePlanet planet;
+    uint64 planetKey = 0;
+    world.Query<ECS::Read<Components::Terrain>>().Each(
+        [&planet, &planetKey](ECS::EntityHandle entity, const Components::Terrain& terrain) {
+            if (terrain.Domain != Components::TerrainDomain::Spherical)
+                return;
+            ++planet.Count;
+            const uint64 key = DrawOrderKey(terrain, entity);
+            if (planet.Entity.IsValid() && key >= planetKey)
+                return;
+            planet.Entity = entity;
+            planetKey = key;
+        });
+    return planet;
 }
 
 // liveCount counts terrain components carrying a terrain handle; publishedCount counts

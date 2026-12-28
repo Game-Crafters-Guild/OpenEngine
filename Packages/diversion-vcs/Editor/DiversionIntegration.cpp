@@ -1,31 +1,32 @@
 #include "DiversionIntegration.h"
 #include "DiversionCommandExecutor.h"
+#include "VCSIntegration/VCSCommandExecutor.h"
+#include "VCSIntegration/VCSOperationHelpers.h"
 #include "VCSIntegration/VCSPathKey.h"
 #include "Platform/HttpClient.h"
 #include "Logger/Logger.h"
-#include "Platform/Thread.h"
-#include "Platform/Shell.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
 #include <nlohmann/json.hpp>
 
 #include <filesystem>
 #include <fstream>
-#include <thread>
 #include <chrono>
 #include <sstream>
 #include <algorithm>
 #include <cstdlib>
+#include <unordered_map>
 #include <vector>
 #include <atomic>
-
-#ifndef _WIN32
-#include <unistd.h>
-#endif
 
 namespace GameEngine
 {
 namespace
 {
+// The line-end bytes at the end of a line of dv output.
+constexpr std::string_view kLineEndBytes = "\r\n";
+
 // The environment variable the dv CLI reads its integration token from.
 constexpr const char* kCliTokenVariable = "DIVERSION_REFRESH_TOKEN";
 } // namespace
@@ -36,7 +37,7 @@ DiversionIntegration& DiversionIntegration::GetInstance()
     return instance;
 }
 
-bool DiversionIntegration::Initialize(const std::filesystem::path& projectRoot, 
+bool DiversionIntegration::Initialize(const std::filesystem::path& projectRoot, VCSStatusPollHost& statusPolls,
                                        const std::filesystem::path& dvExecutable)
 {
     if (m_IsRepository)
@@ -65,7 +66,7 @@ bool DiversionIntegration::Initialize(const std::filesystem::path& projectRoot,
             return false;
         }
 
-        Logger::Log::Info("Diversion: Found executable at: {}", m_DiversionExecutable.string());
+        Logger::Log::Info("Diversion: Found executable at: {}", PathToUtf8(m_DiversionExecutable));
         m_IsAvailable = true;
 
         // Detect Diversion repository
@@ -76,26 +77,13 @@ bool DiversionIntegration::Initialize(const std::filesystem::path& projectRoot,
         }
 
         m_IsRepository = true;
-        Logger::Log::Info("Diversion integration initialized. Repository: {}", m_RepositoryRoot.string());
+        Logger::Log::Info("Diversion integration initialized. Repository: {}", PathToUtf8(m_RepositoryRoot));
 
         // Try to fetch repo and workspace IDs from CLI
         FetchRepoAndWorkspaceIds();
-        
-        // Try to exchange refresh token for access token if we have one
-        {
-            std::lock_guard<std::mutex> tokenLock(m_TokenMutex);
-            if (!m_RefreshToken.empty())
-            {
-                // Exchange in background (non-blocking)
-                std::thread([this]() {
-                    GameEngine::Platform::SetCurrentThreadName("Diversion Auth");
-                    ExchangeRefreshTokenForAccessToken();
-                }).detach();
-            }
-        }
 
         // Start status tracking (non-blocking): one poll at once, then one per interval.
-        m_StatusPoller.Start("Diversion Status", [this] { PollStatus(); });
+        m_StatusPoller.Start(statusPolls, "Diversion Status", [this] { PollStatus(); });
 
         return true;
     }
@@ -117,8 +105,8 @@ bool DiversionIntegration::Initialize(const std::filesystem::path& projectRoot,
 
 void DiversionIntegration::Shutdown()
 {
-    // The poll thread is joined before the callback is cleared, so no poll
-    // calls into a listener after Shutdown returns.
+    // Stop waits for a running poll before the callback is cleared, so no
+    // poll calls into a listener after Shutdown returns.
     m_IsRepository = false;
     m_StatusPoller.Stop();
     m_StatusChangedCallback = nullptr;
@@ -138,7 +126,7 @@ void DiversionIntegration::Shutdown()
         {
             m_StatusCache.clear();
         }
-        // If we can't get the lock, the thread will exit soon and clear it's fine to skip
+        // Stop waited for the running poll; a reader that still holds the lock is fine to skip
     }
 }
 
@@ -239,7 +227,9 @@ bool DiversionIntegration::FetchRepoAndWorkspaceIds()
         m_DiversionExecutable,
         m_RepositoryRoot,
         args,
-        true);
+        true,
+        {},
+        VCSCommandExecutor::kDefaultStatusTimeout);
 
     if (!result.success)
     {
@@ -249,7 +239,9 @@ bool DiversionIntegration::FetchRepoAndWorkspaceIds()
             m_DiversionExecutable,
             m_RepositoryRoot,
             args,
-            true);
+            true,
+            {},
+            VCSCommandExecutor::kDefaultStatusTimeout);
             
         if (!result.success)
         {
@@ -341,7 +333,7 @@ VCSFileStatus DiversionIntegration::GetFileStatus(const std::filesystem::path& f
 
     std::lock_guard<std::mutex> lock(m_StatusCacheMutex);
     
-    std::string key = relPath.generic_string();
+    std::string key = PathToUtf8(relPath);
     std::replace(key.begin(), key.end(), '\\', '/');
 
     // No logging here: cache hits run per visible Assets-panel cell, and the
@@ -391,8 +383,8 @@ VCSFileStatus DiversionIntegration::GetFileStatus(const std::filesystem::path& f
     }
 
     // Cache miss but can authenticate - return Clean (not Unversioned)
-    // The background thread will update via API and only mark as Unversioned if API confirms it
-    Logger::Log::Debug("Diversion GetFileStatus: Cache miss for '{}', returning Clean (will be updated by background thread via API)", key);
+    // A status poll fills the cache; a path that the last poll did not list misses it and reads Clean
+    Logger::Log::Debug("Diversion GetFileStatus: Cache miss for '{}', returning Clean (a status poll updates it)", key);
     return VCSFileStatus::Clean;
 }
 
@@ -404,22 +396,11 @@ bool DiversionIntegration::Add(const std::filesystem::path& filePath)
     }
 
     std::filesystem::path relPath;
-    try
-    {
-        std::error_code ec;
-        relPath = std::filesystem::relative(filePath, m_RepositoryRoot, ec);
-        if (ec)
-        {
-            return false;
-        }
-    }
-    catch (...)
-    {
+    if (!VCS::TryGetPathForAction("Diversion", "add", filePath, m_RepositoryRoot, relPath))
         return false;
-    }
 
     // Diversion uses 'dv add' command
-    std::vector<std::string> args = {"add", relPath.string()};
+    std::vector<std::string> args = {"add", VCS::PathArgument(PathToNativeUtf8(relPath), VCS::PathArgumentForm::NoEndOfOptions)};
     auto result = DiversionCommandExecutor::Execute(
         m_DiversionExecutable,
         m_RepositoryRoot,
@@ -442,22 +423,11 @@ bool DiversionIntegration::Remove(const std::filesystem::path& filePath)
     }
 
     std::filesystem::path relPath;
-    try
-    {
-        std::error_code ec;
-        relPath = std::filesystem::relative(filePath, m_RepositoryRoot, ec);
-        if (ec)
-        {
-            return false;
-        }
-    }
-    catch (...)
-    {
+    if (!VCS::TryGetPathForAction("Diversion", "remove", filePath, m_RepositoryRoot, relPath))
         return false;
-    }
 
     // Diversion uses 'dv rm' command
-    std::vector<std::string> args = {"rm", relPath.string()};
+    std::vector<std::string> args = {"rm", VCS::PathArgument(PathToNativeUtf8(relPath), VCS::PathArgumentForm::NoEndOfOptions)};
     auto result = DiversionCommandExecutor::Execute(
         m_DiversionExecutable,
         m_RepositoryRoot,
@@ -479,11 +449,15 @@ bool DiversionIntegration::Move(const std::filesystem::path& oldPath, const std:
         return false;
     }
 
-    std::filesystem::path relOldPath = std::filesystem::relative(oldPath, m_RepositoryRoot);
-    std::filesystem::path relNewPath = std::filesystem::relative(newPath, m_RepositoryRoot);
+    std::filesystem::path relOldPath;
+    std::filesystem::path relNewPath;
+    if (!VCS::TryGetPathForAction("Diversion", "move", oldPath, m_RepositoryRoot, relOldPath) ||
+        !VCS::TryGetPathForAction("Diversion", "move", newPath, m_RepositoryRoot, relNewPath))
+        return false;
 
     // Diversion uses 'dv mv' command
-    std::vector<std::string> args = {"mv", relOldPath.string(), relNewPath.string()};
+    std::vector<std::string> args = {"mv", VCS::PathArgument(PathToNativeUtf8(relOldPath), VCS::PathArgumentForm::NoEndOfOptions),
+                                     VCS::PathArgument(PathToNativeUtf8(relNewPath), VCS::PathArgumentForm::NoEndOfOptions)};
     auto result = DiversionCommandExecutor::Execute(
         m_DiversionExecutable,
         m_RepositoryRoot,
@@ -522,27 +496,30 @@ bool DiversionIntegration::Commit(const std::string& message)
     return result.success;
 }
 
-bool DiversionIntegration::Update()
+VCSOperationResult DiversionIntegration::Update(const std::atomic<bool>& cancelFlag)
 {
     if (!m_IsRepository)
-    {
-        return false;
-    }
+        return {};
 
-    // Diversion uses 'dv sync' command to sync with remote
-    std::vector<std::string> args = {"sync"};
-    auto result = DiversionCommandExecutor::Execute(
-        m_DiversionExecutable,
-        m_RepositoryRoot,
-        args,
-        true);
+    return VCS::RunRemoteCommand(
+        cancelFlag,
+        [this]() {
+            // Diversion uses 'dv sync' command to sync with remote
+            std::vector<std::string> args = {"sync"};
+            auto result = DiversionCommandExecutor::Execute(
+                m_DiversionExecutable,
+                m_RepositoryRoot,
+                args,
+                true,
+                {},
+                std::chrono::milliseconds(0));
 
-    if (result.success)
-    {
-        RefreshStatus();
-    }
+            if (result.success)
+                RefreshStatus();
 
-    return result.success;
+            return result.success;
+        },
+        "Diversion: Sync");
 }
 
 bool DiversionIntegration::Revert(const std::filesystem::path& filePath)
@@ -553,22 +530,11 @@ bool DiversionIntegration::Revert(const std::filesystem::path& filePath)
     }
 
     std::filesystem::path relPath;
-    try
-    {
-        std::error_code ec;
-        relPath = std::filesystem::relative(filePath, m_RepositoryRoot, ec);
-        if (ec)
-        {
-            return false;
-        }
-    }
-    catch (...)
-    {
+    if (!VCS::TryGetPathForAction("Diversion", "revert", filePath, m_RepositoryRoot, relPath))
         return false;
-    }
 
     // Normalize path separators for Diversion
-    std::string normalizedPath = relPath.generic_string();
+    std::string normalizedPath = PathToUtf8(relPath);
     std::replace(normalizedPath.begin(), normalizedPath.end(), '\\', '/');
     if (!normalizedPath.empty() && normalizedPath.front() == '/')
     {
@@ -579,7 +545,7 @@ bool DiversionIntegration::Revert(const std::filesystem::path& filePath)
     auto result = DiversionCommandExecutor::Execute(
         m_DiversionExecutable,
         m_RepositoryRoot,
-        {"reset", normalizedPath},
+        {"reset", VCS::PathArgument(normalizedPath, VCS::PathArgumentForm::NoEndOfOptions)},
         true,
         CliTokenEnvironment());
 
@@ -614,7 +580,7 @@ void DiversionIntegration::RefreshStatus(const std::filesystem::path& path)
         {
             // Remove specific path from cache
             std::filesystem::path relPath = std::filesystem::relative(path, m_RepositoryRoot);
-            std::string key = relPath.generic_string();
+            std::string key = PathToUtf8(relPath);
             std::replace(key.begin(), key.end(), '\\', '/');
             m_StatusCache.erase(key);
         }
@@ -647,35 +613,13 @@ void DiversionIntegration::SetStatusChangedCallback(StatusChangedCallback callba
 
 void DiversionIntegration::TriggerStatusUpdate()
 {
-    // Clear cache and trigger immediate update
+    // Clear the cache and wake the poller: the next status poll fills the cache
+    // and calls the callback again.
     RefreshStatus();
-    
-    // Trigger status update in background (non-blocking)
-    // This will populate the cache and trigger the callback
-    if (m_IsRepository && !m_StatusPoller.IsStopping())
-    {
-        // Trigger callback immediately to refresh UI
-        // The background thread will update the cache asynchronously
-        if (m_StatusChangedCallback)
-        {
-            m_StatusChangedCallback();
-        }
-        
-        // Also trigger an immediate cache update if we have a valid token
-        // Do this in a separate thread to avoid blocking
-        std::thread([this]() {
-            GameEngine::Platform::SetCurrentThreadName("Diversion Cache");
-            if (!m_StatusPoller.IsStopping() && m_IsRepository)
-            {
-                UpdateStatusCache();
-                // Trigger callback again after cache is updated
-                if (m_StatusChangedCallback)
-                {
-                    m_StatusChangedCallback();
-                }
-            }
-        }).detach();
-    }
+
+    // Refresh the UI at once from the cleared cache.
+    if (m_IsRepository && !m_StatusPoller.IsStopping() && m_StatusChangedCallback)
+        m_StatusChangedCallback();
 }
 
 VCSCommandExecutor::Environment DiversionIntegration::CliTokenEnvironment() const
@@ -870,22 +814,13 @@ std::vector<VCSLogEntry> DiversionIntegration::GetLog(
     // Diversion log command
     std::vector<std::string> args = {"log", "--limit", std::to_string(maxEntries)};
 
+    // An empty path asks for the log of the whole workspace; a refused path has no log.
     if (!filePath.empty())
     {
         std::filesystem::path relPath;
-        try
-        {
-            std::error_code ec;
-            relPath = std::filesystem::relative(filePath, m_RepositoryRoot, ec);
-            if (!ec)
-            {
-                args.push_back(relPath.string());
-            }
-        }
-        catch (...)
-        {
-            // Ignore errors
-        }
+        if (!VCS::TryGetPathForAction("Diversion", "read the log of", filePath, m_RepositoryRoot, relPath))
+            return entries;
+        args.push_back(VCS::PathArgument(PathToNativeUtf8(relPath), VCS::PathArgumentForm::NoEndOfOptions));
     }
 
     auto result = DiversionCommandExecutor::Execute(
@@ -943,6 +878,33 @@ std::vector<VCSLogEntry> DiversionIntegration::GetLog(
     return entries;
 }
 
+std::optional<std::string> DiversionIntegration::ReadBaseContent(const std::filesystem::path& filePath) const
+{
+    if (!m_IsRepository)
+        return {};
+
+    const VCS::RepositoryPath resolved = VCS::ResolveRepositoryPath(filePath, m_RepositoryRoot);
+    if (resolved.Refusal != VCS::RepositoryPathRefusal::None)
+        return {};
+    const std::filesystem::path& relPath = resolved.Relative;
+
+    std::string normalizedPath = PathToUtf8(relPath);
+    std::replace(normalizedPath.begin(), normalizedPath.end(), '\\', '/');
+    if (!normalizedPath.empty() && normalizedPath.front() == '/')
+        normalizedPath = normalizedPath.substr(1);
+
+    auto result = DiversionCommandExecutor::Execute(
+        m_DiversionExecutable, m_RepositoryRoot,
+        {"cat", VCS::PathArgument(normalizedPath, VCS::PathArgumentForm::NoEndOfOptions)}, true);
+    if (!result.success)
+    {
+        if (result.stopReason != VCSCommandExecutor::StopReason::Cancelled)
+            Logger::Log::Warning("Diversion: cat failed for {}", normalizedPath);
+        return {};
+    }
+    return result.output;
+}
+
 void DiversionIntegration::PollStatus()
 {
     if (!m_IsRepository)
@@ -961,7 +923,8 @@ bool DiversionIntegration::UpdateStatusCacheFromCli()
     // key (dvk_...) is not an OAuth refresh-token grant and can never satisfy
     // the REST path's token exchange.
     const DiversionCommandExecutor::Result execResult = DiversionCommandExecutor::Execute(
-        m_DiversionExecutable, m_RepositoryRoot, {"diff", "--name-status"}, true);
+        m_DiversionExecutable, m_RepositoryRoot, {"diff", "--name-status"}, true, {},
+        VCSCommandExecutor::kDefaultStatusTimeout);
     if (!execResult.success)
         return false;
 
@@ -975,20 +938,18 @@ bool DiversionIntegration::UpdateStatusCacheFromCli()
         return false;
     }
 
-    std::unordered_map<std::string, VCSFileStatus> fresh;
+    FastHashMap<std::string, VCSFileStatus> fresh;
     std::istringstream stream(execResult.output);
     std::string line;
     while (std::getline(stream, line))
     {
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
-            line.pop_back();
-
-        const size_t tab = line.find('\t');
-        if (tab == std::string::npos || tab == 0 || tab + 1 >= line.size())
+        const std::string_view entry = TrimAnyOfView(line, kLineEndBytes);
+        const size_t tab = entry.find('\t');
+        if (tab == std::string_view::npos || tab == 0 || tab + 1 >= entry.size())
             continue;
 
         VCSFileStatus status;
-        switch (line[0])
+        switch (entry[0])
         {
         case 'A': status = VCSFileStatus::Added; break;
         case 'D': status = VCSFileStatus::Deleted; break;
@@ -996,7 +957,7 @@ bool DiversionIntegration::UpdateStatusCacheFromCli()
         case 'R': status = VCSFileStatus::Modified; break;
         default: continue; // unknown code: leave the path to the Clean default
         }
-        fresh[line.substr(tab + 1)] = status;
+        fresh[std::string(entry.substr(tab + 1))] = status;
     }
 
     const size_t count = fresh.size();
@@ -1023,6 +984,12 @@ void DiversionIntegration::UpdateStatusCache()
     // stays as the fallback for a session that has a working access token.
     if (UpdateStatusCacheFromCli())
         return;
+
+    if (m_StatusPoller.IsStopping())
+    {
+        Logger::Log::Debug("Diversion: UpdateStatusCache aborted - stop tracking requested after CLI status");
+        return;
+    }
 
     // Ensure we have a valid access token for API calls
     if (!EnsureValidAccessToken())
@@ -1337,7 +1304,8 @@ void DiversionIntegration::UpdateStatusCache()
             m_RepositoryRoot,
             {"ls"},
             true,
-            environment);
+            environment,
+            VCSCommandExecutor::kDefaultStatusTimeout);
         
         // Check again after potentially long CLI call
         if (m_StatusPoller.IsStopping())
@@ -1460,23 +1428,11 @@ bool DiversionIntegration::OpenDiff(const std::filesystem::path& filePath,
     }
 
     std::filesystem::path relPath;
-    try
-    {
-        std::error_code ec;
-        relPath = std::filesystem::relative(filePath, m_RepositoryRoot, ec);
-        if (ec)
-        {
-            Logger::Log::Warning("Diversion OpenDiff: Failed to get relative path for {}", filePath.string());
-            return false;
-        }
-    }
-    catch (...)
-    {
+    if (!VCS::TryGetPathForAction("Diversion", "diff", filePath, m_RepositoryRoot, relPath))
         return false;
-    }
 
     // Normalize path separators for Diversion
-    std::string normalizedPath = relPath.generic_string();
+    std::string normalizedPath = PathToUtf8(relPath);
     std::replace(normalizedPath.begin(), normalizedPath.end(), '\\', '/');
     if (!normalizedPath.empty() && normalizedPath.front() == '/')
     {
@@ -1490,7 +1446,7 @@ bool DiversionIntegration::OpenDiff(const std::filesystem::path& filePath,
         auto catResult = DiversionCommandExecutor::Execute(
             m_DiversionExecutable,
             m_RepositoryRoot,
-            {"cat", normalizedPath},
+            {"cat", VCS::PathArgument(normalizedPath, VCS::PathArgumentForm::NoEndOfOptions)},
             true,
             CliTokenEnvironment());
 
@@ -1500,23 +1456,8 @@ bool DiversionIntegration::OpenDiff(const std::filesystem::path& filePath,
             // File might be new/untracked, just open the diff tool anyway
         }
 
-        // Create a temp file with the original content
-        std::filesystem::path tempDir = std::filesystem::temp_directory_path();
-        std::filesystem::path originalFile = tempDir / ("original_" + filePath.filename().string());
-        
-        {
-            std::ofstream ofs(originalFile);
-            if (ofs.is_open())
-            {
-                ofs << catResult.output;
-                ofs.close();
-            }
-        }
-
-        // Launch the external diff tool without a shell; arguments are passed
-        // verbatim, so paths containing spaces or shell metacharacters are safe.
-        Platform::LaunchDetached(externalDiffTool, {originalFile.string(), filePath.string()});
-        return true;
+        return VCS::OpenExternalDiff(
+            externalDiffTool, filePath, catResult.success ? std::string_view(catResult.output) : std::string_view{});
     }
     else
     {
@@ -1524,7 +1465,7 @@ bool DiversionIntegration::OpenDiff(const std::filesystem::path& filePath,
         auto result = DiversionCommandExecutor::Execute(
             m_DiversionExecutable,
             m_RepositoryRoot,
-            {"diff", normalizedPath},
+            {"diff", VCS::PathArgument(normalizedPath, VCS::PathArgumentForm::NoEndOfOptions)},
             false, // Don't capture output - let it open the tool
             CliTokenEnvironment());
 

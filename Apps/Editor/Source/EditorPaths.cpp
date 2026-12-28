@@ -2,11 +2,13 @@
 
 #include "Core/ApplicationPaths.h"
 #include "Core/Engine.h"
+#include "Core/StandardPaths.h"
 #include "Engine/Build/GameConfig.h"
 #include "Jobs/WorkspaceId.h"
+#include "Platform/Environment.h"
 
 #include <system_error>
-#include <cstdlib>
+#include <optional>
 
 namespace GameEngine::Editor
 {
@@ -16,33 +18,31 @@ EditorGlobalPaths GetEditorGlobalPaths()
 {
     EditorGlobalPaths out{};
 
-    // Preserve existing conventions used by EditorPathPolicy (avoid migration in this pass).
-    out.userDataRoot = (GameEngine::ApplicationPaths::GetUserDataDirectory() / "GameEngine" / "Editor").lexically_normal();
-    // Historical layout: caches live under <UserCache>/GameEngine rather than
-    // .../GameEngine/Editor. An isolated session override must take the cache
-    // with it, or two editors still share compiled shaders and derived files.
-    out.userCacheRoot = (GameEngine::ApplicationPaths::GetUserCacheDirectory() / "GameEngine").lexically_normal();
-    if (const char* root = std::getenv("GE_EDITOR_USER_DATA_ROOT"); root && *root)
+    out.userDataRoot = (GameEngine::StandardPaths::UserDataRoot("GameEngine") / "Editor").lexically_normal();
+    // Caches live under <UserCache>/GameEngine, not under .../GameEngine/Editor.
+    // An isolated session override must take the cache with it, or two editors
+    // still share compiled shaders and derived files.
+    out.userCacheRoot = GameEngine::StandardPaths::UserCacheRoot("GameEngine");
+    if (const std::optional<fs::path> overrideRoot = GameEngine::Platform::EnvironmentPath("GE_EDITOR_USER_DATA_ROOT"))
     {
-        const fs::path overrideRoot(root);
-        if (overrideRoot.is_absolute())
+        if (overrideRoot->is_absolute())
         {
-            out.userDataRoot = overrideRoot.lexically_normal();
+            out.userDataRoot = overrideRoot->lexically_normal();
             out.userCacheRoot = (out.userDataRoot / "Cache").lexically_normal();
         }
     }
 
-    out.userLogsRoot = (out.userDataRoot / "Logs").lexically_normal();
+    out.userLogsRoot = (out.userCacheRoot / "Logs").lexically_normal();
+    out.crashDumpsRoot = (out.userCacheRoot / "CrashDumps").lexically_normal();
 
     out.installAssetsRoot = GameEngine::ApplicationPaths::GetInstallAssetsRoot();
     out.userAssetsRoot = (out.userDataRoot / "EditorAssets").lexically_normal();
     // Keep a validation/development session's writable shader mirror isolated
     // from other editor builds refreshing the shared user assets on launch.
-    if (const char* assets = std::getenv("GE_EDITOR_ASSETS_ROOT"); assets && *assets)
+    if (const std::optional<fs::path> overrideRoot = GameEngine::Platform::EnvironmentPath("GE_EDITOR_ASSETS_ROOT"))
     {
-        const fs::path overrideRoot(assets);
-        if (overrideRoot.is_absolute())
-            out.userAssetsRoot = overrideRoot.lexically_normal();
+        if (overrideRoot->is_absolute())
+            out.userAssetsRoot = overrideRoot->lexically_normal();
     }
     out.installTemplatesRoot =
         (out.installAssetsRoot.parent_path() / "ProjectTemplates").lexically_normal();

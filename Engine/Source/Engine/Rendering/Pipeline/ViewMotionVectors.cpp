@@ -4,7 +4,7 @@
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
-#include "Core/Time.h"
+#include "Engine/Rendering/ViewTemporalHistory.h"
 #include "Logger/Logger.h"
 #include "Rendering/Core/GPUInstanceDepthClass.h"
 #include "Rendering/Core/GPUScene.h"
@@ -74,6 +74,17 @@ void AddSkinSetInput(GraphicsPipelineDesc& gd, uint32_t jointsBinding, uint32_t 
 }
 
 } // namespace
+
+std::optional<PipelineFormatKey> DeformationMotionFormatKey(TextureFormat depthFormat)
+{
+    if (depthFormat == TextureFormat{})
+        return std::nullopt;
+    const RenderGraph::RGAttachmentKeyInput attachments[] = {
+        {0u, /*IsDepth=*/false, kMotionVectorFormat, 1u},
+        {0u, /*IsDepth=*/true, depthFormat, 1u},
+    };
+    return RenderGraph::DeriveFormatKey(attachments, 2u, TextureFormat{});
+}
 
 bool ViewMotionVectors::DrawsMover(const Rendering::GPUInstance& instance, uint32_t viewWorldKey,
                                    bool dropEditorHidden)
@@ -152,24 +163,18 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
     if (!device || (!letterboxed && !EnsureLoaded(device))) return {};
     // The independent history exists with AA off too. Advance is idempotent
     // with ViewParamsUpload, so both use the same rendered-frame sample pair.
-    const ViewDeformationClock clock =
-        d.Services.TemporalHistory().ResolveDeformationClock(Time::GetCumulativeSeconds());
-    const ViewTemporalSample current{d.Services.Views().ResolveCameraData(d.View.id),
-                                     clock.TimeSeconds,
-                                     d.Services.GetScrollAnimationTimeSeconds(), clock.Origin};
+    const ViewTemporalEndpoints endpoints = AdvanceViewTemporalEndpoints(d.Services, d.View.id, d.Frame);
+    const ViewTemporalSample& current = endpoints.Current;
+    const ViewTemporalSample* previous = endpoints.Previous;
+    const bool previousValid = endpoints.PreviousValid;
     const uint64_t frameIndex = d.Frame.FrameIndex();
-    // A declare path: the rotation takes the frame stream's submitted-frame
-    // count so a declared-and-abandoned frame never becomes a later previous.
-    bool previousValid = false;
-    const auto* previous = d.Services.TemporalHistory().Advance(
-        d.View.id, frameIndex, current, d.Frame.SubmittedFrameCount(), &previousValid);
     TextureDesc mvDesc{};
     mvDesc.width = w;
     mvDesc.height = h;
     mvDesc.mipLevels = 1;
     mvDesc.arrayLayers = 1;
     mvDesc.sampleCount = 1;
-    mvDesc.format = static_cast<uint32_t>(TextureFormat::R16G16B16A16_FLOAT);
+    mvDesc.format = static_cast<uint32_t>(kMotionVectorFormat);
     mvDesc.usage = static_cast<uint32_t>(TextureUsage::RenderTarget) |
                    static_cast<uint32_t>(TextureUsage::ShaderResource);
     mvDesc.debugName = "View.MotionVectors";
@@ -183,6 +188,8 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
     // erasing it. A view it refuses records nothing, and the mover pass below
     // clears the target itself.
     const bool producedDeformation = DeclareDeformationMotion(d, mvTex, previous, previousValid, current);
+    if (producedDeformation)
+        d.Services.TemporalHistory().MarkDeformationMotionDrawn(d.View.id, frameIndex);
 
     if (letterboxed)
     {
@@ -238,11 +245,16 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
         auto* dev = d.Services.GetDevice();
         draws.reserve(movers.size());
         const auto& instances = scene->GetInstances();
+        const SkinnedPoseChoice& poseChoice = d.Services.GetGPUAnimationDataStore().GetPoseChoice();
         for (const auto& mover : movers)
         {
             if (mover.InstanceIndex >= instances.size())
                 continue;
             if (!DrawsMover(instances[mover.InstanceIndex], viewWorldKey, dropEditorHidden))
+                continue;
+            // A pose that the skinning dispatch left out is outside the planes of every color slice, this view's too,
+            // so its draw writes no pixel; its range of the ring holds no current pose.
+            if (mover.SkinPaletteOffset != 0u && poseChoice.IsSkippedThisFrame(mover.SkinPaletteOffset))
                 continue;
             // The two lanes must not both write one pixel. An instance whose
             // material deforms is covered by the producer, which composes its

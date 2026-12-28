@@ -2,12 +2,19 @@
 
 #include "Animation/AnimationPose.h"
 #include "Animation/PoseToSkinMatrices.h"
+#include "Animation/RootMotion.h"
 #include "Components/HierarchyQueries.h"
 #include "ECS/Entity.h"
 #include "ECS/Systems.h"
 #include "Types/Types.h"
 
+#include <cstddef>
+#include <optional>
 #include <vector>
+
+namespace GameEngine::Components {
+struct Animator;
+}
 
 namespace GameEngine { namespace Engine::Renderer {
 
@@ -17,7 +24,8 @@ class RenderServices;
 // applies pending StringId param stamps, Evaluate()s into an AnimationPose,
 // optionally extracts root motion into CharacterController / Transform, and
 // writes CompactSkinMatrices so SkinningUpload consumes them. Sets
-// AnimatorRef.ClipIndex = 0 so AnimationSystem skips the same entities.
+// AnimatorRef.ClipIndex = 0 so AnimationSystem skips the same entities, and
+// AnimatorRef.PosedByGraph while the graph poses them.
 class AnimationGraphSystem : public ECS::ISystem
 {
 public:
@@ -35,7 +43,43 @@ private:
     // The walk of each Graph Animator's subtree reads this index, so it asks no memory per frame.
     Components::ParentRelationIndex m_ParentIndex;
     std::vector<ECS::EntityHandle> m_Subtree;
+    // The entities that LeaveOutOtherCharacters took out of m_Subtree. Kept between updates for its memory.
+    FastHashSet<uint64> m_OtherCharacters;
     FastHashSet<uint32> m_WrittenRuntimes;
+    // One entity of each chunk in which this update wrote an Animator: the one batch stamp of Animator. Kept between
+    // updates.
+    std::vector<ECS::EntityHandle> m_WrittenChunks;
+
+    // The rest of the bones above bone 0 of a skeleton of the SkeletonStore, made once for each write of it.
+    struct RootRest
+    {
+        // SkeletonStore::GetSkeletonWriteStamp of the skeleton when Rest was made.
+        uint64 WriteStamp = 0;
+        std::optional<Animation::ParentRest> Rest;
+    };
+    // By skeleton id. The store never gives an id to another skeleton, and a write in place gives a new stamp.
+    FastHashMap<uint32, RootRest> m_RootRests;
+
+    // The rest above bone 0 of the skeleton `skeletonId`, made again after each write of the skeleton.
+    std::optional<Animation::ParentRest> RootRestOf(uint32 skeletonId, const Animation::SkeletonData& skeleton);
+
+    // Takes the input of one Animator, evaluates its graph and writes its skin palettes. True when it wrote the
+    // Animator.
+    bool UpdateAnimator(ECS::World& world, ECS::EntityHandle rootEntity, const Components::Animator& animator,
+                        float32 deltaTime);
+
+    // Ends the pose of each part that no graph poses any more: the graph or its Animator is gone, not active or
+    // stopped, or the part left the character. Its runtime shows the bind pose until a clip poses it. A part that is
+    // switched off keeps its mark, as a clip stays on it: one that comes on after this system waits for its pose.
+    void ReleaseLostParts(ECS::World& world);
+
+    // The parts with AnimatorRef::PosedByGraph: those that this update and the last one posed, in query order, and
+    // those that are switched off. The sorted copy serves an update that finds a difference.
+    std::vector<ECS::EntityHandle> m_FramePosedParts;
+    std::vector<ECS::EntityHandle> m_LastPosedParts;
+    std::vector<ECS::EntityHandle> m_SwitchedOffParts;
+    std::vector<ECS::EntityHandle> m_SortedPosedParts;
+    std::size_t m_StructuralVersion = 0; // of the last update that looked for lost parts
 
     // A skin palette written this update: the runtime, its skeleton and the
     // slot of the pose it was built from. The palette is a function of the

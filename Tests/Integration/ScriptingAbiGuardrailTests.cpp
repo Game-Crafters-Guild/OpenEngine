@@ -1,3 +1,4 @@
+#include "ECS/ModuleRegistration.h"
 #include "ManagedFixturePaths.h"
 #include "gtest/gtest.h"
 #include "Scripting/PathResolver.h"
@@ -24,14 +25,17 @@ static std::filesystem::path FindDomainRoutingDll()
     return {};
 }
 
+// The refused swap begins no new load of the C# assemblies, so their registered components stay the living ones.
 TEST(ScriptingAbi_Guardrails, SwapWithoutPreload_ReturnsNotInitialized)
 {
 #ifdef _WIN32
     _putenv_s("GE_HRM_DIR", std::filesystem::current_path().string().c_str());
 #endif
+    const uint64_t load = GameEngine::ECS::GetManagedLoad();
     GE_Result r = GE_SwapPreloadedContext();
     EXPECT_TRUE(r == GE_Result_NotInitialized || r == GE_Result_InvalidArg)
         << "Expected NotInitialized or InvalidArg when swapping without a prior preload, got " << (int)r;
+    EXPECT_EQ(GameEngine::ECS::GetManagedLoad(), load);
 }
 
 TEST(ScriptingAbi_Guardrails, NativeShim_StagedWhereManagedTestsExpect)

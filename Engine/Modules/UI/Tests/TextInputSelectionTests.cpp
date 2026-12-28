@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <string>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -622,4 +623,29 @@ TEST(TextInputSelectionTests, MidTextEditingKeepsCaretPositionDuringTypingAndWri
     editor->OnKey(Input::kKeyCode_V, Input::kModControl, &platform);
     EXPECT_EQ(editor->GetValue(), "15994");
     EXPECT_EQ(editor->GetCaretIndex(), 4);
+}
+
+// Windows reports AltGr as Ctrl with Alt. On a Polish keyboard AltGr with A, X, C types a letter each.
+TEST(TextInputSelectionTests, AnAltGrLetterIsTypedAndIsNoShortcut)
+{
+    constexpr int kAltGr = Input::kModControl | Input::kModAlt;
+    UITesting::FixedScalePlatform platform(1.0f);
+    platform.SetClipboardText("kept");
+    TextInput input;
+    TypeAscii(input, "abc");
+
+    input.OnKey(Input::kKeyCode_A, kAltGr, &platform);
+    input.OnChar(0x0105);
+    EXPECT_EQ(input.GetValue(), "abc\u0105");
+
+    PressKey(input, Input::kKeyCode_Left, Input::kModShift);
+    for (const auto& [key, letter] : {std::pair{Input::kKeyCode_X, 0x017Au}, std::pair{Input::kKeyCode_C, 0x0107u}})
+    {
+        input.OnKey(key, kAltGr, &platform);
+        input.OnChar(letter);
+    }
+    EXPECT_EQ(input.GetValue(), "abc\u017A\u0107");
+    input.OnKey(Input::kKeyCode_V, kAltGr, &platform);
+    EXPECT_EQ(input.GetValue(), "abc\u017A\u0107") << "nothing is pasted";
+    EXPECT_EQ(platform.GetClipboardText(), "kept");
 }

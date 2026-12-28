@@ -3,15 +3,15 @@ title: AI Assistant
 description: The editor's AI Assistant panel, its providers, the conversation, Claude Code and Codex local sessions, letting the assistant act in the editor, and its settings.
 ---
 
-The **AI Assistant** panel sends what you type to a language model and shows its reply. The panel is the editor's own. The model behind it is a **provider** you choose in the dropdown beside the send button or on the settings page, **Settings > AI Assistant** (under User Settings). The two always show the same choice.
+The **AI Assistant** panel sends what you type to a language model and shows its reply. The panel is the editor's own. The model behind it is a **provider** you choose with the provider button in the prompt bar or on the settings page, **Settings > AI Assistant** (under User Settings). The two always show the same choice.
 
 ## Where to start
 
-Open the panel from the **Panels** button at the right end of the top toolbar and choose **AI Assistant**. It opens as a tab beside the Scene View. Pick a provider in the dropdown beside the send button: **Claude (Subscription)**, the default, needs only Claude Code installed and logged in on this machine. Type a request in the prompt field, for example "Create an empty entity named Lantern at (0, 2, 0)", and press Enter.
+Open the panel from the **Panels** button at the right end of the top toolbar and choose **AI Assistant**. It opens as a tab beside the Scene View. Pick a provider with the provider button in the prompt bar: **Claude (Subscription)**, the default, needs only Claude Code installed and logged in on this machine. Type a request in the prompt field, for example "Create an empty entity named Lantern at (0, 2, 0)", and press Enter.
 
 ![The AI Assistant panel before the first prompt](img/ai-assistant-panel.png)
 
-*The panel before the first prompt: the prompt field, then the mode control, Session…, the provider dropdown, the model button, and the send button.*
+*The panel before the first prompt: the prompt field, then the mode control, Session…, the provider button, and the send button.*
 
 ## Providers
 
@@ -21,9 +21,21 @@ Open the panel from the **Panels** button at the right end of the top toolbar an
 | **Codex (Subscription)** | Codex installed on this machine and logged in (`codex login`). | Your own `codex` program, which talks to the service it is logged in to. |
 | **Claude (API key)** | A Claude API key, saved in Settings > AI Assistant or set in the `ANTHROPIC_API_KEY` environment variable. | `https://api.anthropic.com/v1/messages`, always. |
 
-![The provider dropdown open, listing Claude (Subscription), Claude (API key) and Codex (Subscription)](img/ai-assistant-provider-dropdown.png)
+The **provider button** in the prompt bar names the provider that answers your prompts, its model and its effort, for example **Claude (Subscription) · Opus (latest) · High**. The dot at its start shows the provider's state, and the tooltip says it in words. In a narrow panel the button drops "(latest)", then the sign-in method, then the effort, then the model, before it cuts its text.
 
-*The provider dropdown, with Claude (Subscription) chosen.*
+| Dot | State |
+|---|---|
+| Gray | Not checked yet. The first prompt checks the provider, or click **Check setup**. |
+| Blue | A check runs. |
+| Green | Ready. |
+| Amber | Ready, limited: the assistant answers but cannot act in the editor. The tooltip says why. |
+| Red | Not ready: the program is not found, you are not signed in, no API key is saved, or a check failed. The tooltip says what to do. |
+
+Click the button to open its menu. The menu lists the providers with the state of each, the **Model** and, for Claude (Subscription), the **Effort**. A change applies from the next prompt. **Check setup** runs the checks now: the program, its login and the editor's tools, or the API key. **Open settings** opens Settings > AI Assistant. Choosing another provider starts a new conversation. Opening the panel or the menu starts no program and sends no request. Press Esc or click outside the menu to close it. With the keyboard, Enter, Space or Down on the button opens the menu; Up and Down move among the providers, and Enter chooses one.
+
+![The provider menu open, listing Claude (Subscription), Claude (API key) and Codex (Subscription)](img/ai-assistant-provider-dropdown.png)
+
+*The provider menu, with Claude (Subscription) chosen.*
 
 ## The conversation
 
@@ -41,7 +53,7 @@ A reply shows the Markdown the model writes: headings, bold and italic, inline c
 | The text size slider at the end of the status strip | Sets the size of the conversation's text, of the prompt you type and of its hint, from 14 px (the default) to 24 px. |
 | Retry on a failed reply | Sends the same prompt again, to the same provider and model, as a new message at the end of the conversation (queued like any prompt if a reply is being written). The failed reply stays where it was and reads **Retried below** in place of the button. It is never sent to the provider as part of the conversation. If the retry fails too, its own row offers Retry. |
 | Choose another provider | Starts a new conversation: the rows and the queue are cleared. A local session keeps its own conversation, so choosing it again continues it. |
-| The model button beside the provider | Opens a small panel with the **Model** and, for Claude (Subscription), an **Effort** slider. The button reads your choice: **Opus (latest) · High** until a reply names the version, then **Opus 5.5 · High**. In a narrow panel the button drops "(latest)", then the effort, before it cuts its text, and its tooltip holds the whole choice. A change is kept at once and applies from the next prompt you send, in the same conversation. Prompts already queued keep what they were sent with. Click outside the panel or press Esc to close it. |
+| The provider button | Opens the provider menu with the **Model** and, for Claude (Subscription), an **Effort** slider. The button reads your choice: **Claude (Subscription) · Opus (latest) · High** until a reply names the version, then **Claude (Subscription) · Opus 5.5 · High**. A change is kept at once and applies from the next prompt you send, in the same conversation. Prompts already queued keep what they were sent with. Click outside the menu or press Esc to close it. |
 
 ### Model and effort
 
@@ -49,7 +61,7 @@ A reply shows the Markdown the model writes: headings, bold and italic, inline c
 |---|---|---|
 | Claude (Subscription) | **Opus** (the first choice), **Fable**, **Sonnet**, **Haiku**: each the latest model of its family, so a new release needs no editor update. Once a reply has named the version, the button and the list show it. | **Low**, **Medium**, **High** (the first choice), **Extra high**, **Max**: how much the model reasons before it answers. Higher levels answer more carefully, take longer, and cost more. |
 | Claude (API key) | Opus 5.5, Sonnet 5.5, Haiku 4.5. | None. |
-| Codex (Subscription) | The button is hidden: Codex names its own models, so the **Model** row of the settings page takes the name as Codex spells it. | None. |
+| Codex (Subscription) | Codex names its own models: the menu's **Model** field and the **Model** row of the settings page take the name as Codex spells it. Empty uses Codex's own model, set in its `config.toml`. | None. |
 
 The choice is yours, not the project's: it is kept in your editor settings and applies to every project you open. A model your account cannot use fails the prompt with Claude Code's own message ("There's an issue with the selected model …"). Choose another and send again.
 
@@ -70,7 +82,7 @@ A prompt can name [world mark-ups](world-markups.mdx): the places, areas, and pa
 
 ### What the agent receives for a mark-up
 
-Each named mark-up becomes one block after the prompt. Its `tags` are the mark-up's tags, the ones its inspector's **Tags** row edits, in that order: each in double quotes (written `&quot;` inside the attribute), separated by spaces, a quote or a backslash in a tag written `\"` or `\\` as in a quoted title; empty when it has none. A member's `tags` are the same. These are the user's tags, the first of which a token names. The mark-up tools' `tag` field (`markup_list`, `markup_get`, a member given by tag to `markup_create` or `markup_update`) is something else: the entity's scene id, until it is renamed (#3992).
+Each named mark-up becomes one block after the prompt. Its `tags` are the mark-up's tags, the ones its inspector's **Tags** row edits, in that order: each in double quotes (written `&quot;` inside the attribute), separated by spaces, a quote or a backslash in a tag written `\"` or `\\` as in a quoted title; empty when it has none. A member's `tags` are the same. These are the user's tags, the first of which a token names. The mark-up tools' `tag` field (`markup_list`, `markup_get`, a member given by tag to `markup_create` or `markup_update`) is something else: the entity's scene id.
 
 ```xml title="What a turn carries for a region with a sphere excluded, and for the sphere"
 <markup tags="&quot;meadow-main&quot; &quot;grass&quot;" title="Meadow" status="Proposed" kind="region" outline="0,0 30,0 40,10 45,25 40,40 30,48 15,50 0,45 -10,35 -12,20 -8,8 -3,2" area="2284" netArea="2234" bounds="-12,0 45,50" extrudeHeight="8">
@@ -111,11 +123,11 @@ A file is read when you add it. The prompt sends what was read then: a change to
 |---|---|
 | Text: UTF-8, without NUL characters, at most 64 KB | A block after the prompt and its mark-ups: `<file name="notes.md" path="Docs/notes.md">`, the text, `</file>`. The path is the file's path in the project; a file from outside the project gives its name alone, so no path on your disk is sent. The name, the path and the text are escaped as XML, so nothing in a file can close its block. Later turns of a Claude (API key) conversation resend the block with the rest of the conversation. |
 | An image: PNG, JPEG or GIF (known by its first bytes, not by its name) | An image the model sees, with that prompt only. A tag names it with the same name and path rule as a text file: `<image name="shot.png" path="Shots/shot.png" />`, so the model can tell which file it sees. Claude (API key) sends the image's bytes just after its tag. Claude (Subscription) sends the tag alone for an image in the project, and Claude Code opens the file itself with its Read tool; an image from outside the project goes as bytes, as over the API key. Codex (Subscription) does not send images, and a prompt with an image is not sent there: remove the image, or choose a Claude provider. |
-| A folder in the project | A tag after the prompt that names the folder and its path in the project: `<folder name="Maps" path="Assets/Maps" />`. Nothing in the folder is read or sent: the tag tells the model where to look. Only Codex (Subscription) reads the project's files itself, so only it can look in the folder. While another connection is selected, a folder item has a warning border and its tooltip says so; a prompt with a folder is not sent over Claude (API key) or Claude (Subscription), and the status line says to remove the folders or to choose Codex (Subscription). A folder outside the project is not added: its name alone leads nowhere, and no path on your disk is sent. Add the files in it instead. |
+| A folder in the project | A tag after the prompt that names the folder and its path in the project: `<folder name="Maps" path="Assets/Maps" />`. Nothing in the folder is read or sent: the tag tells the model where to look. Only Codex (Subscription) reads the project's files itself, so only it can look in the folder. While another provider is selected, a folder item has a warning border and its tooltip says so; a prompt with a folder is not sent over Claude (API key) or Claude (Subscription), and the status line says to remove the folders or to choose Codex (Subscription). A folder outside the project is not added: its name alone leads nowhere, and no path on your disk is sent. Add the files in it instead. |
 
 A prompt holds at most 20 files and folders and 256 KB of text files. Its images can hold 256 MB together. That bound is for each prompt and keeps the memory one prompt takes in check; a conversation keeps the images of each prompt it sent. It is not a limit of a provider. The other limits are the providers' own:
 
-- An image that goes as bytes (every image over Claude (API key), and an image from outside the project over Claude (Subscription)) can be at most 7.5 MB (7,500,000 bytes), 10 MB once encoded for the Claude API, and 8000 pixels on each side. These messages count a megabyte as 1,000,000 bytes, as the Claude API does. While such a connection is selected, an image over these limits is not added; a prompt that holds one when you send it, after you change the connection, is not sent. The status line names the image and says what to do: save a smaller copy. Over Claude (Subscription) it also offers to save the image in the project; over Claude (API key), for an image that is in the project already, it also offers to choose Claude (Subscription).
+- An image that goes as bytes (every image over Claude (API key), and an image from outside the project over Claude (Subscription)) can be at most 7.5 MB (7,500,000 bytes), 10 MB once encoded for the Claude API, and 8000 pixels on each side. These messages count a megabyte as 1,000,000 bytes, as the Claude API does. While such a provider is selected, an image over these limits is not added; a prompt that holds one when you send it, after you change the provider, is not sent. The status line names the image and says what to do: save a smaller copy. Over Claude (Subscription) it also offers to save the image in the project; over Claude (API key), for an image that is in the project already, it also offers to choose Claude (Subscription).
 - One prompt, encoded with its text and its images, can be at most the Claude API's 128 MB; a larger prompt is not sent, and the status line says to remove an image.
 - An image that Claude Code opens itself has no limit from the editor. Claude Code makes a large image smaller before the model sees it, and refuses an image file over 128 MB.
 
@@ -139,15 +151,15 @@ A local session runs the command-line program you already use, under your own lo
 - Install Claude Code, the command-line program, from [claude.com/claude-code](https://claude.com/claude-code). The editor runs its native program: `claude.exe` on Windows, `claude` on macOS and Linux. On Windows it does not run the `claude.cmd` script that npm installs, because Windows passes a script's arguments through `cmd.exe`. It does not run the Claude desktop app, which is a different program.
 - Runs `claude`, found on `PATH`, unless you set a full path in **Claude Code executable**.
 - Needs Claude Code 2.1.259 or later. An older one is refused with the fix: run "claude update" in a terminal.
-- Not logged in: run `claude auth login` in a terminal, then send the prompt again.
-- The model and the effort come from the model button (or **Claude session model** and **Claude session effort** in the settings), and every prompt names both: Opus at High until you choose. Your own Claude Code model and effort settings do not apply to the panel.
+- Signed out: run `claude auth login` in a terminal, then send the prompt again.
+- The model and the effort come from the provider menu (or **Model** and **Effort** under **Model and options** in the settings), and every prompt names both: Opus at High until you choose. Your own Claude Code model and effort settings do not apply to the panel.
 
 ### Codex (Subscription)
 
 - Install the Codex CLI from [github.com/openai/codex](https://github.com/openai/codex).
 - **Codex executable** is `codex` on `PATH` until you set it. When Codex is not on `PATH` (an editor extension installs it in its own folder), click **Find it** on the setup page, or set it to the full path of the native program: `codex.exe` on Windows (not the `codex.cmd` script that npm installs), `codex` on macOS and Linux. An empty value means `codex` on `PATH` again.
-- Not logged in: run `codex login` in a terminal, then send the prompt again.
-- The model comes from the **Model** row under **Model and options**, a name as Codex spells it. Empty uses Codex's own default.
+- Signed out: run `codex login` in a terminal, then send the prompt again.
+- The model comes from the **Model** row under **Model and options**, a name as Codex spells it. Empty uses Codex's own model, set in its `config.toml`.
 - Codex has no option to add the panel's instructions to its own, so a Codex session answers without them.
 
 ### Your login, not a key
@@ -161,8 +173,8 @@ Other ways of signing Claude Code in are your own configuration and are left alo
 **Settings > AI Assistant** sets up the assistant in three steps on one page:
 
 1. **Which assistant?** Click **Claude** or **Codex**.
-2. **How do you sign in?** Claude offers **Subscription** (your Claude account, through Claude Code) and **API key** (a key from the Claude Console, billed per use; conversation only). Codex has one method, **Subscription** (your ChatGPT account, through Codex), shown as one line. The pair you choose is the connection the panel uses, named **Claude (Subscription)**, **Claude (API key)** or **Codex (Subscription)**.
-3. **Setup for** the connection: its checks, in order. For a subscription these are the program (it runs `--version`), **Logged in**, and **Editor tools**; for the API key, the **API key** and **Key accepted** steps. The checks run when the page opens, when you change the connection or a program path, and when you click **Check again**. Every step of the connection is listed from the start: the step that runs has a timer mark, and the steps after it wait with what they check. A step after a failed one stays listed and reads "Checked once the *step* step passes.", never a second error for the same cause.
+2. **How do you sign in?** Claude offers **Subscription** (your Claude account, through Claude Code) and **API key** (a key from the Claude Console, billed per use; conversation only). Codex has one method, **Subscription** (your ChatGPT account, through Codex), shown as one line. The pair you choose is the provider the panel uses, named **Claude (Subscription)**, **Claude (API key)** or **Codex (Subscription)**.
+3. **Setup for** the provider: its checks, in order. For a subscription these are the program (it runs `--version`), **Logged in**, and **Editor tools**; for the API key, the **API key** and **Key accepted** steps. The checks run when the page opens, when you change the provider or a program path, and when you click **Check again**. Every step of the provider is listed from the start: the step that runs has a timer mark, and the steps after it wait with what they check. A step after a failed one stays listed and reads "Checked once the *step* step passes.", never a second error for the same cause.
 
 The pill beside **Check again** sums up the steps. The page shows the login method only, never the account's email address, organization, or a key:
 
@@ -170,7 +182,7 @@ The pill beside **Check again** sums up the steps. The page shows the login meth
 |---|---|
 | Not checked | No check has run yet. |
 | Checking setup... | A check runs. The AI Assistant panel shows the same words while it looks or checks. |
-| Ready, Logged in (claude.ai). | Claude Code runs on your Claude login. The line also names the connection the panel uses. |
+| Ready, Logged in (claude.ai). | Claude Code runs on your Claude login. The line also names the provider the panel uses. |
 | Ready, Logged in (*method*): turns are billed through that credential. | Claude Code runs on another credential, for example `api_key_helper`. |
 | Ready, Logged in using ChatGPT. | Codex's own status line, cut before any key it would show. |
 | Ready, limited, *login*. Conversation only: the editor's tools are off. | The assistant answers prompts but cannot act in the editor. The **Editor tools** row says why and how to fix it, for example "set Node executable under Model and options". |
@@ -187,7 +199,7 @@ A failed step names the program that ran and what it printed. Some examples:
 | This program is not Claude Code: *path* answered nothing when asked for its version. | The executable is another program, for example the Claude desktop app. Click **Find it** or **Browse** and pick Claude Code's `claude.exe`. |
 | The program at *path* did not answer "claude --version" within 20 s. | If it is Claude Code, run `claude --version` in a terminal to see what it waits for, for example a first-run prompt or an update. If not, click **Find it** or **Browse** and pick Claude Code's `claude.exe`. |
 | Claude Code 2.1.200 at *path*. Run "claude update" in a terminal, then click Check again. | Update Claude Code, then check again. The panel adds the minimum: "Needs Claude Code 2.1.259 or later." |
-| Not logged in. Run "claude auth login" in a terminal, then click Check again. | Log in from a terminal, then click **Check again**: a login does not start a check by itself. |
+| Signed out. Run "claude auth login" in a terminal, then click Check again. | Log in from a terminal, then click **Check again**: a login does not start a check by itself. |
 | Claude Code is not at *path*. | No file is at that path: click **Find it** or **Browse**, or install Claude Code. |
 | Could not start Claude Code at *path*. | A file is there, but it did not start: click **Find it** or **Browse** and pick Claude Code's `claude.exe`. |
 | *path* is a command script, which the editor does not run. | Windows only: pick the native `claude.exe` instead of the npm `claude.cmd`. |
@@ -199,9 +211,9 @@ With Claude (API key) chosen, the **API key** step shows whether a key is saved 
 
 Each check writes one line per step to the editor log ("AI Assistant setup: ..."): the program that ran, its exit code, its first line of output, and what the check found. The log holds no key and no account details, so you can share it when you ask for help.
 
-The AI Assistant panel's setup line starts no program and sends no request. When the panel opens and when you change the connection or its setup, it only looks for the program (at its path, or on `PATH` for a bare name) or for a key. Its status line then reads **Connection not checked** (the checks run at the first prompt, or with **Check again** on the setup page), or **Not ready** when the program or the key is missing. When it is not ready, a notice above the prompt says what is missing and how to fix it, for example "Claude Code is not at *path*. Click Set up to find it, or install it from claude.com/claude-code, then click Check." **Set up...** opens Settings > AI Assistant, and **Check** runs the checks of the setup page (the program and its login, or the key's request), after which the status line reads **Ready**, **Ready, limited**, or **Not ready**. When the login is what fails, **Check** comes first: log in from a terminal, then click it. **Set up...** is also the last entry of the panel's connection list.
+Opening the AI Assistant panel or its provider menu starts no program and sends no request. When the panel opens and when you change the provider or its setup, the panel only looks for the program (at its path, or on `PATH` for a bare name) or for a key, and the menu looks the same way at the other subscription providers; Claude (API key) shows what this editor run last found, and its key is not read while another provider is chosen. Before the first message the status line names the provider and its state, for example **Claude (Subscription): Not checked** (the checks run at the first prompt, or with **Check setup**), or, when the setup fails, one word for what failed: **Not installed** (the program is not found), **Signed out**, **No key**, or **Not ready** (any other failure, such as a command script, or a program that does not answer or that is not the command-line tool). When it is not ready, a notice above the prompt says what is missing and how to fix it, for example "Claude Code is not at *path*. Click Open settings to find it, or install Claude Code from claude.com/claude-code, then click Check setup." **Open settings** opens Settings > AI Assistant, and **Check setup** runs the checks of the setup page (the program, its login and the editor's tools, or the key's request), after which the status line reads **Ready**, **Ready, limited**, or one of those words. When the login check fails, because you are signed out or the program printed no login status, **Check setup** comes first: fix the login in a terminal, then click it. The provider menu has the same two buttons.
 
-Before the first prompt of each session the editor runs the checks, unless they passed already, so a session that cannot answer is refused with the same finding instead of failing halfway. A refused prompt shows the finding and the fix in an error notice under the prompt, and the status line reads **Not ready**. The panel has no executable field, so its fix says where the field is first, for example: "The Claude Code executable field is in Settings > AI Assistant: pick Claude Code's claude.exe there, or install it from claude.com/claude-code." Fix the setup, then click **Retry**.
+Before the first prompt of each session the editor runs the checks, unless they passed already, so a session that cannot answer is refused with the same finding instead of failing halfway. A refused prompt shows the finding and the fix in an error notice under the prompt, and the status line reads **Not ready**. The panel has no executable field, so its fix says where the field is first, for example: "The Claude Code executable field is in Settings > AI Assistant: pick Claude Code's claude.exe there, or install Claude Code from claude.com/claude-code." Fix the setup, then click **Retry**.
 
 ### Conversations
 
@@ -209,7 +221,7 @@ A local session keeps its own transcript: each prompt continues the conversation
 
 ### Picking a session
 
-With a local session chosen, the **Session…** button beside the provider dropdown opens a list you can search (its tooltip names the session you are in). The list is read from the program's own session files for this project, newest first. Each row shows the session's first prompt (its first line), when the session was last used, and how many turns it holds. Type to keep the sessions whose first prompt contains what you typed.
+With a local session chosen, the **Session…** button beside the provider button opens a list you can search (its tooltip names the session you are in). The list is read from the program's own session files for this project, newest first. Each row shows the session's first prompt (its first line), when the session was last used, and how many turns it holds. Type to keep the sessions whose first prompt contains what you typed.
 
 | Row | What happens |
 |---|---|
@@ -231,10 +243,12 @@ A Claude (Subscription) conversation can read and change the editor through the 
 
 | Mode | What runs | What asks you first |
 |---|---|---|
-| **Read only** | Reads: the editor state, the hierarchy, components, the log, screenshots of the editor's rendered frame, render-graph resources, profilers. | Nothing: everything that changes something, the view included, is refused. |
-| **Auto** (the default) | Reads; view changes (camera, selection, mark-up visibility); scene edits you can undo (create, change or delete entities, mark-ups and their comments); injected keyboard, pointer and drop input. | Actions that cannot be undone as one step: saving the scene, writing project files (C# components and systems, game graphs, thumbnails), play mode, commands, render settings that are saved into the project, game builds, GPU captures. |
+| **Read only** | Reads: the editor state, the hierarchy, components, the log, screenshots of the editor's rendered frame, render-graph resources, profilers, memory, job and navigation stats. | Nothing: everything that changes something, the view included, is refused. |
+| **Auto** (the default) | Reads; view changes (camera, selection, mark-up visibility); scene edits you can undo (create, change or delete entities, mark-ups and their comments); injected keyboard, pointer, wheel and drop input, which includes opening a settings page. | Actions that cannot be undone as one step, when the assistant calls them directly (injected input can also reach them: see the note under the table): saving the scene, placing a skinned model in the scene, writing project files (C# components and systems, game graphs, thumbnails), play mode, commands, render settings (saved into the project or live only), player settings, game builds, GPU captures, frame recordings. |
 | **Ask before every edit** | Reads and view changes. | Every scene edit, injected input and action that cannot be undone. |
 | **Edit freely** | Everything the assistant is allowed, without asking. | Nothing. Only what is never allowed (below) is refused. |
+
+**Injected input in Auto.** In Auto, the assistant's clicks, drags, scrolls, key presses, typed text, and drops run without a question. Through them, the assistant can use every command that the editor's interface offers at that moment, as your own mouse and keyboard can. This includes the actions that Auto asks about when the assistant calls them directly: for example, Ctrl+S (Cmd+S on macOS) or **File > Save Scene** saves the scene, and a menu item or a toolbar button can run a command or start play mode. A drop onto a folder in the Assets panel moves project files on disk, with no undo step. To have a question before every such action, use **Ask before every edit**.
 
 **Never allowed**, in any mode: building the engine, running tests, starting, waiting for or stopping editors; moving windows or taking the operating system's focus; **undo** and **redo** (the assistant cannot see what is on top of the undo history, so correcting a change is a new edit and undoing is yours); screenshots that capture the desktop (`allowWindowCapture`): only the editor's own rendered frame is sent. A refused call tells the assistant why and which mode would run it, so it can tell you.
 
@@ -274,9 +288,11 @@ A call that asks waits on its row with **Allow**, **Allow for this turn**, and *
 
 ### What acting needs
 
-- Node.js 20 or later: `node` on `PATH`, or its full path in **Node executable**. Without it a reply runs without the editor's tools and says why.
-- The tool server staged with the editor: build the `McpServer` target. Without it the mode control reads **Conversation only** (**Chat** when the panel is narrow) and its tooltip says what to build; the setup page's **Editor tools** step gives the same answer.
+- Node.js 20 or later: `node` on `PATH`, or its full path in **Node executable**.
+- The tool server in the editor's folder. Only a source build of the editor adds it: build the `McpServer` target with Node.js 20 or later installed.
 - The editor's debug server running (it starts with the editor; `--debug-port` picks its port).
+
+Without one of them the mode control reads **Conversation only** (**Chat** when the panel is narrow) and its tooltip says what is missing and how to fix it; the setup page's **Editor tools** step gives the same answer, and a reply runs without the editor's tools and says why. The editor checks them at the first prompt of a provider that can act, or with **Check setup**.
 
 :::caution[Codex: conversation only]
 Codex keeps a shell in its read-only sandbox. Before Codex could act, the editor checks whether a command in that sandbox can open the editor's debug port. If it can, the command could reach the editor around the mode's checks, so Codex stays a conversation and its mode control reads **Conversation only** with that reason. Use Claude (Subscription) for the editor's tools. On Windows with Codex 0.162 the check connects, so Codex answers without the editor's tools.
@@ -286,23 +302,23 @@ The editor's debug port is reachable by any program on this machine, as before. 
 
 ## Settings > AI Assistant
 
-The page's three steps, **Which assistant?**, **How do you sign in?** and **Setup for**, are described in [Setup](#setup). The connection you choose there is the same choice as the panel's dropdown.
+The page's three steps, **Which assistant?**, **How do you sign in?** and **Setup for**, are described in [Setup](#setup). The provider you choose there is the same choice as the panel's provider button.
 
 | Row | Shown for | What it sets |
 |---|---|---|
 | Claude Code executable | Claude (Subscription) | `claude` on `PATH` by default, or a full path to `claude.exe` (Windows) or `claude` (macOS, Linux). |
 | Codex executable | Codex (Subscription) | `codex` on `PATH` by default, or a full path to `codex.exe` (Windows) or `codex` (macOS, Linux). |
 
-The other rows sit in the **Model and options** foldout under the checks, closed by default. Its title reads the current choice, for example "Model and options: Opus (latest) · High effort · new conversations: Auto". It holds only the rows of the chosen connection:
+The other rows sit in the **Model and options** foldout under the checks, closed by default. Its title reads the current choice, for example "Model and options: Opus (latest) · High effort · new conversations: Auto". It holds only the rows of the chosen provider:
 
 | Row | Shown for | What it sets |
 |---|---|---|
-| Model | Claude (Subscription), Claude (API key) | The model of a turn (the same choice as the panel's model button). Claude (API key) defaults to `claude-opus-5-5`. |
-| Effort | Claude (Subscription) | The effort of a turn (the same choice as the panel's effort slider). |
+| Model | Claude (Subscription), Claude (API key) | The model of a turn (the same choice as the provider menu's **Model**). Claude (API key) defaults to `claude-opus-5-5`. |
+| Effort | Claude (Subscription) | The effort of a turn (the same choice as the provider menu's **Effort**). |
 | Model | Codex (Subscription) | The model name as Codex spells it; empty for Codex's default. |
-| Mode for new conversations | Every connection | The mode a new conversation starts in; the panel's mode control changes it. |
+| Mode for new conversations | Every provider | The mode a new conversation starts in; the panel's mode control changes it. |
 | Node executable | Claude (Subscription), Codex (Subscription) | `node` on `PATH` by default, or a full path to `node.exe` (Windows) or `node` (macOS, Linux), Node 20 or later, which runs the editor's tools for the assistant. |
-| Hold the microphone to speak, Send when the microphone stops | Every connection, where the system offers speech input | How the panel's microphone button dictates. |
+| Hold the microphone to speak, Send when the microphone stops | Every provider, where the system offers speech input | How the panel's microphone button dictates. |
 
 With Claude (API key) chosen, the page shows the **API key** row: see [Claude (API key): supplying the key](#claude-api-key-supplying-the-key). The settings search finds the page by any of its row names.
 
@@ -320,7 +336,7 @@ When the `ANTHROPIC_API_KEY` environment variable is set and not empty, the edit
 $env:ANTHROPIC_API_KEY = "sk-ant-..."
 ```
 
-Without a key, a prompt is refused with "No Claude API key is saved, and ANTHROPIC_API_KEY is not set." and the fix "Open Settings > AI Assistant, paste a key from the Claude Console and click Save." A key the API rejects fails with the API's message, HTTP 401, and "Check the key in Settings > AI Assistant, or ANTHROPIC_API_KEY when it is set." The **Model** row under **Model and options** defaults to `claude-opus-5-5`. A reply is capped at 16,384 tokens. Each prompt is sent with the conversation's earlier prompts and their finished replies. A reply that failed or was stopped is left out, together with its prompt.
+Without a key, a prompt is refused with "No Claude API key is saved." and the fix "Open Settings > AI Assistant, paste a key from the Claude Console and click Save." A key the API rejects fails with the API's message, HTTP 401, and "Check the key in Settings > AI Assistant, or ANTHROPIC_API_KEY when it is set." The **Model** row under **Model and options** defaults to `claude-opus-5-5`. A reply is capped at 16,384 tokens. Each prompt is sent with the conversation's earlier prompts and their finished replies. A reply that failed or was stopped is left out, together with its prompt.
 
 :::caution[Long replies]
 A reply may take a while to start. The panel waits as long as the server keeps sending and gives up after ten minutes of silence. A reply that reaches the 16,384-token limit, or that the model declines, ends with a note saying so. A reply stream larger than 8 MiB, more than a 16,384-token reply needs, is cut off with a message saying so. The text received until then stays in the panel.

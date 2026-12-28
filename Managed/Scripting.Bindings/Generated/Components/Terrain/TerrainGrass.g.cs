@@ -26,7 +26,7 @@ namespace GameEngine.Scripting
         Stylized = 4,
     }
 
-    [StructLayout(LayoutKind.Explicit, Size = 256)]
+    [StructLayout(LayoutKind.Explicit, Size = 244)]
     [BuiltInComponent("GameEngine::Components::TerrainGrass")]
     public partial struct TerrainGrass : IComponent
     {
@@ -119,105 +119,96 @@ namespace GameEngine.Scripting
         public float MaskThreshold;
 
         [FieldOffset(84)]
-        public float WindDirection;
-
-        [FieldOffset(88)]
-        public float WindGustSpeed;
-
-        [FieldOffset(92)]
-        public float WindGustScale;
-
-        [FieldOffset(96)]
         public float WindStrength;
 
-        [FieldOffset(100)]
+        [FieldOffset(88)]
         public float WindRestingLean;
 
-        [FieldOffset(104)]
+        [FieldOffset(92)]
         public float WindFlutterAmount;
 
-        [FieldOffset(108)]
+        [FieldOffset(96)]
         public float WindFlutterSpeed;
 
-        [FieldOffset(112)]
-        public float WindSeed;
-
-        [FieldOffset(116)]
+        [FieldOffset(100)]
         public float Brightness;
 
-        [FieldOffset(120)]
+        [FieldOffset(104)]
         public float RandomBrightness;
 
-        [FieldOffset(124)]
+        [FieldOffset(108)]
         public float HueVariation;
 
-        [FieldOffset(128)]
+        [FieldOffset(112)]
         public float RootFadeStart;
 
-        [FieldOffset(132)]
+        [FieldOffset(116)]
         public float RootFadeEnd;
 
-        [FieldOffset(136)]
+        [FieldOffset(120)]
         public float GroundingStrength;
 
-        [FieldOffset(140)]
+        [FieldOffset(124)]
         public float GroundTintHeight;
 
-        [FieldOffset(144)]
+        [FieldOffset(128)]
         public float CanopyShade;
 
-        [FieldOffset(148)]
+        [FieldOffset(132)]
         public float GroundDarkening;
 
-        [FieldOffset(152)]
+        [FieldOffset(136)]
         public float Translucency;
 
-        [FieldOffset(156)]
+        [FieldOffset(140)]
         public bool TextureGrass;
 
-        [FieldOffset(160)]
+        [FieldOffset(144)]
         public float TextureCardsPerSquareMeter;
 
-        [FieldOffset(164)]
+        [FieldOffset(148)]
         public float TextureSize;
 
-        [FieldOffset(168)]
+        [FieldOffset(152)]
         public bool UseSplatRootColor;
 
-        [FieldOffset(172)]
+        [FieldOffset(156)]
         public uint RootColor;
 
-        [FieldOffset(176)]
+        [FieldOffset(160)]
         public uint TipColor;
 
-        [FieldOffset(180)]
+        [FieldOffset(164)]
         public uint BacklightColor;
 
-        [FieldOffset(184)]
+        [FieldOffset(168)]
         public uint SoilColor;
 
-        [FieldOffset(188)]
+        [FieldOffset(172)]
         public AssetGuid AlbedoTextureAssetGuid;
 
-        [FieldOffset(204)]
+        [FieldOffset(188)]
         public AssetGuid AlphaTextureAssetGuid;
 
-        [FieldOffset(220)]
+        [FieldOffset(204)]
         public AssetGuid NormalTextureAssetGuid;
 
-        [FieldOffset(236)]
+        [FieldOffset(220)]
         public uint AtlasColumns;
 
-        [FieldOffset(240)]
+        [FieldOffset(224)]
         public uint AtlasRows;
 
-        [FieldOffset(244)]
+        [FieldOffset(228)]
         public uint AtlasTileCount;
 
-        [FieldOffset(248)]
+        [FieldOffset(232)]
         public float AlphaCutoff;
 
-        [FieldOffset(252)]
+        [FieldOffset(236)]
         public float NormalStrength;
+
+        [FieldOffset(240)]
+        public float LightBlendHeight;
     }
 }

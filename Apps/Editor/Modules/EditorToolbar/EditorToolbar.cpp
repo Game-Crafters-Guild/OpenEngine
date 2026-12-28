@@ -8,6 +8,7 @@
 #include "EditorPanelManager.h"
 #include "Platform/Toolbar.h"
 #include "Platform/Capabilities.h"
+#include "Platform/KeyStroke.h"
 #include "Platform/Window.h"
 #include "UI/EditorIcons.h"
 #include "UI/Controls/EditorTitleBar.h"
@@ -87,6 +88,7 @@ bool EditorToolbar::Install(Platform::Window* window, EditorApplication* app, Ed
         .SeparatorBefore = true});
     m_ShortcutBindingsSaved = Editor::ShortcutBindingsSaved().Subscribe(
         [this](const Editor::ShortcutCatalogEntry&, const std::vector<Editor::ShortcutBinding>&) { m_RefreshPending = true; });
+    m_KeyboardLayoutChanged = Platform::KeyboardLayoutChanged().Subscribe([this] { m_RefreshPending = true; });
     if (history)
         m_HistoryChanged = history->HistoryChanged().Subscribe([this] { UpdateUndoRedoTitles(); });
     m_Toolbar->SetCommandHandler([this](uint32_t cmd)
@@ -138,6 +140,7 @@ void EditorToolbar::Uninstall()
     m_TitleBar = {};
     m_ExitItem.Reset();
     m_ShortcutBindingsSaved.Reset();
+    m_KeyboardLayoutChanged.Reset();
     m_HistoryChanged.Reset();
     m_Window = nullptr;
     m_RefreshPending = false;

@@ -4,9 +4,10 @@ project(AssetDatabase LANGUAGES CXX)
 
 set(ASSETDATABASE_SOURCES
     Source/AssetDatabasePaths.cpp
-    Source/AssetStore_TextJsonl.cpp
+    Source/AssetStore/AssetStore_TextJsonl.cpp
+    Source/AssetStore/AssetStore_TextJsonlJoin.cpp
     Source/AssetSourceSnapshot.cpp
-    Source/AssetStoreReconciler.cpp
+    Source/AssetStore/AssetStoreReconciler.cpp
     Source/RedirectChain.cpp
 )
 

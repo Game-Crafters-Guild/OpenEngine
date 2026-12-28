@@ -44,7 +44,7 @@ class EngineAudioOutputTests : public ::testing::Test
         Logger::Log::Flush();
         ASSERT_EQ(TestLog::CountLinesContaining(m_Lines, "log-capture self test"), 1u)
             << "the log capture is not receiving Info-level engine lines";
-        m_Lines.clear();
+        m_Capture->Clear();
 
         m_OriginalWorkingDirectory = std::filesystem::current_path();
         m_Workspace = TestUtils::MakeUniqueTempDirectory("EngineAudioOutputTests");

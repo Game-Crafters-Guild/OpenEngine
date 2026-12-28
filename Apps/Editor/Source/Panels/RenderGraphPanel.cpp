@@ -1,4 +1,5 @@
 #include "Panels/RenderGraphPanel.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,6 +29,7 @@
 #include "Rendering/Core/RenderGraph/RGTypes.h"
 #include "Input/KeyCodes.h"
 #include "Logger/Logger.h"
+#include "Platform/Environment.h"
 #include "Platform/Shell.h"
 #include "UI/Assets/UIStyleAsset.h"
 #include "UI/Controls/Button.h"
@@ -1152,8 +1155,8 @@ void RenderGraphPanel::ExportCsv()
     // Desktop cannot be located.
     std::filesystem::path dir;
 #if defined(_WIN32)
-    if (const char* userProfile = std::getenv("USERPROFILE"))
-        dir = std::filesystem::path(userProfile) / "Desktop";
+    if (const std::optional<std::filesystem::path> userProfile = Platform::EnvironmentPath("USERPROFILE"))
+        dir = *userProfile / "Desktop";
 #else
     if (const char* home = std::getenv("HOME"))
         dir = std::filesystem::path(home) / "Desktop";
@@ -1171,7 +1174,7 @@ void RenderGraphPanel::ExportCsv()
     std::ofstream f(out, std::ios::binary | std::ios::trunc);
     if (!f)
     {
-        Logger::Log::Error("Render graph CSV export: failed to open {}", out.string());
+        Logger::Log::Error("Render graph CSV export: failed to open {}", PathToNativeUtf8(out));
         return;
     }
 
@@ -1196,7 +1199,7 @@ void RenderGraphPanel::ExportCsv()
     }
     f.close();
 
-    Logger::Log::Info("Render graph CSV exported to {}", out.string());
+    Logger::Log::Info("Render graph CSV exported to {}", PathToNativeUtf8(out));
     Platform::ShowInFileManager(out);
 }
 

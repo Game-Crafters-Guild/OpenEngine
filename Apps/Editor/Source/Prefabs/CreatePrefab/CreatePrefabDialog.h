@@ -3,6 +3,7 @@
 #include "UI/UIElement.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <span>
@@ -18,6 +19,7 @@ class TextField;
 
 namespace GameEngine::Editor
 {
+class EditWindowScope;
 
 /// The Create Prefab dialog: the name, or the file names for several roots; the folder; the entity count;
 /// the references that leave the prefab, one line each; and Create. A name in use turns Create into Replace,
@@ -54,23 +56,23 @@ class CreatePrefabDialog final : public UIElement
 
     CreatePrefabDialog();
 
-    /// The reason `name` cannot name a prefab file, with the fix; empty when it can.
-    static std::string DescribeNameProblem(const std::string& name);
-
     /// What happens to `count` entity fields that point at an entity outside the prefab; `count` > 0.
     static std::string DescribeOutgoingReferences(std::size_t count);
 
     /// The references note: what happens to the fields, then `lines`, one per field. Empty for no lines.
     static std::string ListOutgoingReferences(std::span<const std::string> lines, std::size_t prefabCount);
 
-    /// Shows the dialog for `request`. `canReplace` answers for a name in use when there is one name.
-    void Open(Request request, CreateHandler onCreate, ReplaceCheck canReplace);
+    /// Shows the dialog for `request`. `canReplace` answers for a name in use when there is one name. When `scope`, the
+    /// scope of the roots, closes or loses its object, the dialog closes and creates nothing.
+    void Open(Request request, CreateHandler onCreate, ReplaceCheck canReplace, EditWindowScope* scope = nullptr);
 
     bool IsOpen() const { return m_Open; }
 
   private:
     void Close();
-    void OnCreateClicked();
+    // Creates the prefabs, or asks when the file is there. `answersQuestion` is true for the button alone, and not for
+    // the second press of a double click: it comes before the person has read the question.
+    void RequestCreate(bool answersQuestion);
     void OnBrowseClicked();
     void OnNameEdited();
     void ShowFolder();
@@ -99,6 +101,8 @@ class CreatePrefabDialog final : public UIElement
     std::filesystem::path m_ConflictFile;
     CreateHandler m_OnCreate;
     ReplaceCheck m_CanReplace;
+    std::function<bool()> m_HasRoots; // whether the scope still has its object; absent for an opener without a scope
+    uint32_t m_Openings = 0;          // the dialog is one for each window: the scope of the last opening closes it
     bool m_Open = false;
 };
 

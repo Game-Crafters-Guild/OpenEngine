@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -49,11 +50,18 @@ std::optional<std::wstring> BuildChildEnvironmentBlock(std::span<const Environme
 /// backslashes before a quote or at the end doubled. cmd.exe does not read this form.
 std::wstring QuoteWindowsArgument(std::wstring_view argument);
 #else
-/// A child's environment as NAME=value entries: this process's environment with
-/// `edits` applied in order. Build it before fork(): the child may only make
-/// async-signal-safe calls before exec. Nullopt when an edit's name is empty or
-/// holds '='.
+/// A child's environment as NAME=value entries (ProgramStart::Environment): this process's environment with `edits`
+/// applied in order. Nullopt when an edit's name is empty or holds '='.
 std::optional<std::vector<std::string>> BuildChildEnvironment(std::span<const EnvironmentEdit> edits);
+
+/// Sends `signal` to every process of the group that the child `leader` leads, then to `leader` itself, which can be in
+/// another group. Call it before the wait that reaps `leader`: until then no other process can get its id.
+void SignalProcessGroup(pid_t leader, int signal) noexcept;
+
+/// Sends `signal` to every process of the session that the child `leader` started with setsid(), in any process group,
+/// and returns how many run. Signal 0 only counts them. A process that made a session of its own is not one of them.
+/// Call it before the wait that reaps `leader`: until then no other session can get its id.
+std::size_t SignalSession(pid_t leader, int signal);
 #endif
 
 /// What a file that FindPrograms() found is, which decides whether a caller may start it.

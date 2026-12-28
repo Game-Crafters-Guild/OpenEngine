@@ -104,7 +104,7 @@
       "id": "CascadedShadowMap",
       "maxShadowDistance": 200.0,
       "normalBias": 0.5,
-      "resolution": 2048,
+      "punctualResolution": 2048,
       "splitLambda": 0.75,
       "type": "ShadowMap"
     },
@@ -217,6 +217,8 @@
         "ViewParams": "ViewParams",
         "uExposure": "ExposureHistory"
       },
+      "asyncCompute": false,
+      "dispatch": { "x": "targetWidth / 8", "y": "targetHeight / 8" },
       "enabled": true,
       "id": "BloomThreshold",
       "inputUsages": {
@@ -226,7 +228,7 @@
         "uDepth": "View.DepthResolved",
         "uHDR": "HDRUpscaled"
       },
-      "output": "BloomA",
+      "targetTexture": "BloomA",
       "ppOverrides": true,
       "pushConstants": {
         "bloomAntiFlicker": 1,
@@ -240,15 +242,11 @@
         "thresholdFree": 0,
         "useAutoExposure": 0
       },
-      "samplers": {
-        "uDepth": "PointClamp",
-        "uHDR": "LinearClamp"
-      },
       "shaderPkg": "Shaders/bloom_threshold.shaderpkg",
       "skipWhen": {
         "bloomHighlightsActive": 0.0
       },
-      "type": "FullscreenShader"
+      "type": "ComputeShader"
     },
     {
       "enabled": true,
@@ -472,6 +470,8 @@
         "ViewParams": "ViewParams",
         "uExposure": "ExposureHistory"
       },
+      "asyncCompute": false,
+      "dispatch": { "x": "targetWidth / 8", "y": "targetHeight / 8" },
       "enabled": true,
       "id": "ScatteringThreshold",
       "inputUsages": {
@@ -481,7 +481,7 @@
         "uDepth": "View.DepthResolved",
         "uHDR": "HDRUpscaled"
       },
-      "output": "ScatteringA",
+      "targetTexture": "ScatteringA",
       "ppOverrides": true,
       "pushConstants": {
         "bloomAntiFlicker": 1,
@@ -495,15 +495,11 @@
         "thresholdFree": 1,
         "useAutoExposure": 0
       },
-      "samplers": {
-        "uDepth": "PointClamp",
-        "uHDR": "LinearClamp"
-      },
       "shaderPkg": "Shaders/bloom_threshold.shaderpkg",
       "skipWhen": {
         "bloomScatteringActive": 0.0
       },
-      "type": "FullscreenShader"
+      "type": "ComputeShader"
     },
     {
       "enabled": true,
@@ -840,7 +836,7 @@
         "variables": {}
       },
       "usage": [
-        "RenderTarget",
+        "Storage",
         "ShaderResource"
       ]
     },
@@ -1212,7 +1208,7 @@
         "variables": {}
       },
       "usage": [
-        "RenderTarget",
+        "Storage",
         "ShaderResource"
       ]
     },

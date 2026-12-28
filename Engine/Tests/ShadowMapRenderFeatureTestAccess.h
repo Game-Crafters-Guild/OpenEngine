@@ -1,12 +1,12 @@
 #pragma once
 
-// Test-only seam onto private parts of ShadowMapRenderFeature: the kept static caster layers, the view fit's
-// scene reach and reuse test, and its narrowing to the measured receivers. Friended by ShadowMapRenderFeature.
+// Test-only seam onto private parts of ShadowMapRenderFeature. Friended by ShadowMapRenderFeature.
 
 #include "Engine/Rendering/CameraUtils.h"
 #include "Engine/Rendering/ShadowMapRenderFeature.h"
 #include "Engine/Rendering/ShadowReceiverMeasurement.h"
 
+#include <optional>
 #include <utility>
 
 namespace GameEngine::Engine::Renderer
@@ -65,8 +65,24 @@ struct ShadowMapRenderFeatureTestAccess
     {
         constexpr uint64_t kPhysicalId = 0;
         constexpr uint32_t kResolution = 256;
+        constexpr bool kOutlineCulls = true;
         return ShadowMapRenderFeature::BuildCascadeCacheInputs(rs, viewId, fd, cascadeIndex, kPhysicalId, kResolution,
-                                                               false, fitFreeze, cache, cascadeIndex);
+                                                               false, fitFreeze, kOutlineCulls, cache, cascadeIndex);
+    }
+    // The fit of the depth that cascade c of the view holds, which the view samples it through; nullopt before the
+    // cascade drew.
+    static std::optional<ShadowMapRenderFeature::CascadeContentFit> ContentFit(const ShadowMapRenderFeature& feature,
+                                                                              Rendering::ViewId viewId, uint32_t c)
+    {
+        const auto it = feature.m_CascadeContentFit.find(viewId);
+        if (it == feature.m_CascadeContentFit.end() || !it->second[c].Valid)
+            return std::nullopt;
+        return it->second[c];
+    }
+    // How far a lookup reads around its receiver in a cascade of half extent `halfExtent`, in world units.
+    static float ReceiverReachWorld(const ShadowMapRenderFeature& feature, float halfExtent)
+    {
+        return feature.ReceiverReachWorld(halfExtent);
     }
     // The cascade cache's stats of the view since the previous call.
     static CascadeShadowCache::StatsWindow ConsumeCascadeCacheStats(ShadowMapRenderFeature& feature,
@@ -97,6 +113,59 @@ struct ShadowMapRenderFeatureTestAccess
                 narrowed |= 1u << cascade;
         }
         return narrowed;
+    }
+    // Temporal noise phase uploaded in shadowDebug[2] for the view and frame index.
+    static float ResolveTemporalNoisePhase(const RenderServices& services, Rendering::ViewId viewId,
+                                           uint32_t frameIndex)
+    {
+        return ShadowMapRenderFeature::ResolveTemporalNoisePhase(services, viewId, frameIndex);
+    }
+    // Conservative pre-Declare gate for skipping cascade GPU culling and draw-stream scatter.
+    static bool ShouldSkipCachedCascadeCull(const CascadeShadowCache& cache, Rendering::ViewId viewId,
+                                            uint32_t cascadeIndex, const CascadeRenderInputs& depthInputs,
+                                            DepthUnderDrawKind pendingUnderDraw, bool cacheEnabled,
+                                            bool verifyStaticLayers, bool hasRecentPhysical,
+                                            bool hasTransmissiveCasters)
+    {
+        return ShadowMapRenderFeature::ShouldSkipCachedCascadeCull(
+            cache, viewId, cascadeIndex, depthInputs, pendingUnderDraw, cacheEnabled,
+            verifyStaticLayers, hasRecentPhysical, hasTransmissiveCasters);
+    }
+    // Marks a cascade slot as adopted and settled across two Evaluate + OnRendered cycles.
+    static void SeedSettledCascade(ShadowMapRenderFeature& feature, RenderServices& services,
+                                   Rendering::ViewId viewId, uint32_t cascadeIndex,
+                                   const CascadeFrameData& frameData, Rendering::TextureHandle physical,
+                                   Rendering::RenderGraph::RGFrame* adoptedFrame,
+                                   uint64_t adoptedFrameIndex)
+    {
+        feature.m_Initialized = true;
+        auto& adopted = feature.m_ShadowMapByView[viewId];
+        adopted.Physical = physical;
+        adopted.AdoptedFor.Frame = adoptedFrame;
+        adopted.AdoptedFor.FrameIndex = adoptedFrameIndex;
+        adopted.Resolution = feature.GetConfig().Resolution;
+        const uint32_t slot = CascadeShadowCache::kDepthSlotBase + cascadeIndex;
+        const CascadeRenderInputs inputs = ShadowMapRenderFeature::BuildCascadeCacheInputs(
+            services, viewId, frameData, cascadeIndex, static_cast<uint64_t>(physical),
+            feature.GetConfig().Resolution, /*hasContributorCommands=*/false,
+            feature.m_FitFreezeEnabled, feature.CasterOutlineCulls(), feature.m_CascadeShadowCache, slot);
+        feature.m_CascadeShadowCache.Evaluate(viewId, slot, 1u, inputs, true, feature.m_FitFreezeEnabled);
+        feature.m_CascadeShadowCache.OnRendered(viewId, slot, inputs);
+        feature.m_CascadeShadowCache.Evaluate(viewId, slot, 2u, inputs, true, feature.m_FitFreezeEnabled);
+        feature.m_CascadeShadowCache.OnRendered(viewId, slot, inputs);
+    }
+    // Replaces the adopted RGFrame stamp for a view's pooled shadow map.
+    static void SetAdoptedStamp(ShadowMapRenderFeature& feature, Rendering::ViewId viewId,
+                                Rendering::RenderGraph::RGFrame* frame, uint64_t frameIndex)
+    {
+        auto& adopted = feature.m_ShadowMapByView[viewId];
+        adopted.AdoptedFor.Frame = frame;
+        adopted.AdoptedFor.FrameIndex = frameIndex;
+    }
+    // The square that SetEyeReaderSquares declared for the view, or null.
+    static const CascadeEyeReaderSquare* EyeReaderSquare(const ShadowMapRenderFeature& feature, Rendering::ViewId viewId)
+    {
+        return feature.FindEyeReaderSquare(viewId);
     }
 };
 } // namespace GameEngine::Engine::Renderer

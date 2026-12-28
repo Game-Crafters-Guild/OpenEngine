@@ -10,6 +10,10 @@
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <utility>
+
 namespace GameEngine::SplineRecipes
 {
 namespace
@@ -41,11 +45,16 @@ void ForEachRecipeOfKind(ECS::World& world, VisitT&& visit)
 template <typename VisitT>
 void ForEachRecipe(ECS::World& world, VisitT&& visit)
 {
-    ForEachRecipeOfKind<Components::SplineExtrude>(world, visit);
-    ForEachRecipeOfKind<Components::SplineWall>(world, visit);
-    ForEachRecipeOfKind<Components::SplineFence>(world, visit);
-    ForEachRecipeOfKind<Components::SplinePlacement>(world, visit);
-    ForEachRecipeOfKind<Components::SplinePaving>(world, visit);
+    ForEachRecipeOfKind<Components::SplinePlacement>(
+        world, [&visit](ECS::EntityHandle recipe) { visit(RecipeKind::Placement, recipe); });
+    ForEachRecipeOfKind<Components::SplineFence>(
+        world, [&visit](ECS::EntityHandle recipe) { visit(RecipeKind::Fence, recipe); });
+    ForEachRecipeOfKind<Components::SplinePaving>(
+        world, [&visit](ECS::EntityHandle recipe) { visit(RecipeKind::Paving, recipe); });
+    ForEachRecipeOfKind<Components::SplineExtrude>(
+        world, [&visit](ECS::EntityHandle recipe) { visit(RecipeKind::Extrude, recipe); });
+    ForEachRecipeOfKind<Components::SplineWall>(
+        world, [&visit](ECS::EntityHandle recipe) { visit(RecipeKind::Wall, recipe); });
 }
 
 } // namespace
@@ -55,38 +64,76 @@ void RecipeBuildStates::BeginUpdate(const ECS::World& world)
     const uint64 resetGeneration = world.GetLifecycleResetGeneration();
     if (m_World != &world || m_WorldResetGeneration != resetGeneration)
     {
-        m_Entries.Clear();
+        for (KindEntries& entries : m_Entries)
+            entries.Clear();
+        m_Changed = true;
         m_SettledAtLastUpdate = false;
     }
     m_World = &world;
     m_WorldResetGeneration = resetGeneration;
-    ++m_VisitStamp;
 }
 
-void RecipeBuildStates::Set(ECS::EntityHandle recipe, BuildState state, std::string_view reason)
+void RecipeBuildStates::Set(RecipeKind kind, ECS::EntityHandle recipe, BuildState state, std::string_view reason)
 {
-    Entry& entry = m_Entries.GetOrInsert(recipe);
-    entry.State = state;
-    entry.Reason.assign(reason);
-    entry.VisitStamp = m_VisitStamp;
+    KindEntries& entries = m_Entries[static_cast<size_t>(kind)];
+    Entry* entry = entries.Find(recipe);
+    if (entry && entry->State == state && entry->Reason == reason)
+        return;
+    if (!entry)
+        entry = &entries.GetOrInsert(recipe);
+    entry->State = state;
+    entry->Reason.assign(reason);
+    m_Changed = true;
+}
+
+void RecipeBuildStates::Erase(RecipeKind kind, ECS::EntityHandle recipe)
+{
+    m_Changed |= m_Entries[static_cast<size_t>(kind)].Erase(recipe);
+}
+
+void RecipeBuildStates::KeepOnly(RecipeKind kind, std::span<const ECS::EntityHandle> recipes)
+{
+    m_Changed |= m_Entries[static_cast<size_t>(kind)].EraseIf(
+                     [recipes](ECS::EntityHandle recipe, const Entry&)
+                     { return !std::binary_search(recipes.begin(), recipes.end(), recipe); }) > 0u;
+}
+
+bool RecipeBuildStates::Counts(size_t kind, ECS::EntityHandle recipe) const
+{
+    return std::none_of(m_Entries.begin() + static_cast<std::ptrdiff_t>(kind) + 1, m_Entries.end(),
+                        [recipe](const KindEntries& later) { return later.Contains(recipe); });
 }
 
 void RecipeBuildStates::FailEveryRecipe(ECS::World& world, std::string_view reason)
 {
-    ForEachRecipe(world, [&](ECS::EntityHandle recipe) { Set(recipe, BuildState::Failed, reason); });
+    for (KindEntries& entries : m_Entries)
+        entries.Clear();
+    ForEachRecipe(world, [this, reason](RecipeKind kind, ECS::EntityHandle recipe)
+                  { Set(kind, recipe, BuildState::Failed, reason); });
 }
 
-void RecipeBuildStates::EndUpdate(ECS::World& world)
+void RecipeBuildStates::EndUpdate(bool recipesWait)
 {
-    m_Entries.EraseIf([this](ECS::EntityHandle, const Entry& entry) { return entry.VisitStamp != m_VisitStamp; });
-    m_Failures.clear();
-    for (const auto& [recipe, entry] : m_Entries)
+    if (std::exchange(m_Changed, false))
     {
-        if (entry.State != BuildState::Failed)
-            continue;
-        m_Failures.push_back({recipe, BuildState::Failed});
+        m_Failures.clear();
+        m_AnyWaits = false;
+        for (size_t kind = 0; kind < m_Entries.size(); ++kind)
+        {
+            for (const auto& [recipe, entry] : m_Entries[kind])
+            {
+                if (entry.State == BuildState::Built || !Counts(kind, recipe))
+                    continue;
+                if (entry.State == BuildState::Failed)
+                    m_Failures.push_back({recipe, BuildState::Failed});
+                else
+                    m_AnyWaits = true;
+            }
+        }
+        std::ranges::sort(m_Failures, {}, &RecipeStatus::Recipe);
     }
-    m_SettledAtLastUpdate = IsSceneSettled(world);
+    // Every recipe has a state: each controller sees a new one in the update that follows it.
+    m_SettledAtLastUpdate = !m_AnyWaits && !recipesWait;
 }
 
 const RecipeBuildStates::Entry* RecipeBuildStates::Find(const ECS::World& world,
@@ -94,7 +141,12 @@ const RecipeBuildStates::Entry* RecipeBuildStates::Find(const ECS::World& world,
 {
     if (m_World != &world || m_WorldResetGeneration != world.GetLifecycleResetGeneration())
         return nullptr;
-    return m_Entries.Find(recipe);
+    for (size_t kind = m_Entries.size(); kind-- > 0;)
+    {
+        if (const Entry* entry = m_Entries[kind].Find(recipe))
+            return entry;
+    }
+    return nullptr;
 }
 
 RecipeStatus RecipeBuildStates::StateOf(ECS::World& world, ECS::EntityHandle recipe) const
@@ -114,7 +166,7 @@ std::string_view RecipeBuildStates::ReasonOf(ECS::World& world, ECS::EntityHandl
 bool RecipeBuildStates::IsSceneSettled(ECS::World& world) const
 {
     bool settled = true;
-    ForEachRecipe(world, [&](ECS::EntityHandle recipe)
+    ForEachRecipe(world, [&](RecipeKind, ECS::EntityHandle recipe)
     {
         const BuildState state = StateOf(world, recipe).State;
         if (state == BuildState::Pending || state == BuildState::Held)

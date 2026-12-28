@@ -242,7 +242,7 @@ bool ScriptMenuRegistry::TryRegisterManagedBridge(CoreCLRHost& clrHost)
     const std::string methodName = "RegisterMenuSnapshotCallback";
 
     void* fnPtr = clrHost.GetManagedFunction(
-        dllPath.string(), "GameEngine.Editor.Managed.EditorMenuBridge, GameEngine.Editor.Managed", methodName);
+        dllPath, "GameEngine.Editor.Managed.EditorMenuBridge, GameEngine.Editor.Managed", methodName);
     if (!fnPtr)
     {
         Logger::Log::Warning("ScriptMenuRegistry: failed to resolve EditorMenuBridge.RegisterMenuSnapshotCallback");

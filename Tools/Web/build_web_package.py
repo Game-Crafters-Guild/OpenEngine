@@ -72,6 +72,10 @@ kLibraryDir = kRepoRoot / "Apps" / "WebLibrary"
 kFacadeDir = kLibraryDir / "ts"
 
 kPackageName = "@game-crafters-guild/openengine-web"
+kPackageKeywords = ["webgpu", "3d", "game-engine", "renderer", "ecs", "gltf", "wasm"]
+kHomepage = "https://openengine.dev/"
+# The public repository that holds this folder's source and takes the package's issues.
+kSourceRepository = "https://github.com/Game-Crafters-Guild/OpenEngine"
 kBuilds = ("st", "mt")
 kFacadeName = "opengine.mjs"
 kBindingName = "opengine-core-binding.js"
@@ -143,6 +147,8 @@ kRepoNotices = (
            "Tools/Web/licenses/CC0-1.0.txt", PackageOnly=True),
 )
 kWasmMagic = b"\0asm"
+# The target of a Markdown link, without its optional title.
+kMarkdownLink = re.compile(r"\]\(([^)\s]+)[^)]*\)")
 kReleaseTag = re.compile(r"^v(\d{4}\.\d{1,2}\.\d+)(?:-(alpha|beta)\.\d+)?$")
 
 # The examples import the library by this specifier; in the source tree the import map points
@@ -336,6 +342,11 @@ def WritePackageJson(out: Path, version: str) -> None:
         "name": kPackageName,
         "version": version,
         "description": facade["description"],
+        "keywords": kPackageKeywords,
+        "homepage": kHomepage,
+        "repository": {"type": "git", "url": f"git+{kSourceRepository}.git",
+                       "directory": kLibraryDir.relative_to(kRepoRoot).as_posix()},
+        "bugs": f"{kSourceRepository}/issues",
         "license": "MIT",
         "type": "module",
         "types": "./opengine.d.ts",
@@ -492,6 +503,20 @@ def PackProblems(image: bytes, archiveTool: Path) -> list[str]:
     return []
 
 
+def DocumentLinkProblems(out: Path) -> list[str]:
+    """The relative links of the package's documents that open no file or folder of the package at `out`."""
+    problems = []
+    for name in kDocuments:
+        for target in kMarkdownLink.findall((out / name).read_text(encoding="utf-8")):
+            path = target.partition("#")[0]
+            if not path or re.match(r"[a-z][a-z0-9+.-]*:", path):
+                continue
+            file = (out / path).resolve()
+            if not (file.is_relative_to(out.resolve()) and file.exists()):
+                problems.append(f"{name} links {target}, which is not in the package")
+    return problems
+
+
 def Check(out: Path, archiveTool: Path, allowStub: bool, reportSizes: bool) -> list[str]:
     """Problems with the package at `out`. With `reportSizes`, a complete package also prints its
     compressed sizes (gzip 9 and brotli 11 over the whole package: minutes; a report, not a check)."""
@@ -503,6 +528,7 @@ def Check(out: Path, archiveTool: Path, allowStub: bool, reportSizes: bool) -> l
             problems.append(f"examples/{page}/index.html is missing")
     if problems:
         return problems
+    problems += DocumentLinkProblems(out)
     for build in kBuilds:
         problems += ModuleProblems(out, build, allowStub)
     image = JoinPack(out)

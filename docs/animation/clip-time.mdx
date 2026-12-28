@@ -1,0 +1,39 @@
+---
+title: Clip time
+description: Reading the time of the clip an Animator plays with AnimatorApi.GetTime, and moving it with AnimatorApi.Seek.
+sidebar:
+  order: 4
+---
+
+Each skinned mesh under an Animator plays its clip on a *playback clock*. The clock of a world advances once per frame for all meshes that play clips of one length at one speed, and a mesh keeps only its place on that clock. So the engine does not write a time into each mesh every frame: it computes the time when something asks for it.
+
+## Reading the time from a script
+
+`AnimatorApi.GetTime` returns the clip time in seconds that an entity plays now. Pass the entity with the `Animator`: the call reads the first animated mesh under it. An entity that plays a clip itself (it has an `AnimatorRef` or a `HumanoidRetargeterComponent`) gives its own time.
+
+```csharp title="Restart a swing after 0.6 seconds"
+public sealed class SwingTimer : GameSystem
+{
+    // The entity whose Animator plays the swing.
+    public Entity Knight;
+
+    public override void OnUpdate(float deltaTime)
+    {
+        float time = AnimatorApi.GetTime(World, Knight);
+        if (time > 0.6f)
+            AnimatorApi.Seek(World, Knight, 0.0f);
+    }
+}
+```
+
+Call it on the main thread, where a C# system runs. An entity that plays no clip, an entity that is not alive, or a call from another thread throws `InvalidOperationException`, and the message names the fix.
+
+## Moving the time
+
+`AnimatorApi.Seek` moves every mesh under the Animator to a time in seconds. The meshes play on from that time in the next frame. A seek does not fire the events it jumps over; an event at the time of the seek fires in the next frame that plays. Two seeks to the same time in two frames are two seeks: each starts the clip from that time again. An Animator whose start still waits for its clip or its model begins at the time of the seek, or at the start of its section when it has one.
+
+## What the component holds
+
+`AnimatorRef` keeps the time of a mesh at its last seek or play in `AnchorTime`, `PrevAnchorTime` and `BlendAnchor`. These fields are not the current time. A C# script can read them but cannot write them. A scene save, a prefab, a duplicate, the snapshot that Play takes and an undo step write the times the mesh has at that moment into these fields, so a mesh plays on from the saved time.
+
+A `HumanoidRetargeterComponent` that plays its own clip keeps its time at the last start in `ClipAnchorSeconds`, which a script can read but cannot write. Read its time with `AnimatorApi.GetTime` on its entity.

@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 #include "LogCapture.h"
@@ -224,4 +226,29 @@ TEST(RetargetMapTest, BuildDefaultProducesLoadedMapForCommonChains)
     ASSERT_EQ(map->ChainMap().size(), 2u);
     EXPECT_EQ(map->ChainMap()[0].Kind, ChainKind::Spine);
     EXPECT_EQ(map->ChainMap()[1].Kind, ChainKind::LeftArm);
+}
+
+// A save puts a new file in place of the retarget map's file and never writes into the old one, so a save that fails keeps
+// the old file whole. A hard link to the old file keeps its bytes.
+TEST(RetargetMap, ASaveReplacesTheFileAndDoesNotWriteIntoIt)
+{
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() / "ge_retarget_map_save_replaces";
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    std::filesystem::create_directories(folder);
+    const std::filesystem::path file = folder / "Saved.retargetmap.json";
+    std::ofstream(file, std::ios::binary) << "{}";
+    std::filesystem::create_hard_link(file, folder / "Saved.link");
+
+    RetargetMap asset(GUID(), file);
+    ASSERT_TRUE(asset.Load());
+    ASSERT_TRUE(asset.SaveToPath(file));
+
+    std::ifstream link(folder / "Saved.link", std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(link), std::istreambuf_iterator<char>()), "{}");
+    link.close();
+    std::ifstream saved(file, std::ios::binary);
+    EXPECT_NE(std::string(std::istreambuf_iterator<char>(saved), std::istreambuf_iterator<char>()), "{}");
+    saved.close();
+    std::filesystem::remove_all(folder, ec);
 }

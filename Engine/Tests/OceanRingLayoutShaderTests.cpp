@@ -1,10 +1,14 @@
 #include <gtest/gtest.h>
 
+#include "Mathematics/Angle.h"
+#include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector2.h"
 #include "Mathematics/Vector4.h"
 #include "Ocean/OceanAnchor.h"
 #include "Ocean/OceanTypes.h"
 #include "OceanRingMesh.h"
+#include "Rendering/Camera/CameraTypes.h"
+#include "Rendering/Common/Frustum.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
@@ -313,6 +317,56 @@ TEST_F(OceanRingLayoutShaderTest, CellUnderTheCameraIsFineNearTheSeaAndTracksHei
     }
     // The default density: 20 m / 24 cells under a camera up to 20 m above the sea.
     EXPECT_FLOAT_EQ(ExpectedCellUnderCamera(1.7f, cells), 20.0f / 24.0f);
+}
+
+TEST_F(OceanRingLayoutShaderTest, OnlyDropsWholeRingsBeyondTheDisplacedSurfaceInView)
+{
+    using namespace Mathematics;
+    const Vector3 down(0.0f, -0.64278764f, 0.76604444f);
+    const Vector3 up(0.0f, 1.0f, 0.0f);
+    CameraData camera{};
+    camera.proj = Matrix4x4::PerspectiveReverseZ(ToRadians(42.0f), 16.0f / 9.0f, 0.5f, 600.0f);
+    OceanParamsGPU params{};
+    params.RingEyeX = kCameraX;
+    params.RingEyeZ = kCameraZ;
+    params.FFTCascadeCount = 16u;
+    params.DynamicWavesAvailable = 1u;
+    for (const uint32 cells : {8u, 24u, 64u})
+    {
+        params.RingCellsPerTile = static_cast<float>(cells);
+        const OceanRingMesh mesh = BuildOceanRingMesh(cells);
+        ASSERT_EQ(mesh.IndexCounts.back(), mesh.Indices.size());
+        for (const float height : {36.0f, 79.9f, 80.0f})
+        {
+            SCOPED_TRACE(::testing::Message() << "cells=" << cells << " height=" << height);
+            const Vector3 eye(kCameraX, height, kCameraZ);
+            params.RingEyeY = height;
+            camera.viewProjRel = camera.proj * Matrix4x4::LookAt(eye, eye + down, up);
+            const uint32 count = OceanRingIndexCount(mesh.IndexCounts, params, camera);
+            ASSERT_LT(count, mesh.Indices.size());
+            ASSERT_GT(count, 0u);
+            ASSERT_EQ(count % 3u, 0u);
+            EXPECT_NE(std::find(mesh.IndexCounts.begin(), mesh.IndexCounts.end(), count), mesh.IndexCounts.end());
+
+            // Use the actual snapped and morphed GPU positions. The entire triangle, expanded
+            // by all possible vertex displacements, must miss at least one frustum plane.
+            const auto placed = Place(mesh, height, params.RingCellsPerTile);
+            ASSERT_EQ(placed.size(), mesh.Vertices.size());
+            Vector4 planes[6];
+            ExtractFrustumPlanes(camera.viewProjRel, planes);
+            const float xz = params.MaxHorizontalDisplacement;
+            const float y = params.MaxVerticalDisplacement + params.DynWavesDisplacementClamp;
+            for (size_t i = count; i < mesh.Indices.size(); i += 3u)
+            {
+                const auto& a = placed[mesh.Indices[i]];
+                const auto& b = placed[mesh.Indices[i + 1u]];
+                const auto& c = placed[mesh.Indices[i + 2u]];
+                const Vector3 low(std::min({a.X, b.X, c.X}) - xz, -y, std::min({a.Z, b.Z, c.Z}) - xz);
+                const Vector3 high(std::max({a.X, b.X, c.X}) + xz, y, std::max({a.Z, b.Z, c.Z}) + xz);
+                ASSERT_FALSE(TestAabbFrustum(low, high, planes)) << "index " << i;
+            }
+        }
+    }
 }
 
 TEST_F(OceanRingLayoutShaderTest, RaisingTheCameraAcrossAResizeMovesNoVertex)

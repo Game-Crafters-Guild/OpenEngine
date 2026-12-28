@@ -71,38 +71,14 @@ struct DescriptorHeap
         freeSlots[0] = false; // Reserve index 0 as invalid
     }
 
-    uint32_t AllocateDescriptor()
+    uint32_t AllocateDescriptor(uint32_t limit)
     {
-        if (usedDescriptors >= maxDescriptors - 1)
-        {
-            Logger::Log::Error("DescriptorHeap '{}' is full ({} descriptors)", debugName, maxDescriptors);
-            return 0; // Invalid index
-        }
-
-        // Find next free slot
-        while (nextFreeIndex < maxDescriptors && !freeSlots[nextFreeIndex])
-        {
-            nextFreeIndex++;
-        }
-
-        if (nextFreeIndex >= maxDescriptors)
-        {
-            // Wrap around and search from beginning
-            for (uint32_t i = 1; i < maxDescriptors; ++i)
-            {
-                if (freeSlots[i])
-                {
-                    nextFreeIndex = i;
-                    break;
-                }
-            }
-        }
-
-        if (nextFreeIndex >= maxDescriptors || !freeSlots[nextFreeIndex])
-        {
-            Logger::Log::Error("DescriptorHeap '{}': no free descriptor found", debugName);
+        // FreeDescriptor moves the cursor back to any released slot below it.
+        // The shared heap can extend beyond the end of the texture binding.
+        while (nextFreeIndex < limit && !freeSlots[nextFreeIndex])
+            ++nextFreeIndex;
+        if (nextFreeIndex >= limit)
             return 0;
-        }
 
         uint32_t index = nextFreeIndex;
         freeSlots[index] = false;
@@ -147,6 +123,8 @@ class BindlessResourceManager::Impl
 
     // Descriptor heaps for different resource types
     std::unique_ptr<DescriptorHeap> m_MainHeap;
+    uint32_t m_TextureSlotCount = 0;
+    bool m_TextureCapacityReported = false;
     std::unique_ptr<DescriptorHeap> m_SamplerHeap;
 
     // Handle generation
@@ -156,9 +134,9 @@ class BindlessResourceManager::Impl
 
     // Generational free: descriptor indices freed by DestroyBindlessTexture
     // are parked here keyed by a manager-internal monotonic generation. They
-    // are not returned to the heap's free pool until framesInFlight
+    // are not returned to the heap's free pool until framesInFlight + 1
     // generations have elapsed, so any in-flight GPU work referencing the
-    // slot has drained.
+    // slot has drained (kParkFramesPastPacing states the extra frame).
     //
     // Why a manager-internal generation and not IDevice::GetFrameIndex():
     // GetFrameIndex returns the frame slot modulo MAX_FRAMES_IN_FLIGHT, so
@@ -175,6 +153,24 @@ class BindlessResourceManager::Impl
     std::vector<PendingFreeIndex> m_PendingFreeBufferIndices;
     uint64_t m_GenerationCounter = 0;
     uint32_t m_LastObservedFrameSlot = UINT32_MAX;
+    // A park lasts one frame past the pacing. A destroy in the render phase of frame N can be read by
+    // frame N, and an allocation or destroy in the update phase of frame N + framesInFlight runs before the
+    // BeginFrame that waits for frame N (FrameBufferAllocator::BeginFrame states the same rule).
+    static constexpr uint32_t kParkFramesPastPacing = 1;
+
+    // The texture that SetVacantTexture writes into element 0 and into each texture element whose park ends.
+    DescriptorSetHandle m_VacantSet{};
+    uint32_t m_VacantBinding = 0;
+    TextureHandle m_VacantTexture{};
+
+    // Caller must hold m_Mutex. The heap cannot issue `element` while the lock is held, so no
+    // registration write can land between this write and the heap's free.
+    void WriteVacantTextureLocked(uint32_t element)
+    {
+        if (!m_Device || !m_VacantSet.IsValid() || !m_VacantTexture.IsValid())
+            return;
+        m_Device->UpdateImageBinding(m_VacantSet, m_VacantBinding, m_VacantTexture, element);
+    }
 
     // Thread safety
     mutable std::mutex m_Mutex;
@@ -230,7 +226,7 @@ class BindlessResourceManager::Impl
     // back into the heap's free pool. Caller must hold m_Mutex. Also advances
     // the manager's monotonic generation counter when the observed device
     // frame slot changes, which is the trigger for "a new frame boundary has
-    // crossed." Called lazily from the allocate / destroy paths.
+    // crossed." Called from the allocate / destroy paths and once per frame by RetireExpiredFrees.
     void RetireExpiredFreesLocked()
     {
         if (!m_Device)
@@ -245,7 +241,7 @@ class BindlessResourceManager::Impl
             m_LastObservedFrameSlot = currentFrameSlot;
         }
         const uint64_t currentGeneration = m_GenerationCounter;
-        const uint32_t framesInFlight = std::max<uint32_t>(m_Device->GetFramesInFlight(), 1);
+        const uint32_t parkFrames = std::max<uint32_t>(m_Device->GetFramesInFlight(), 1) + kParkFramesPastPacing;
 
         auto retire = [&](std::vector<PendingFreeIndex>& pending, DescriptorHeap* heap)
         {
@@ -254,8 +250,17 @@ class BindlessResourceManager::Impl
             auto newEnd = std::remove_if(pending.begin(), pending.end(),
                 [&](const PendingFreeIndex& p)
                 {
-                    if (p.generationWhenFreed + framesInFlight <= currentGeneration)
+                    if (p.generationWhenFreed + parkFrames <= currentGeneration)
                     {
+                        // A buffer may also have occupied a slot inside the image binding.
+                        if (p.descriptorIndex < m_TextureSlotCount)
+                        {
+                            // No frame in flight reads the element now: the same rule lets the heap
+                            // issue it again. The element then names a live texture, not the
+                            // destroyed view of its last owner.
+                            WriteVacantTextureLocked(p.descriptorIndex);
+                            m_TextureCapacityReported = false;
+                        }
                         heap->FreeDescriptor(p.descriptorIndex);
                         return true;
                     }
@@ -301,7 +306,11 @@ bool BindlessResourceManager::Initialize(uint32_t maxBindlessTextures, uint32_t 
         return true;
     }
 
-    // Create main descriptor heap for textures and buffers
+    if (maxBindlessTextures > UINT32_MAX - maxBindlessBuffers || maxBindlessTextures + maxBindlessBuffers == 0)
+        return false;
+
+    m_Impl->m_TextureSlotCount = maxBindlessTextures;
+    m_Impl->m_TextureCapacityReported = false;
     m_Impl->m_MainHeap = std::make_unique<DescriptorHeap>(
         DescriptorHeapType::CBV_SRV_UAV,
         maxBindlessTextures + maxBindlessBuffers,
@@ -355,6 +364,8 @@ void BindlessResourceManager::Shutdown()
     m_Impl->m_DescriptorSets.clear();
     m_Impl->m_MainHeap.reset();
     m_Impl->m_SamplerHeap.reset();
+    m_Impl->m_VacantSet = {};
+    m_Impl->m_VacantTexture = {};
 
     m_Impl->m_Initialized = false;
 }
@@ -426,10 +437,18 @@ BindlessTextureHandle BindlessResourceManager::CreateBindlessTexture(const Bindl
     m_Impl->RetireExpiredFreesLocked();
 
     // Allocate descriptor index
-    uint32_t descriptorIndex = m_Impl->m_MainHeap->AllocateDescriptor();
+    const uint32_t descriptorIndex = m_Impl->m_MainHeap->AllocateDescriptor(m_Impl->m_TextureSlotCount);
     if (descriptorIndex == 0)
     {
-        Logger::Log::Error("BindlessResourceManager: no descriptor slot free for a bindless texture");
+        if (!m_Impl->m_TextureCapacityReported)
+        {
+            Logger::Log::Error("BindlessResourceManager: no descriptor slot free for a bindless texture "
+                               "({} slots including reserved slot 0). Reduce resident textures on this device.",
+                               m_Impl->m_TextureSlotCount);
+            m_Impl->m_TextureCapacityReported = true;
+        }
+        else
+            Logger::Log::Debug("BindlessResourceManager: bindless texture slots are still full");
         return kInvalidBindlessTexture;
     }
 
@@ -521,6 +540,23 @@ void BindlessResourceManager::DestroyBindlessTexture(BindlessTextureHandle handl
     m_Impl->InvalidateStats();
 }
 
+void BindlessResourceManager::SetVacantTexture(DescriptorSetHandle set, uint32_t binding, TextureHandle texture)
+{
+    std::lock_guard<std::mutex> lock(m_Impl->m_Mutex);
+    assert(set.IsValid() && texture.IsValid() && "SetVacantTexture needs the texture array's set and a live texture");
+    m_Impl->m_VacantSet = set;
+    m_Impl->m_VacantBinding = binding;
+    m_Impl->m_VacantTexture = texture;
+    // Element 0 is the "not set" index: the heap never issues it, so no registration writes it.
+    m_Impl->WriteVacantTextureLocked(0);
+}
+
+void BindlessResourceManager::RetireExpiredFrees()
+{
+    std::lock_guard<std::mutex> lock(m_Impl->m_Mutex);
+    m_Impl->RetireExpiredFreesLocked();
+}
+
 // Bindless buffer management
 BindlessBufferHandle BindlessResourceManager::CreateBindlessBuffer(const BindlessBufferDesc& desc)
 {
@@ -541,7 +577,7 @@ BindlessBufferHandle BindlessResourceManager::CreateBindlessBuffer(const Bindles
     m_Impl->RetireExpiredFreesLocked();
 
     // Allocate descriptor index
-    uint32_t descriptorIndex = m_Impl->m_MainHeap->AllocateDescriptor();
+    const uint32_t descriptorIndex = m_Impl->m_MainHeap->AllocateDescriptor(m_Impl->m_MainHeap->maxDescriptors);
     if (descriptorIndex == 0)
     {
         Logger::Log::Error("BindlessResourceManager: no descriptor slot free for a bindless buffer");

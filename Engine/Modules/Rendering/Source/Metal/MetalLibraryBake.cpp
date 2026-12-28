@@ -2,6 +2,7 @@
 
 #include "MetalShaderTranslator.h"
 
+#include "FileSystem/SharedFileRead.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/SpecializationConstants.h"
 #include "Rendering/ShaderCache/MetalLibraryArchive.h"
@@ -15,7 +16,6 @@
 #include <cstring>
 #include <format>
 #include <fstream>
-#include <iterator>
 #include <optional>
 
 namespace GameEngine::Rendering
@@ -23,13 +23,6 @@ namespace GameEngine::Rendering
 
 namespace
 {
-
-// The bytes of @p file, text or binary. Empty when it cannot be read.
-std::string ReadFileBytes(const std::filesystem::path& file)
-{
-    std::ifstream in(file, std::ios::binary);
-    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-}
 
 std::optional<MetalShaderStage> StageFromName(std::string_view name)
 {
@@ -66,6 +59,7 @@ std::vector<StageBytes> FindStageBytes(std::span<const std::filesystem::path> ro
 {
     std::vector<StageBytes> found;
     std::vector<ShaderPackageChunkView> chunks;
+    ByteBuffer bytes;
     for (const std::filesystem::path& root : roots)
     {
         std::error_code ec;
@@ -79,8 +73,9 @@ std::vector<StageBytes> FindStageBytes(std::span<const std::filesystem::path> ro
             if (looseStage &&
                 !std::binary_search(sizes.begin(), sizes.end(), static_cast<uint32_t>(it->file_size(ec))))
                 continue;
-            const std::string bytes = ReadFileBytes(it->path());
-            const std::span<const uint8_t> view(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+            if (!ReadFileBytesShared(it->path(), bytes))
+                continue;
+            const std::span<const uint8_t> view = bytes;
             if (looseStage)
             {
                 AddRecordedBytes(view, hashes, sizes, found);
@@ -153,7 +148,8 @@ MetalLibraryBake BakeMetalLibraries(const std::filesystem::path& recordFile,
                                     const std::filesystem::path& workDir, const MetalLibraryCompiler& compile)
 {
     MetalLibraryBake bake;
-    const std::string text = ReadFileBytes(recordFile);
+    String text;
+    ReadFileTextShared(recordFile, text);
     std::vector<ShaderStageRecord> records;
     ShaderStageRecord parsed;
     for (std::string_view line : Split(text, '\n'))
@@ -216,18 +212,17 @@ MetalLibraryBake BakeMetalLibraries(const std::filesystem::path& recordFile,
         return bake;
     compile(jobs, MetalLibraryCompileFlags(kShippedFastMath));
 
-    std::vector<std::string> libraries(jobs.size());
+    std::vector<ByteBuffer> libraries(jobs.size());
     std::vector<MetalLibraryArchiveEntry> compiled;
     for (size_t i = 0; i < jobs.size(); ++i)
     {
-        libraries[i] = ReadFileBytes(jobs[i].Library);
-        if (libraries[i].empty())
+        if (!ReadFileBytesShared(jobs[i].Library, libraries[i]) || libraries[i].Size() == 0)
         {
             bake.FailedStages.push_back(std::format("{} stage {} (MSL '{}')", jobStages[i],
                                                     jobs[i].Source.stem().string(), jobs[i].Source.string()));
             continue;
         }
-        entries[i].Library = std::span(reinterpret_cast<const uint8_t*>(libraries[i].data()), libraries[i].size());
+        entries[i].Library = libraries[i];
         compiled.push_back(entries[i]);
     }
     bake.CompiledStages = static_cast<uint32_t>(compiled.size());

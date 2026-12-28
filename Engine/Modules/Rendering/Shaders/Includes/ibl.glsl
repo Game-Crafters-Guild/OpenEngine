@@ -31,6 +31,8 @@ vec3 ge_iblGrabThroughput = vec3(0.0);
 #include "compat_profile.glsl"  // GE_TAP_LOD0
 #include "standard_pbr.glsl"   // GE_SchlickFresnelRoughness + the F0 = mix(0.04, base, metallic) convention
 #include "surface_io.glsl"     // SurfaceOutput
+#include "environment_horizon.glsl" // GE_HorizonJoinedDirection
+#include "water_light.glsl"    // ge_waterLight + GE_WaterSkyShare
 
 // DDGI is an IBL-diffuse-term REPLACEMENT (see the irr formation below), so
 // it implicitly requires GE_IBL_ENABLED — there is no standalone DDGI path.
@@ -101,10 +103,10 @@ layout(set = 0, binding = 30) uniform sampler     ge_iblSampler;
 #define ge_irradianceCube samplerCube(ge_irradianceCubeTex, ge_iblSampler)
 #define ge_prefilterCube  samplerCube(ge_prefilterCubeTex, ge_iblSampler)
 #define ge_brdfLUT        sampler2D(ge_brdfLUTTex, ge_iblSampler)
-// The irradiance cube and the BRDF LUT are single-mip, so their taps are
-// GE_TAP_LOD0: explicit LOD 0 under compat, texture() on desktop, the same texel
-// either way. Implicit-derivative sampling is illegal in WGSL after a non-uniform
-// branch, and the cascade shadow filters (PCSS's early-outs) run before the IBL.
+// The irradiance cube and BRDF LUT each have one mip. GE_TAP_LOD0 uses level zero
+// in compatibility and early-cutoff passes, where implicit sampling would need
+// derivatives after non-uniform control flow.
+
 #else
 layout(set = 0, binding = 18) uniform samplerCube ge_irradianceCube;
 layout(set = 0, binding = 19) uniform samplerCube ge_prefilterCube;
@@ -204,6 +206,7 @@ vec3 GE_AmbientFloor(vec3 normalWS)
 // the thick path's cross-pixel exit reject reconstructs eye distance via the reverse-Z helpers — so
 // it's declared for every grab variant.
 #include "screen_space.glsl"
+#include "glass_screen_tap.glsl" // GE_GlassScreenTapShare, GE_CoverGlassScreenTap
 layout(set = 0, binding = 22) uniform sampler2D ge_sceneColor;
 #endif
 
@@ -436,15 +439,22 @@ vec3 GE_EvaluateIBL(SurfaceOutput so, vec3 V, vec3 positionRel)
                          : textureLod(ge_ddgiResolveIrradiance, resolveUV, 0.0).rgb;
     }
 #endif
+    // The water above the point takes its share of every read of the environment below: the sky's light came
+    // through it. The scene grab that glass refracts holds surfaces that are lit already and keeps its own.
+    vec3 waterSky = GE_WaterSkyShare(ge_waterLight);
+    irr *= waterSky;
     // Add the authored irradiance floor (AmbientLight) to the DIFFUSE budget only — irr stays the
     // pure sampled env so the sheen ambient below reuses it unchanged. Floor is exactly 0 without an
     // AmbientLight component, so (irr + 0.0) * baseColor == irr * baseColor (byte-identical).
-    vec3  diffuse = (irr + GE_AmbientFloor(N)) * so.baseColor;
+    vec3  diffuse = (irr + GE_AmbientFloor(N) * waterSky) * so.baseColor;
 
     // Specular split-sum: reconstruct with F0, not the roughness F — the LUT
     // bakes the grazing-angle Fresnel ramp into its bias term.
     float lod      = so.roughness * Env.prefilterMaxMip;        // linear; inverse of the generator mapping
-    vec3  prefDir  = GE_LocalReflectionDirection(positionRel, R);
+    // Over a surface's horizon plane (so.environmentHorizonUp) the read is mirrored above the plane and joined
+    // through it over this lobe's width (environment_horizon.glsl). The default up of zero leaves R exactly as it is.
+    vec3  skyR     = GE_HorizonJoinedDirection(R, so.environmentHorizonUp, GE_EnvironmentLobeHalfWidth(so.roughness));
+    vec3  prefDir  = GE_LocalReflectionDirection(positionRel, skyR);
     vec3  pref     = GE_SkyLightPrefilter(skyLight, prefDir, lod, so.iblGroundDarkening);
     // Optional (AmbientLight.AffectSpecular): also fill the primary reflection lobe with the floor as
     // a constant-radiance probe fallback, so it flows through the split-sum / multiscatter / horizon
@@ -503,6 +513,7 @@ vec3 GE_EvaluateIBL(SurfaceOutput so, vec3 V, vec3 positionRel)
         pref = GE_DDGICompositeReflection(pref, ddgiReflection, clamp(DDGIVolume.uParams1.w, 0.0, 1.0));
     }
 #endif
+    pref *= waterSky;
     vec2  ab       = GE_TAP_LOD0(ge_brdfLUT, vec2(NdotV, so.roughness)).rg;  // CLAMP_TO_EDGE sampler, no mips
     // Thin-film iridescence tints the reflected environment: substitute the iridescent
     // reflectance for F0 in the split-sum scale (the LUT bias term ab.y, baking the grazing
@@ -566,7 +577,7 @@ vec3 GE_EvaluateIBL(SurfaceOutput so, vec3 V, vec3 positionRel)
     // Env cube = the always-available background (no-grab variants, thumbnails) AND the
     // screen-edge / foreground-reject fallback for the screen-space path below.
     vec3  background = GE_SkyLightPrefilter(skyLight, refrDir, lod, so.iblGroundDarkening)
-                     * so.transmissionColor;
+                     * waterSky * so.transmissionColor;
   #ifdef GE_SCENECOLOR_GRAB
     // The depth prepass peels transmissive (RenderServices ExecuteDepthOnlyPass), so ge_sceneDepth
     // and the grab are opaque-only: the grab holds the scene BEHIND the glass disk, and the thick
@@ -577,14 +588,12 @@ vec3 GE_EvaluateIBL(SurfaceOutput so, vec3 V, vec3 positionRel)
     // the grab's texture V increases downward (negative viewport for Y-up), so the vertical component
     // is negated — same family as shadowUV.y = 1-y and the IBL (1-uv.y) flips.
     const float kThinRefractionStrength = 0.3;  // authored single-tap bend
-    const float kScreenEdgeFadeMargin   = 0.04; // screen-border fade back to the env cube
     vec2  ssScreenUV = gl_FragCoord.xy * ge_screenSize.zw;
     vec3  ssNv       = mat3(ge_viewRel) * N;
     vec2  ssOffset   = vec2(ssNv.x, -ssNv.y) * ((iorT - 1.0) * kThinRefractionStrength);
     ssOffset.x      *= ge_screenSize.y * ge_screenSize.z; // aspect (height/width) so x,y bend equally
     vec2  ssUV       = ssScreenUV + ssOffset;
-    vec2  ssEdge     = min(ssUV, vec2(1.0) - ssUV);
-    float ssEdgeFade = clamp(min(ssEdge.x, ssEdge.y) / kScreenEdgeFadeMargin, 0.0, 1.0);
+    float ssEdgeFade = GE_GlassScreenTapShare(ssUV);
     // The grab is stored at the pre-exposure P; this radiance is absolute until the adapter's output.
     vec3  ssBg       = textureLod(ge_sceneColor, clamp(ssUV, 0.0, 1.0), 0.0).rgb / GE_PreExposure() *
                        so.transmissionColor;
@@ -596,8 +605,8 @@ vec3 GE_EvaluateIBL(SurfaceOutput so, vec3 V, vec3 positionRel)
     // THICK path (two-surface, sphere-proxy): refract the view ray at the front face, walk the
     // authored thickness through the glass, refract again at an approximate back face, and sample the
     // grab at the PROJECTED exit point — so a glass sphere shows the inverted/magnified scene (the
-    // crystal-ball lens). Overwrites the thin ssBg only when the exit tap is valid; on entry-TIR /
-    // behind-camera / off-screen / foreground-occluded it leaves the thin tap standing.
+    // crystal-ball lens). The exit tap covers the thin one by its own share of the screen; on entry-TIR /
+    // behind-camera / off-screen / foreground-occluded the thin tap stands.
     {
         // World-unit path length the refracted ray travels per glass surface (authored, ~the sphere
         // radius). Total chord ~= 2x this. Drives the lens magnitude; physical, not a screen fudge.
@@ -622,12 +631,18 @@ vec3 GE_EvaluateIBL(SurfaceOutput so, vec3 V, vec3 positionRel)
             {
                 vec2 ndcE = clipE.xy / clipE.w;
                 vec2 uvE  = vec2(0.5 + 0.5 * ndcE.x, 0.5 - 0.5 * ndcE.y); // V grows downward
-                if (all(greaterThanEqual(uvE, vec2(0.0))) && all(lessThanEqual(uvE, vec2(1.0))))
+                float exitShare = GE_GlassScreenTapShare(uvE);
+                if (exitShare > 0.0)
                 {
+                    vec2  tapUV    = clamp(uvE, 0.0, 1.0);
                     float fragEye  = abs(P0.z); // == GE_EyeDepthFromRaw(gl_FragCoord.z, ssScreenUV)
-                    float sceneEye = GE_EyeDepthFromRaw(texelFetch(ge_sceneDepth, GE_ScreenTexel(uvE), 0).r, uvE);
+                    float sceneEye = GE_EyeDepthFromRaw(texelFetch(ge_sceneDepth, GE_ScreenTexel(tapUV), 0).r, tapUV);
                     if (sceneEye >= fragEye) // exit tap is behind the glass -> use it; else keep thin
-                        ssBg = textureLod(ge_sceneColor, uvE, 0.0).rgb / GE_PreExposure() * so.transmissionColor;
+                    {
+                        vec3 exitBg = textureLod(ge_sceneColor, tapUV, 0.0).rgb / GE_PreExposure() *
+                                      so.transmissionColor;
+                        GE_CoverGlassScreenTap(ssBg, ssEdgeFade, exitBg, exitShare);
+                    }
                 }
             }
             // Beer–Lambert volume absorption: the transmitted background deepens toward
@@ -700,7 +715,7 @@ vec3 GE_EvaluateIBL(SurfaceOutput so, vec3 V, vec3 positionRel)
 #endif
     float ccLod  = so.clearCoatRoughness * Env.prefilterMaxMip;
     vec3  ccPrefDir = GE_LocalReflectionDirection(positionRel, ccRefl);
-    vec3  ccPref = GE_SkyLightPrefilter(skyLight, ccPrefDir, ccLod, so.iblGroundDarkening);
+    vec3  ccPref = GE_SkyLightPrefilter(skyLight, ccPrefDir, ccLod, so.iblGroundDarkening) * waterSky;
     vec2  ccAb   = GE_TAP_LOD0(ge_brdfLUT, vec2(ccNdotV, so.clearCoatRoughness)).rg;
     float ccFc   = GE_SchlickFresnel(vec3(GE_DielectricF0Scalar(so.clearCoatIor)), ccNdotV).x * so.clearCoat;
     vec3  ccSpec = ccPref * (GE_DielectricF0Scalar(so.clearCoatIor) * ccAb.x + ccAb.y) * so.clearCoat;

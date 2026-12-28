@@ -25,10 +25,13 @@ struct SceneLoadFailure
     std::filesystem::path ErrorFile; // the file the error was raised in (may be an include)
     int ErrorLine = 0;               // 0 when unknown
 
-    // The load had already cleared the world when it failed, so the entities
-    // still in it are a partial instantiation of DocumentPath — neither the
-    // previously open scene nor a loaded scene.
+    // The load had already cleared the world when the memory for the entities ended. The scene that was open is gone,
+    // and the world is empty.
     bool WorldCleared = false;
+
+    // The scene itself reads. A prefab or a subscene that it names does not, and only a reload by itself needs that file: an
+    // open loads the scene without what the file has.
+    bool LacksOnlyAFile = false;
 
     // Entities in the world at the moment the failure was recorded.
     std::size_t EntitiesInWorld = 0;
@@ -52,17 +55,20 @@ struct SceneLoadDegraded
 
     std::size_t SkippedCount() const { return Census.skips.size(); }
 
-    // The subset a save would actually LOSE. The rest had its authored text preserved and re-emits
-    // verbatim, so warning about it as data loss would be crying wolf.
+    // The rows that a save loses: no other row is a reason to warn about lost data.
     std::size_t DroppedCount() const { return Census.DroppedCount(); }
 };
 
-// Whether a save is allowed to overwrite the source file of a scene that did not fully load.
+// Whether a save is allowed to overwrite the source file of a scene that did not fully load, or another scene that was
+// renamed to the path of the document.
 // Defaulting to Refuse is the point: every existing caller keeps the safe behaviour, and consent has
 // to be spelled out at the call site that obtained it.
 enum class DegradedSavePolicy
 {
     Refuse,
+    // As Refuse, but a terrain data file that another program changed stays as it is, and the scene is saved without
+    // the strokes for that file. They stay unsaved.
+    LeaveChangedTerrain,
     SaveAnyway,
 };
 

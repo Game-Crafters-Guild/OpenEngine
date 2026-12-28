@@ -9,6 +9,7 @@ namespace GameEngine::Animation
 {
 
 struct AnimationPose;
+struct EvaluationContext;
 class AnimationEventCollector;
 
 // Runtime state for a montage that is currently playing.
@@ -26,7 +27,8 @@ public:
     explicit MontageInstance(const AnimationMontage* montage);
 
     void Update(float deltaTime);
-    void EvaluatePose(float deltaTime, AnimationPose& outPose);
+    // Samples the montage's clip on the skeleton of `slotContext`, the context of the slot that plays the montage.
+    void EvaluatePose(const EvaluationContext& slotContext, AnimationPose& outPose);
 
     float GetBlendWeight() const;
     State GetState() const;

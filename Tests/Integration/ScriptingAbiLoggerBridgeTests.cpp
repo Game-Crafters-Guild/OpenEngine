@@ -62,6 +62,26 @@ TEST_F(ScriptingAbiLoggerBridge, AttachesFileSinkWhenNoSinksAndGeLogFileSet)
     EXPECT_NE(text.find("[BridgeTest] Hello from GE_Log"), std::string::npos);
 }
 
+// The Editor names its log file in GE_LOGFILE. A folder with letters that no single code page holds (Greek and Hebrew
+// here) reaches the native logger's file sink as written.
+TEST_F(ScriptingAbiLoggerBridge, AttachesFileSinkAtAGeLogFilePathWithLettersOutsideTheCodePage)
+{
+    using Logger::Log;
+
+    GameEngine::ResetNativeLoggerBridgeForTests();
+    EXPECT_EQ(Log::GetSinkCount(), static_cast<size_t>(0));
+
+    const path logPath = m_Folder.Path() / GameEngine::PathFromUtf8("\xCE\xA9\xD7\x90") / "bridge.log";
+    const GameEngine::Testing::ScopedEnvVar logFile("GE_LOGFILE", GameEngine::PathToUtf8(logPath));
+
+    const char* msg = "[BridgeTest] Hello from GE_Log in a folder outside the code page";
+    ASSERT_EQ(GE_Log(GE_Log_Info, msg, static_cast<uint32_t>(strlen(msg))), GE_Result_Ok);
+    Log::Flush();
+
+    ASSERT_TRUE(exists(logPath)) << "the native logger did not open the file that GE_LOGFILE names";
+    EXPECT_NE(ReadAllText(logPath).find("outside the code page"), std::string::npos);
+}
+
 TEST_F(ScriptingAbiLoggerBridge, RespectsPreconfiguredSinksAndIgnoresGeLogFile)
 {
     using Logger::Log;
@@ -77,7 +97,7 @@ TEST_F(ScriptingAbiLoggerBridge, RespectsPreconfiguredSinksAndIgnoresGeLogFile)
     Log::Initialize(cfg);
 
     Logger::FileSink::Config fileCfg;
-    fileCfg.filename = preconfiguredPath.string();
+    fileCfg.path = preconfiguredPath;
     fileCfg.append = false;
     fileCfg.minLevel = Logger::LogLevel::Debug;
     fileCfg.includeTimestamp = false;

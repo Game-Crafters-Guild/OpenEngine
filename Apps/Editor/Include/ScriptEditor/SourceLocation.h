@@ -21,7 +21,7 @@ struct SourceLocation
 ///   Path/File.cs:12:5    Path/File.cs:12
 ///   Path/File.cs(12,5)   Path/File.cs(12)    Path/File.cs
 /// The path runs back from ".cs" to the nearest whitespace, quote or bracket.
-/// Returns nothing when the line names no .cs file.
+/// `text` is UTF-8. Returns nothing when the line names no .cs file, or when the path is not UTF-8.
 std::optional<SourceLocation> FindSourceLocationInLogLine(std::string_view text);
 
 /// True for a C# source file (".cs" in any case): the script editor opens it at a line. Any other

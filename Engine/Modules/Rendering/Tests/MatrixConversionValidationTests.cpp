@@ -230,6 +230,19 @@ const Vector3 kFencePanelHalfExtents(1.2353f, 0.8194f, 0.0784f);
 
 } // namespace
 
+TEST(LargestAxisScale, EqualColumnLengthsAloneDoNotMakeTheMotionScaleUniform)
+{
+	float m[16];
+	bool uniform = false;
+	MakeBasisMatrix(m, Vector3(-2, 0, 0), Vector3(0, 2, 0), Vector3(0, 0, 2));
+	EXPECT_EQ(MatrixUtils::LargestAxisScale(m, &uniform), 2.0f);
+	EXPECT_TRUE(uniform);
+
+	MakeBasisMatrix(m, Vector3(1, 0, 0), Vector3(0.6f, 0.8f, 0), Vector3(0, 0, 1));
+	EXPECT_GT(MatrixUtils::LargestAxisScale(m, &uniform), 1.0f);
+	EXPECT_FALSE(uniform);
+}
+
 // The fast path must be BYTE-identical to the max-column-norm it replaces, or
 // this fix is a silent re-bounding of every object in every scene.
 TEST(LargestAxisScale, PerpendicularBasesAreUnchangedToTheBit)

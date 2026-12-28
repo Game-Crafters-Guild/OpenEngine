@@ -12,7 +12,7 @@
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/GPUScene.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -43,7 +43,7 @@ class GPUSceneScanBoundTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
         m_Scene = std::make_unique<GPUScene>(m_Device.get());

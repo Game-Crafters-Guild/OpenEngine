@@ -15,12 +15,13 @@
 #include "Editor/Materials/MaterialFile.h"
 #include "Engine/Rendering/MaterialCompiler.h"
 #include "Engine/Rendering/RenderServices.h"
-#include "FileSystem/FileSystem.h"
-#include "Logger/Logger.h"
+#include "UndoRedo/CreateAssetFileCommand.h"
 
 #include <nlohmann/json.hpp>
 
-#include <cstdint>
+#include <functional>
+#include <memory>
+#include <utility>
 #include <vector>
 
 namespace GameEngine::Editor
@@ -51,12 +52,8 @@ void BackfillMaterialTexturePaths(MaterialDocument& doc)
         if (!registry.TryGetAssetMetadata(g, meta) || meta.Path.empty())
             continue;
 
-        // Store the texture's source-relative path exactly as the registry's own
-        // canonical-relative helper computes it: lexical (temp+rename-safe), with
-        // containment decided in the identity domain and the tail kept in the
-        // path's own spelling. Returns false for a texture outside the project
-        // root (editor/engine asset): those keep their stable stored GUID rather
-        // than a wrong-root path that would re-derive to nothing.
+        // A texture outside the project root (editor/engine asset) gets no path: it
+        // keeps its stable stored GUID rather than a wrong-root path.
         std::string relStr;
         if (!AssetRegistry::TryComputeCanonicalRelativePath(assetRoot, meta.Path, relStr))
             continue;
@@ -121,89 +118,7 @@ GUID CreateAndAssignFreshMaterial(ECS::World& world, ECS::EntityHandle entity,
     return newGuid;
 }
 
-// Writes the edit from the asset's loaded document to `doc` into its file, through the writer the
-// Material Inspector uses. When outJson is non-null, also fills it with the file's text after the
-// write.
-bool WriteDocToDisk(const MaterialAsset& asset,
-                    const MaterialDocument& doc,
-                    std::string* outJson = nullptr)
-{
-    if (!MaterialRows::WriteMaterialEdit(asset, doc))
-        return false;
-    std::vector<std::uint8_t> bytes;
-    if (outJson && MaterialRows::ReadMaterialFileSnapshot(asset.GetPath(), bytes))
-        outJson->assign(bytes.begin(), bytes.end());
-    return true;
-}
-
 } // namespace
-
-void RemoveCreatedMaterialFile(const GUID& matGuid, const std::filesystem::path& path)
-{
-    if (!path.empty())
-    {
-        std::error_code ec;
-        (void)std::filesystem::remove(path, ec);
-    }
-
-    if (!matGuid.IsNull())
-    {
-        auto& am = EngineCore::GetInstance().GetAssetManager();
-        am.GetRegistry().UnregisterAsset(matGuid);
-    }
-}
-
-bool RecreateMaterialFile(const std::filesystem::path& path, const std::string& serializedJson)
-{
-    if (path.empty())
-        return false;
-
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-
-    if (!FileSystem::ReplaceFileContents(path, serializedJson))
-    {
-        Logger::Log::Warning("Material: {} could not be written, so the redo did not restore the material that the "
-                             "texture drop made. {}",
-                             path.string(), MaterialRows::kMaterialWriteFix);
-        return false;
-    }
-
-    auto& engine = EngineCore::GetInstance();
-    auto& am = engine.GetAssetManager();
-
-    // Single register-and-resolve entry point; the RegisterAsset + raw
-    // GetAssetGUID pair it replaces performed the same sequence.
-    GUID guid = GUID::Null();
-    try
-    {
-        guid = am.ResolveAssetGuid(path);
-    }
-    catch (...)
-    {
-    }
-    if (guid.IsNull())
-        return false;
-
-    // Load the asset so MaterialAsset::GetDocument() reflects the JSON on disk,
-    // then re-register the runtime Material so RenderServices has state to
-    // drive the GPU side (UpdateMaterialTextures expects it pre-registered).
-
-    SharedPtr<Asset> asset = am.GetAsset(guid);
-    if (!asset)
-        asset = am.LoadAssetAsync(guid, AssetLoadPriority::High).get();
-    auto* matAsset = dynamic_cast<MaterialAsset*>(asset.get());
-    if (!matAsset)
-        return false;
-
-    (void)matAsset->Reload();
-
-    if (auto* rs = engine.GetRenderServices())
-    {
-        rs->RegisterAndPrewarmMaterial(guid, matAsset->GetDocument());
-    }
-    return true;
-}
 
 void SetEntityMaterialPointer(ECS::World& world,
                               ECS::EntityHandle entity,
@@ -221,10 +136,23 @@ void SetEntityMaterialPointer(ECS::World& world,
         mr->materialAssetGuid.Set(matGuid);
 }
 
-bool RewriteMaterialTextureSlot(const GUID& matGuid,
-                                std::string_view slotKey,
-                                std::string_view slotValue)
+namespace
 {
+// Writes `value` into the slot in the material's file; an empty value clears the slot. Other changes of the file stay.
+bool WriteMaterialTextureSlot(const MaterialAsset& material, const std::string& slotKey, const std::string& value)
+{
+    MaterialDocument edited = material.GetDocument();
+    edited.textures[slotKey] = value;
+    edited.texturePaths.erase(slotKey); // drop stale companion; back-fill re-derives
+    return MaterialRows::WriteMaterialEdit(material, edited);
+}
+
+// Runs `writeFile`, which changes the slot in the file of the material that the entity had, then reloads the asset and
+// pushes the slot to the GPU. A no-op when the entity had no material.
+bool ChangeMaterialFile(const TextureOnMeshAssignState& state,
+                        const std::function<bool(const MaterialAsset&)>& writeFile)
+{
+    const GUID& matGuid = state.prevMaterialGuid;
     if (matGuid.IsNull())
         return true; // nothing to rewrite
 
@@ -238,32 +166,42 @@ bool RewriteMaterialTextureSlot(const GUID& matGuid,
     if (!matAsset)
         return false;
 
-    MaterialDocument doc = matAsset->GetDocument();
-    doc.textures[std::string(slotKey)] = std::string(slotValue);
-    doc.texturePaths.erase(std::string(slotKey)); // drop stale companion; back-fill re-derives
-
-    if (!WriteDocToDisk(*matAsset, doc))
+    if (!writeFile(*matAsset))
         return false;
 
-    (void)matAsset->Reload();
+    MaterialRows::ReloadMaterial(*matAsset);
 
     if (auto* rs = engine.GetRenderServices())
     {
+        // The slot keeps its texture on the GPU when the document leaves the slot out.
+        MaterialDocument shown = matAsset->GetDocument();
+        shown.textures.try_emplace(state.slotKey);
         rs->Materials().Compiler().Clear(matGuid);
-        rs->Textures().UpdateMaterialTextures(matGuid, doc);
+        rs->Textures().UpdateMaterialTextures(matGuid, shown);
     }
     return true;
 }
+} // namespace
 
-bool ReplayTextureOnMeshAssign(ECS::World& world, const TextureOnMeshAssignState& state)
+bool RestoreMaterialTextureSlot(const TextureOnMeshAssignState& state)
 {
-    if (state.createdNewMaterial && !RecreateMaterialFile(state.newMaterialPath, state.newMaterialJson))
-        return false;
+    return ChangeMaterialFile(state, [&state](const MaterialAsset& material)
+    {
+        return state.fileChange.Undo(material.GetPath())
+               || WriteMaterialTextureSlot(material, state.slotKey, state.prevSlotValue);
+    });
+}
 
-    SetEntityMaterialPointer(world, state.entity, state.newMaterialGuid);
-    const std::string slotValue = state.textureGuid.IsNull() ? std::string() : state.textureGuid.ToString();
-    (void)RewriteMaterialTextureSlot(state.newMaterialGuid, state.slotKey, slotValue);
-    return true;
+bool ReplayMaterialTextureSlot(TextureOnMeshAssignState& state)
+{
+    return ChangeMaterialFile(state, [&state](const MaterialAsset& material)
+    {
+        return state.fileChange.Record(material.GetPath(), [&state, &material]
+        {
+            const std::string value = state.textureGuid.IsNull() ? std::string() : state.textureGuid.ToString();
+            return WriteMaterialTextureSlot(material, state.slotKey, value);
+        });
+    });
 }
 
 bool AssignTextureToEntityMaterialSlot(ECS::World& world,
@@ -352,12 +290,11 @@ bool AssignTextureToEntityMaterialSlot(ECS::World& world,
     // the OLD texture if the new GUID ever became unresolvable.
     doc.texturePaths.erase(slot);
 
-    std::string serializedJson;
-    if (!WriteDocToDisk(*matAsset, doc,
-                        createdNewMaterial ? &serializedJson : nullptr))
+    SourceFileChange fileChange;
+    if (!fileChange.Record(matAsset->GetPath(), [&] { return MaterialRows::WriteMaterialEdit(*matAsset, doc); }))
         return false;
 
-    (void)matAsset->Reload();
+    MaterialRows::ReloadMaterial(*matAsset);
 
     if (auto* rs = engine.GetRenderServices())
     {
@@ -373,14 +310,13 @@ bool AssignTextureToEntityMaterialSlot(ECS::World& world,
 
         outState->prevMaterialGuid = prevMatGuid;
         outState->prevSlotValue = std::move(prevSlotValue);
-        outState->createdNewMaterial = createdNewMaterial;
+        outState->createdMaterial.reset();
         if (createdNewMaterial)
-        {
-            outState->newMaterialPath = matAsset->GetPath();
-            outState->newMaterialJson = std::move(serializedJson);
-        }
-
+            outState->createdMaterial =
+                std::make_unique<CreateAssetFileCommand>("Create Material", matAsset->GetPath(), &am);
         outState->newMaterialGuid = matGuid;
+        // The undo of a drop that made the material deletes the whole file.
+        outState->fileChange = createdNewMaterial ? SourceFileChange() : std::move(fileChange);
     }
 
     return true;

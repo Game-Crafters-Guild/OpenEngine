@@ -2,11 +2,9 @@
 
 #include "Input/KeyCodes.h"
 #include "UI/ControlLayoutLoader.h"
-#include "UI/Controls/Button.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/TextField.h"
 #include "UI/UIEvents.h"
-#include "UI/UIManager.h"
 
 #include <array>
 #include <memory>
@@ -41,22 +39,18 @@ RenameLayoutModal::RenameLayoutModal()
     m_Title = dynamic_cast<Label*>(m_Backdrop->FindById("rename-layout-title"_sid));
     m_NameField = dynamic_cast<TextField*>(m_Backdrop->FindById("rename-layout-name"_sid));
     if (m_NameField)
-        m_NameField->SetOnCommit([this]() { OnCommitClicked(); });
-    if (auto* cancel = dynamic_cast<Button*>(m_Backdrop->FindById("rename-layout-cancel"_sid)))
-        cancel->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { OnCancelClicked(); });
-    if (auto* rename = dynamic_cast<Button*>(m_Backdrop->FindById("rename-layout-rename"_sid)))
-        rename->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { OnCommitClicked(); });
+        m_NameField->SetOnEnter([this]() { OnCommitClicked(); });
+    m_CancelButton = m_Backdrop->FindById("rename-layout-cancel"_sid);
+    if (m_CancelButton)
+        m_CancelButton->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { OnCancelClicked(); });
+    m_RenameButton = m_Backdrop->FindById("rename-layout-rename"_sid);
+    if (m_RenameButton)
+        m_RenameButton->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { OnCommitClicked(); });
 
+    // Escape alone: the name and each button take Enter themselves.
     m_Backdrop->RegisterEventHandler(kEventKeyDown, [this](UIEvent& e)
     {
-        if (!m_Visible)
-            return;
-        if (e.Key == Input::kKeyCode_Enter || e.Key == Input::kKeyCode_NumPadEnter)
-        {
-            e.Handled = true;
-            OnCommitClicked();
-        }
-        else if (e.Key == Input::kKeyCode_Escape)
+        if (m_Visible && e.Key == Input::kKeyCode_Escape)
         {
             e.Handled = true;
             OnCancelClicked();
@@ -77,18 +71,19 @@ void RenameLayoutModal::Show(const std::string& title, const std::string& initia
         m_NameField->SetValue(initialValue);
 
     AddClass("visible");
+    // A window can have several of these dialogs, and Tab and a click give the focus by ID.
+    for (UIElement* element : {static_cast<UIElement*>(m_NameField), m_CancelButton, m_RenameButton})
+    {
+        if (element)
+            element->GiveIdOfItsOwn();
+    }
 
     if (m_NameField)
     {
         if (GetOwnerManager())
         {
-            TextField* field = m_NameField;
-            field->PostSafeAction([field]()
-            {
-                if (UIManager* manager = field->GetOwnerManager())
-                    manager->FocusElement(field);
-                field->SelectAll();
-            });
+            m_NameField->RequestFocus();
+            m_NameField->PostSafeAction([field = m_NameField]() { field->SelectAll(); });
         }
         else
         {
@@ -105,7 +100,7 @@ void RenameLayoutModal::Hide()
 
 void RenameLayoutModal::OnCommitClicked()
 {
-    if (!m_NameField)
+    if (!m_NameField || !m_Visible)
         return;
     const std::string value = m_NameField->GetValue();
     Hide();

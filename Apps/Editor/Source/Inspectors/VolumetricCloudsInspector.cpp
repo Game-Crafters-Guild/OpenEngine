@@ -1,18 +1,26 @@
 #include "Inspectors/VolumetricCloudsInspector.h"
+#include "Inspectors/VolumetricCloudsShadowRows.h"
 
 #include "InspectorRegistry.h"
 
 #include "Components/Rendering/PostProcessEffects/VolumetricClouds.h"
 #include "Components/Rendering/PostProcessEffects/VolumetricCloudsPresets.h"
+#include "Core/Engine.h"
 #include "Editor/Entities/EditorECSHelpers.h"
+#include "EditorChangeNotifications.h"
+#include "Engine/Rendering/RenderServices.h"
 
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/InspectorUIHelpers.h"
 #include "Mathematics/Interpolation.h"
+#include "UI/Controls/InspectorNotice.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <algorithm>
+#include <string>
+#include <string_view>
+#include <utility>
 
 namespace GameEngine
 {
@@ -27,7 +35,116 @@ static constexpr EnumEntry<VolumetricCloudsPreset> kCloudPresets[] = {
     {VolumetricCloudsPreset::Thunderhead, "Thunderhead"},
     {VolumetricCloudsPreset::CirrusVeil, "Cirrus Veil"},
     {VolumetricCloudsPreset::BrokenCeiling, "Broken Ceiling"},
+    {VolumetricCloudsPreset::CumulusField, "Cumulus Field"},
 };
+
+namespace
+{
+// A light that is off is not among the world's lights: the first text covers it. Only an imported model turns a
+// light's Casts Light off.
+constexpr std::string_view kNoSunNotice = "The world has no Directional Light that is on, so the clouds cast no "
+                                          "shadows. Add a Directional Light or turn one on.";
+constexpr std::string_view kSunCastsNoLightNotice = "The main Directional Light casts no light because its imported "
+                                                    "model turns its light off, so the clouds cast no shadows.";
+constexpr std::string_view kSunCastsNoShadowsNotice =
+    "The main Directional Light casts no shadows, so the clouds cast none. Turn on Casts Shadows on it.";
+constexpr const char* kCloudShadowsOffReason = "Turn on Cast Shadows to use this";
+
+// Shows `text` in `notice`, hidden while the text is empty; `shown` is the text that the notice holds.
+void ShowCloudShadowNotice(EditorUI::InspectorNotice& notice, std::string_view text, std::string& shown)
+{
+    if (text == shown)
+        return;
+    shown.assign(text);
+    notice.SetText(shown);
+    if (text.empty())
+        notice.AddClass("hidden");
+    else
+        notice.RemoveClass("hidden");
+}
+
+// The lights of `world` as the renderer ordered them for its last frame; none without a renderer.
+std::span<const Engine::Renderer::ExtractedLight> RenderedLightsOf(const ECS::World* world)
+{
+    auto* services = EngineCore::GetInstance().GetRenderServices();
+    if (!services || !world)
+        return {};
+    return services->GetWorldLights(world->GetWorldId());
+}
+} // namespace
+
+std::string_view DescribeCloudShadowSun(std::span<const Engine::Renderer::ExtractedLight> sortedLights)
+{
+    const Engine::Renderer::ExtractedLight* sun = Engine::Renderer::SelectPrimaryDirectional(sortedLights);
+    if (!sun)
+        return kNoSunNotice;
+    if (sun->castsLight == 0u)
+        return kSunCastsNoLightNotice;
+    if (sun->castsShadows == 0u)
+        return kSunCastsNoShadowsNotice;
+    return {};
+}
+
+void AddCloudShadowRows(const InspectorContext& ctx, CloudShadowLights lights)
+{
+    using namespace InspectorDrag;
+    using Clouds = Components::VolumetricClouds;
+    const auto* clouds = ctx.World ? ctx.World->GetComponent<Clouds>(ctx.Entity) : nullptr;
+    if (!ctx.Parent || !clouds)
+        return;
+    ECS::World* w = ctx.World;
+    ECS::EntityHandle e = ctx.Entity;
+    Editor::EditorChangeNotifications* n = ctx.ChangeNotifications;
+    Editor::UndoRedoService* undo = ctx.Undo;
+
+    // The rows under the toggle are built for its value, so a change of it rebuilds them.
+    AddToggleRow(ctx.Parent, "Cast Shadows", clouds->CastShadows,
+        [w, e, n, undo](bool v) {
+            CommitComponentWithUndo<Clouds>(w, e, n, undo, "Change Clouds Cast Shadows",
+                [v](Clouds& u) { u.CastShadows = v; });
+            if (n)
+                n->NotifyComponentChange<Clouds>(w, e, Editor::EditorChangeNotifications::ChangeKind::InspectorRebuild);
+        },
+        "The clouds shade the world from the main directional light, where that light casts shadows");
+
+    if (lights)
+    {
+        EditorUI::InspectorNotice* notice =
+            InspectorUI::AddNotice(ctx.Parent, std::string{}, EditorUI::InspectorNotice::Kind::Warning);
+        if (notice)
+        {
+            notice->SetId("cloud-shadow-sun-notice");
+            notice->AddClass("hidden");
+            auto show = [notice, lights = std::move(lights), getWorld = ctx.GetWorld, w, e,
+                         shown = std::string{}]() mutable {
+                ECS::World* world = getWorld ? getWorld() : w;
+                const auto* current = world && world->IsValid(e) ? world->GetComponent<Clouds>(e) : nullptr;
+                const bool asked = current && current->CastShadows;
+                ShowCloudShadowNotice(*notice, asked ? DescribeCloudShadowSun(lights()) : std::string_view{}, shown);
+            };
+            show();
+            if (ctx.SimulationRefreshCallbacks)
+                ctx.SimulationRefreshCallbacks->push_back(std::move(show));
+        }
+    }
+
+    FloatField* shadowStrength = AddComponentFloatRowWithDrag<Clouds>(ctx.Parent, "Shadow Strength",
+        clouds->ShadowStrength, w, e, n, undo, "Change Clouds Shadow Strength",
+        [](Clouds& u, float v) { u.ShadowStrength = Math::Clamp01(v); },
+        1.0f, "How much of the sunlight that the clouds hold back the world loses", {}, 0.0f, 1.0f);
+
+    FloatField* shadowDistance = AddComponentFloatRowWithDrag<Clouds>(ctx.Parent, "Shadow Distance (m)",
+        clouds->ShadowDistance, w, e, n, undo, "Change Clouds Shadow Distance",
+        [](Clouds& u, float v) { u.ShadowDistance = std::max(1.0f, v); },
+        4000.0f, "How far from the viewer the clouds' shadows reach; a shorter distance gives finer shadows", {},
+        100.0f, 20000.0f);
+    // The two rows do nothing while the clouds cast no shadow.
+    if (!clouds->CastShadows)
+    {
+        InspectorUI::DisableRowOfControl(shadowStrength, kCloudShadowsOffReason);
+        InspectorUI::DisableRowOfControl(shadowDistance, kCloudShadowsOffReason);
+    }
+}
 
 void RegisterVolumetricCloudsInspector()
 {
@@ -179,7 +296,7 @@ void RegisterVolumetricCloudsInspector()
         AddComponentFloatRowWithDrag<Clouds>(ctx.Parent, "Darkness Threshold", clouds->DarknessThreshold, w, e, n,
             undo, "Change Clouds Darkness Threshold",
             [](Clouds& u, float v) { u.DarknessThreshold = Math::Clamp01(v); },
-            0.2f, "Floor on shadowed cloud brightness", {}, 0.0f, 1.0f);
+            0.2f, "Floor on shadowed cloud brightness; Multiple Scattering replaces it", {}, 0.0f, 1.0f);
 
         AddComponentFloatRowWithDrag<Clouds>(ctx.Parent, "Forward Scattering", clouds->ForwardScattering, w, e, n,
             undo, "Change Clouds Forward Scattering",
@@ -194,12 +311,29 @@ void RegisterVolumetricCloudsInspector()
         AddComponentFloatRowWithDrag<Clouds>(ctx.Parent, "Base Brightness", clouds->BaseBrightness, w, e, n,
             undo, "Change Clouds Base Brightness",
             [](Clouds& u, float v) { u.BaseBrightness = Math::Clamp01(v); },
-            0.8f, "Phase-independent brightness floor", {}, 0.0f, 1.0f);
+            0.4f, "Brightness of the sunlit side; 0.3 is about white paper in the same sun", {}, 0.0f, 1.0f);
 
         AddComponentFloatRowWithDrag<Clouds>(ctx.Parent, "Phase Factor", clouds->PhaseFactor, w, e, n,
             undo, "Change Clouds Phase Factor",
             [](Clouds& u, float v) { u.PhaseFactor = Math::Clamp01(v); },
             0.15f, "How strongly the phase function modulates brightness", {}, 0.0f, 1.0f);
+
+        AddComponentFloatRowWithDrag<Clouds>(ctx.Parent, "Multiple Scattering", clouds->MultipleScattering, w, e, n,
+            undo, "Change Clouds Multiple Scattering",
+            [](Clouds& u, float v) { u.MultipleScattering = Math::Clamp01(v); },
+            1.0f, "Sunlight that scatters more than once: keeps thick clouds bright and soft", {}, 0.0f, 1.0f);
+
+        AddComponentFloatRowWithDrag<Clouds>(ctx.Parent, "Sky Lighting", clouds->SkyLighting, w, e, n,
+            undo, "Change Clouds Sky Lighting",
+            [](Clouds& u, float v) { u.SkyLighting = std::max(0.0f, v); },
+            1.0f, "Light of the sky and the ground on the clouds; 0 = the sun alone", {}, 0.0f, 4.0f);
+
+        // Shadows on the world
+        const bool rendered = EngineCore::GetInstance().GetRenderServices() != nullptr;
+        AddCloudShadowRows(ctx, rendered ? CloudShadowLights{[getWorld = ctx.GetWorld, w] {
+                                    return RenderedLightsOf(getWorld ? getWorld() : w);
+                                }}
+                                         : CloudShadowLights{});
 
         // Animation
         AddComponentFloatRowWithDrag<Clouds>(ctx.Parent, "Time Scale", clouds->TimeScale, w, e, n,

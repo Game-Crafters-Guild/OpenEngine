@@ -1,6 +1,7 @@
 #include "EditorApplication/EditorApplication.h"
 #include "Editor/BuildExporters/SteamDeckBuildExporter.h"
 #include "Editor/BuildExporters/WebBuildExporter.h"
+#include "Editor/Application/AssetViewUpdatePass.h"
 #include "Editor/Application/EditorVersion.h"
 #include "Editor/Application/MainWindowTitle.h"
 #include "Editor/Registries/BuiltInStatusBarItems.h"
@@ -11,9 +12,14 @@
 #include "UI/Controls/SceneViewToolbar.h"
 #include "UI/BuiltInViewOverlays.h"
 #include "UI/ViewOverlay/ViewOverlayHost.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
+// GE_EDITOR_INTERFACE. A new number of the engine compiles this file, so the program links and stages the SDK. Visual
+// Studio has no other reason to link it when a header changed that the editor does not read.
+#include <EngineInterface.h>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -30,7 +36,6 @@
 #include <string_view>
 #include <future>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "UI/Layout/DockingHitTest.h"
@@ -47,6 +52,7 @@
 #include "Assets/AssetRegistry.h"
 #include "Assets/MeshLODGenerator.h"
 #include "Assets/ModelAsset.h"
+#include "Assets/ModelMaterialFiles.h"
 #include "Assets/RenderPipelineAsset.h"
 #include "AssetCore/AssetEvents.h"
 #include "AssetCore/AssetTypes.h"
@@ -54,6 +60,7 @@
 #include "Assets/EditorAssetRegistrations.h"
 #include "Assets/SystemFileDrag.h"
 #include "Assets/CoreAssetRegistrations.h"
+#include "Diagnostics/CpuProfile/CpuProfileExport.h"
 #include "Diagnostics/MainThreadHangWatchdog.h"
 #include "Display/HdrOutputController.h"
 #include "EditorWindowBootstrap.h"
@@ -68,12 +75,10 @@
 #include "Core/Engine.h"
 #include "Core/Time.h"
 #include "Core/WindowInputRouter.h"
-// A2.4-P0-R: full JobSystem headers to build the RGFrame fork-join primitive
-// (Core/Engine.h only forward-declares WorkStealingThreadPool).
 #include "JobSystem/JobChannel.h"
-#include "JobSystem/JobCounter.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Core/WindowUiBootstrap.h"
+#include "Editor/Settings/BrokenSettingsNotice.h"
 #include "Editor/Settings/BuildSettingsPage.h"
 #include "Editor/Settings/EditorHiDpiPlatformSettings.h"
 #include "Editor/EditorPaths.h"
@@ -85,6 +90,7 @@
 #include "Editor/Settings/PhysicsProjectSettings.h"
 #include "Editor/Settings/Render/RenderPipelineSettings.h"
 #include "Editor/Settings/Render/RenderProjectSettings.h"
+#include "Editor/Settings/SettingsFiles.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "Editor/Settings/StartupSettingsPage.h"
 #include "Editor/Settings/SvgRasterSettings.h"
@@ -95,13 +101,16 @@
 #include "Engine/GameUI/GameUIHost.h"
 #include "Engine/UI/FontResolver.h"
 #include "PhysicsECS/PhysicsWorldSettingsHelpers.h"
+#include "Projects/ProjectStartupScene.h"
 #include "VersionControl/EditorVersionControlService.h"
 #include "VersionControl/EditorVersionControlUi.h"
 #include "Scripting/EditorScriptMenuRegistry.h"
 #include "Scripting/ScriptStatusIndicator.h"
+#include "Scene/ComponentLayoutMigration.h"
 #include "Scene/KeptComponentResolver.h"
 #include "ScriptEditor/SourceLocation.h"
 #include "ScriptEditor/SourceLocationOpener.h"
+#include "SplineECS/SplineService.h"
 #include "Startup/BuiltinAssetSync.h"
 #include "Startup/EditorCommandLine.h"
 #include "Startup/EditorPathPolicy.h"
@@ -120,6 +129,7 @@
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Engine/Rendering/RenderDeviceContext.h"
 #include "Engine/Rendering/MaterialCompiler.h"
+#include "Engine/Rendering/RenderGraphRecordWorkers.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/VkValidationRequest.h"
 #include "Engine/Rendering/ViewFinalize.h"
@@ -161,7 +171,7 @@
 #include "Panels/GameViewPanel.h"
 #include "Panels/HierarchyPanel.h"
 #include "Panels/InspectorPanel.h"
-#include "Panels/AssetViewPanel.h"
+#include "Panels/AssetView/AssetViewPanel.h"
 #include "Panels/LogPanel.h"
 #include "Panels/Script/ScriptErrorsPanel.h"
 #include "Panels/ShaderErrors/ShaderErrorsPanel.h"
@@ -181,6 +191,7 @@
 #include "Panels/ProjectPicker/ProjectPickerModal.h"
 #include "Panels/SaveSceneChangesModal.h"
 #include "EditorDockNodeJson.h"
+#include "SceneView/SceneViewNoticeOverlay.h"
 #include "SceneView/SceneViewPanel.h"
 #include "Panels/Script/ScriptEditorPanel.h"
 #include "Panels/GraphPanel.h"
@@ -225,15 +236,19 @@
 #include "Markups/MarkupEditorSurfaces.h"
 #include "SceneView/BuiltInSceneViewTools.h"
 #include "PlayMode/PlayModeEntryModal.h"
+#include "PlayMode/PlayModeFullscreen.h"
 #include "PlayMode/PlayModeGameViewFocus.h"
 #include "PlayMode/PlayModeManager.h"
 #include "PlayMode/GameViewPointerLock.h"
 #include "PlayMode/WindowCursorLock.h"
 #include "PlayMode/RuntimeInputConnection.h"
+#include "Scene/SceneDocumentManager.h"
 #include "Scene/SceneEditorController.h"
 #include "Scene/SceneThumbnailCapture.h"
 #include "Scene/SceneSchemaRegistry.h"
+#include "UndoRedo/ReplayRefusalNotice.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "UndoRedo/UndoTrash/UndoTrashSweep.h"
 #include "Scripting/ScriptingService.h"
 
 #include "EditorToolbar/EditorToolbar.h"
@@ -262,7 +277,6 @@
 // Linux runtime icon loading. On Windows we use the embedded .ico resource
 // (set via Win32 APIs) and on macOS the app bundle's .icns.
 #if !defined(_WIN32) && !defined(__APPLE__)
-#include "FileSystem/SharedFileRead.h"
 #include "Image/Decode.h"
 #endif
 
@@ -363,11 +377,10 @@ static bool IsUiCorrectnessModeForcedForAllWindows()
 
 } // namespace
 
-/// The project an ordinary launch opens by itself: the last project from
-/// preferences, when the host policy allows it, the user turned auto-load on and
-/// the path still exists. Nullopt means the launch shows the picker. Auto-load is
-/// off until the user turns it on.
-static std::optional<std::filesystem::path> ResolveAutoLoadProjectRoot(const GameEngine::ApplicationConfig& config)
+/// The last project from preferences, when the host policy allows its auto-load, the
+/// user turned it on and the path still exists. Auto-load is off until the user turns
+/// it on.
+static std::optional<std::filesystem::path> FindLastProjectToLoad(const GameEngine::ApplicationConfig& config)
 {
     if (!config.AutoOpenLastProjectOnBoot)
         return std::nullopt;
@@ -383,10 +396,20 @@ static std::optional<std::filesystem::path> ResolveAutoLoadProjectRoot(const Gam
     if (!prefs.TryGetString("lastProjectPath", lastPath) || lastPath.empty())
         return std::nullopt;
 
-    std::filesystem::path lastProject(lastPath);
+    const std::filesystem::path lastProject = PathFromUtf8IfValid(lastPath).value_or(std::filesystem::path());
     std::error_code ec;
     if (!std::filesystem::exists(lastProject, ec) || ec)
         return std::nullopt;
+    return lastProject;
+}
+
+/// The project an ordinary launch opens by itself: FindLastProjectToLoad, when the
+/// editor opens it. Nullopt means the launch shows the picker.
+static std::optional<std::filesystem::path> ResolveAutoLoadProjectRoot(const GameEngine::ApplicationConfig& config)
+{
+    std::optional<std::filesystem::path> lastProject = FindLastProjectToLoad(config);
+    if (lastProject && !Editor::DescribeUnopenableProject(*lastProject).empty())
+        lastProject.reset();
     return lastProject;
 }
 
@@ -406,7 +429,7 @@ static std::filesystem::path ResolveStartupProjectSettingsRoot(const GameEngine:
             return *autoLoadRoot;
     }
     if (!config.WorkspaceDirectory.empty())
-        return std::filesystem::path(config.WorkspaceDirectory);
+        return config.WorkspaceDirectory;
     return EngineCore::GetInstance().GetWorkspaceRoot();
 }
 
@@ -636,10 +659,11 @@ void ConfigureEditorUiFonts(UIManager* ui, AssetManager* assetManager, const std
     // proportional fallback while async font loads are still in flight.
     const std::filesystem::path fontPath = fontsDir / "Roboto-Regular.ttf";
     const GUID defaultFontGuid = reg.GetAssetGUID(fontPath);
-    const std::vector<uint8_t> defaultFontBytes = Rendering::Utils::ReadFile(fontPath.string().c_str());
-    if (!ui->SetDefaultFontBytes(defaultFontBytes, defaultFontGuid))
+    ByteBuffer fontFileBytes;
+    if (!ReadFileBytesShared(fontPath, fontFileBytes) ||
+        !ui->SetDefaultFontBytes(std::vector<uint8_t>(fontFileBytes.begin(), fontFileBytes.end()), defaultFontGuid))
     {
-        Logger::Log::Warning("Editor UI font: failed to install default font '{}'", fontPath.string());
+        Logger::Log::Warning("Editor UI font: failed to install default font '{}'", PathToUtf8(fontPath));
     }
 
     auto fontResolver =
@@ -685,7 +709,7 @@ static bool RegisterEditorAssetSource(AssetManager& assetManager,
     {
         Logger::Log::Warning("Editor: {} failed to register editor asset source '{}'",
                              contextLabel ? contextLabel : "startup",
-                             editorAssetsRoot.string());
+                             PathToUtf8(editorAssetsRoot));
         return false;
     }
     return true;
@@ -711,11 +735,11 @@ static void RefreshEditorUiAssetRefs(AssetManager& assetManager,
         Logger::Log::Warning("Editor: {} UI asset refs unresolved (alias='{}', layout='{}' -> '{}' guid={}, style='{}' -> '{}' guid={})",
                              contextLabel ? contextLabel : "refresh-ui-asset-refs",
                              std::string(GameEngine::kAssetSourceAliasEditor),
-                             layoutAssetPath.string(),
-                             resolvedLayoutPath.string(),
+                             PathToUtf8(layoutAssetPath),
+                             PathToUtf8(resolvedLayoutPath),
                              layoutGuid.ToString(),
-                             styleAssetPath.string(),
-                             resolvedStylePath.string(),
+                             PathToUtf8(styleAssetPath),
+                             PathToUtf8(resolvedStylePath),
                              styleGuid.ToString());
     }
 }
@@ -758,29 +782,20 @@ bool EnsureEditorThemeStyleAttached(UIManager* ui,
         Logger::Log::Warning("Editor: {} cannot attach theme style (null style guid, alias='{}', asset='{}', resolved='{}')",
                              contextLabel,
                              std::string(sourceAlias),
-                             styleAssetPath.string(),
-                             resolvedStylePath.string());
+                             PathToUtf8(styleAssetPath),
+                             PathToUtf8(resolvedStylePath));
         return false;
     }
 
-    if (!assetManager->IsAssetLoaded(styleGuid))
-    {
-        auto h = assetManager->LoadAsset(styleGuid, AssetLoadResultCallback{}, AssetLoadPriority::High);
-        if (h.Future.has_value())
-        {
-            h.Future->wait();
-        }
-    }
-
-    SharedPtr<Asset> a = assetManager->GetAsset(styleGuid);
+    const SharedPtr<Asset> a = assetManager->LoadAssetAsync(styleGuid, AssetLoadPriority::High).get();
     if (!a || a->GetType() != AssetType::UIStyle || !a->IsLoaded() || a->HasFailed())
     {
         Logger::Log::Warning("Editor: {} failed to load theme style asset {} (alias='{}', asset='{}', resolved='{}')",
                              contextLabel,
                              styleGuid.ToString(),
                              std::string(sourceAlias),
-                             styleAssetPath.string(),
-                             resolvedStylePath.string());
+                             PathToUtf8(styleAssetPath),
+                             PathToUtf8(resolvedStylePath));
         return false;
     }
 
@@ -791,8 +806,8 @@ bool EnsureEditorThemeStyleAttached(UIManager* ui,
                              contextLabel,
                              styleGuid.ToString(),
                              std::string(sourceAlias),
-                             styleAssetPath.string(),
-                             resolvedStylePath.string());
+                             PathToUtf8(styleAssetPath),
+                             PathToUtf8(resolvedStylePath));
     }
     else
     {
@@ -800,7 +815,7 @@ bool EnsureEditorThemeStyleAttached(UIManager* ui,
                           contextLabel,
                           styleGuid.ToString(),
                           std::string(sourceAlias),
-                          resolvedStylePath.string());
+                          PathToUtf8(resolvedStylePath));
     }
     return attached;
 }
@@ -1105,7 +1120,9 @@ static bool RecordWindowWorldViews(EditorApplication::EditorWindowContext* ctx,
     bool gameRGHandled = false;
     if (useRGScene)
     {
-        std::vector<Engine::Renderer::Pipeline::ViewTargetsRG> targets;
+        // Retain capacity per window. The view handles belong to this graph only.
+        auto& targets = ctx->viewTargets;
+        targets.clear();
         // Scene first: targets[0] is the scene entry (DeclareOverlaysRG
         // indexes it).
         const bool sceneDeclared =
@@ -1231,17 +1248,6 @@ void PreLoadPipelineShaderPackages(Engine::Renderer::RenderServices& rs, const S
 }
 } // namespace
 
-std::unique_ptr<DockNode> EditorApplication::CloneCurrentDockLayout() const
-{
-    return m_Docking && m_Docking->GetRoot() ? CloneDockNode(m_Docking->GetRoot()) : nullptr;
-}
-
-void EditorApplication::SetDockLayoutFromClone(const DockNode* src)
-{
-    if (m_Docking && src)
-        m_Docking->SetRoot(CloneDockNode(src));
-}
-
 // The C++-aware launcher reuses the running IDE instance and focuses the file (VS Code also opens the
 // project folder).
 static bool OpenNativeSourceInIde(const std::filesystem::path& path)
@@ -1304,13 +1310,18 @@ void EditorApplication::OnPlayModeStateChanged(Editor::PlayModeState state)
         if (state == Editor::PlayModeState::EnteringPlay || state == Editor::PlayModeState::ExitingPlay)
         {
             hierarchyPanel->StashSelectionForPlayModeTransition();
+            hierarchyPanel->PostAction([this]() { m_PlayMode->GetStageLog().BeginPostedRefresh(); });
         }
         else if (state == Editor::PlayModeState::Play || state == Editor::PlayModeState::Edit ||
                  state == Editor::PlayModeState::ChangeReview)
         {
             // Defer until after WorldStructureChanged refresh PostActions.
-            hierarchyPanel->PostAction([hierarchyPanel]()
-                                       { hierarchyPanel->RestoreStashedSelectionAfterPlayModeTransition(); });
+            hierarchyPanel->PostAction(
+                [this, hierarchyPanel]()
+                {
+                    hierarchyPanel->RestoreStashedSelectionAfterPlayModeTransition();
+                    m_PlayMode->GetStageLog().EndPostedRefresh();
+                });
         }
     }
 
@@ -1321,7 +1332,7 @@ void EditorApplication::OnPlayModeStateChanged(Editor::PlayModeState state)
     // toggle shows the setting for the next play.
     ExitPlayFullscreen();
     if (m_TopToolbar)
-        m_TopToolbar->SetFullscreenActive(m_PlayFullscreenOnEnter);
+        m_TopToolbar->SetFullscreenActive(m_PlayFullscreen->IsEnabledOnEnter());
 
     // The snapshot restore writes directly to ECS without emitting per-component notifications.
     // Force the inspector to rebuild so it picks up the restored values.
@@ -1473,7 +1484,12 @@ EditorApplication::EditorApplication(const ApplicationConfig& config)
 {
     // Core editor services (single-document for now).
     m_UndoRedo = std::make_unique<GameEngine::Editor::UndoRedoService>();
+    m_ReplayRefusalNotice = std::make_unique<GameEngine::Editor::ReplayRefusalNotice>(*m_UndoRedo);
     m_ChangeNotifications = std::make_unique<GameEngine::Editor::EditorChangeNotifications>();
+    m_BrokenSettingsNotice = std::make_unique<Editor::BrokenSettingsNotice>(*m_ChangeNotifications);
+    m_RepairedSettingsSubscription = Editor::SettingsFiles::Repaired().Subscribe(
+        [this](const std::filesystem::path& file) { TakeRepairedSettings(file); });
+    m_ComponentLayoutMigrator = std::make_unique<ECS::ComponentLayoutReloadMigrator>();
     // The editor's own Scene View tools come first in the tool strip.
     Editor::RegisterBuiltInSceneViewTools();
     m_MarkupBridge = Editor::CreateMarkupEditorBridge(*m_ChangeNotifications,
@@ -1501,6 +1517,13 @@ EditorApplication::EditorApplication(const ApplicationConfig& config)
     // queued startup scene to be requested.
     m_SceneEditor->SetBootFlowActiveProbe(
         [this]() { return ShouldIdleWorldPathForProjectPicker() || !m_DeferredStartupSceneWorkspace.empty(); });
+    m_SceneEditor->SetForEachWindowUi(
+        [this](const std::function<void(const UIManager&)>& visit)
+        {
+            for (const auto& window : m_Windows)
+                if (window && window->ui)
+                    visit(*window->ui);
+        });
     // The editor services release their scene-scoped state at a swap, against the
     // outgoing world. Wired here, not at panel construction: a scene can swap with
     // no panel (--scene, MCP open_scene).
@@ -1526,34 +1549,15 @@ EditorApplication::EditorApplication(const ApplicationConfig& config)
                 m_PanelManager->ShowOrActivatePanel(m_Windows[0].get(), "Log");
         });
     m_VcsUi = std::make_unique<EditorVersionControlUi>();
-    m_VcsUi->SetScenePathProvider([this]() -> std::optional<std::filesystem::path>
-    {
-        if (!m_SceneEditor)
-            return std::nullopt;
-        const auto scenePath = m_SceneEditor->GetActiveScenePath();
-        if (!scenePath)
-            return std::nullopt;
-        // The active scene path comes from the registry, which case-folds
-        // asset paths on Windows/macOS, while version control resolves against
-        // the real repository root and std::filesystem::relative compares
-        // lexically. A folded path therefore relativizes to ../../.. outside
-        // the repository and every provider query fails, silently and
-        // completely. canonical() restores the on-disk spelling.
-        std::error_code ec;
-        std::filesystem::path resolved = std::filesystem::canonical(*scenePath, ec);
-        if (ec)
-            return scenePath;
-        return resolved;
-    });
 
-    // Q6 slice 6: wire the device-loss surfacing actions (invoked from the native
-    // save-and-restart dialog on an unrecoverable device loss; all run on the main
-    // thread). SaveAll is synchronous for a titled scene (file I/O, no GPU); an
-    // untitled scene cannot prompt Save-As on a dead device, so it is skipped.
+    // The device-loss actions, invoked from the native save-and-restart dialog on an
+    // unrecoverable device loss; all run on the main thread. The saves are file I/O and
+    // need no GPU. No save works in Play, so Play stops first.
     m_DeviceLossActions.SaveAll = [this]()
     {
-        if (m_SceneEditor && m_SceneEditor->IsSceneDirty())
-            m_SceneEditor->RequestSaveScene();
+        const std::vector<std::string> droppedPlayEdits =
+            m_PlayMode ? m_PlayMode->ExitPlayModeWithoutReview() : std::vector<std::string>{};
+        return m_SceneEditor ? m_SceneEditor->SaveAllWithoutAScreen(droppedPlayEdits) : std::string{};
     };
     m_DeviceLossActions.RestartAndExit = [this]()
     {
@@ -1569,8 +1573,8 @@ EditorApplication::EditorApplication(const ApplicationConfig& config)
     {
         if (m_SceneThumbnailCapture)
             m_SceneThumbnailCapture->RequestCapture(scenePath);
-        if (m_VcsUi)
-            m_VcsUi->RefreshSceneDecorations();
+        if (m_VcsService)
+            m_VcsService->Scene().ReloadChanges();
         if (const ECS::World* world = EngineCore::GetInstance().GetPrimaryWorld())
             m_MarkupBridge->OnSceneSaved(*world);
     });
@@ -1612,6 +1616,8 @@ EditorApplication::EditorApplication(const ApplicationConfig& config)
                                           if (m_SceneEditor && m_SceneEditor->IsSceneBuildInProgress())
                                               m_SceneEditor->DrainSceneBuild();
                                       });
+        m_UndoRedo->SetSkippedStepNotice([](const std::string& sentence)
+                                         { Editor::ShowSceneViewNoticeOrDialog("Step skipped", sentence); });
     }
     if (m_PlayMode)
     {
@@ -1646,6 +1652,7 @@ EditorApplication::EditorApplication(const ApplicationConfig& config)
                               { return m_PanelManager->ActivateOpenPanel(ctx, panelId); });
             },
             m_DeferredPostUiActions);
+        InitializePlayModeFullscreen();
         m_PlayMode->SetOnStateChanged([this](Editor::PlayModeState state) { OnPlayModeStateChanged(state); });
     }
 
@@ -1807,13 +1814,14 @@ void EditorApplication::BeginMainWindowAndDevice(JobSystem::JobChannel& startupC
                                   .Height = mainCtx->height,
                                   .StartHidden = true,
                                   .StartMaximized = !m_WindowRectOverride,
-                                  .FocusOnShow = MayAskForForeground()}))
+                                  .FocusOnShow = MayAskForForeground(),
+                                  .HasPosition = m_WindowRectOverride && m_WindowHasPosition,
+                                  .X = m_WindowRectOverride ? m_WindowRectOverride->X : 0,
+                                  .Y = m_WindowRectOverride ? m_WindowRectOverride->Y : 0}))
     {
         Logger::Log::Error("Editor: Failed to create main window");
         return;
     }
-    if (m_WindowRectOverride && m_WindowHasPosition)
-        mainCtx->window->SetPosition(m_WindowRectOverride->X, m_WindowRectOverride->Y);
     {
         const auto monitors = Platform::EnumerateMonitors();
         Logger::Log::Info("Editor: detected {} monitor(s)", monitors.size());
@@ -1845,7 +1853,7 @@ void EditorApplication::BeginMainWindowAndDevice(JobSystem::JobChannel& startupC
         ByteBuffer iconBytes;
         if (ReadFileBytesShared(iconPath, iconBytes))
         {
-            const Image::Image8 icon = Image::Decode8(iconBytes, iconPath.string(), Image::DecodeChannels::Rgba);
+            const Image::Image8 icon = Image::Decode8(iconBytes, PathToUtf8(iconPath), Image::DecodeChannels::Rgba);
             if (icon.Valid)
                 mainCtx->window->SetIcon(icon.Pixels.data(), static_cast<int>(icon.Width),
                                          static_cast<int>(icon.Height));
@@ -2017,16 +2025,16 @@ bool EditorApplication::Initialize()
             if (!userRoot.empty() && fs::exists(userRoot, ec))
             {
                 Logger::Log::Warning("Editor: user editor assets at '{}' are incomplete; using install assets '{}'",
-                                     userRoot.string(),
-                                     installRoot.string());
+                                     PathToUtf8(userRoot),
+                                     PathToUtf8(installRoot));
             }
             editorAssetsRoot = installRoot;
         }
         else
         {
             Logger::Log::Warning("Editor: required UI assets are missing from user root '{}' and install root '{}'",
-                                 userRoot.string(),
-                                 installRoot.string());
+                                 PathToUtf8(userRoot),
+                                 PathToUtf8(installRoot));
         }
     }
 #endif
@@ -2049,16 +2057,21 @@ bool EditorApplication::Initialize()
     m_EditorContext->DownloadManager = m_DownloadManager.get();
     m_EditorContext->RenderGraphTicks = &m_RenderGraphTicks;
     Editor::RegisterBuiltInStatusBarItems(m_StatusBarItems);
+    Editor::RegisterKeptStartupBackupStatusItem(m_StatusBarItems, [this]() { return m_SceneEditor.get(); });
     m_DownloadManager->SetContext(m_EditorContext.get(), m_ChangeNotifications.get());
     // Pin the active world on the context so consumers (MissingAssetTracker
     // rescan, etc.) read it from one place instead of each reaching into
     // EngineCore. EnsurePrimaryWorld is idempotent.
     m_EditorContext->World = EngineCore::GetInstance().EnsurePrimaryWorld();
+    m_ExportedMaterialsWatch = Editor::WatchExportedMaterials(*m_EditorContext->Assets);
     m_MissingAssetTracker = std::make_unique<MissingAssetTracker>();
     m_EditorContext->MissingAssets = m_MissingAssetTracker.get();
     m_MissingAssetTracker->Bind(m_EditorContext.get(), &m_DeferredPreUiActions);
+    m_MadeFileRecordsSubscription = Editor::KeepRecordsOfMadeFiles(*m_EditorContext->Assets);
 
     m_EditorContext->OnSceneDirty = [this]() { if (m_SceneEditor) m_SceneEditor->MarkSceneDirty(); };
+    m_EditorContext->OpenSceneName = [this]()
+    { return m_SceneEditor ? m_SceneEditor->GetActiveSceneDisplayName().value_or(std::string()) : std::string(); };
     m_EditorContext->AssetsPanelFolder = [this]()
     {
         const auto* assetsPanel = FindFirstPanelOfType<AssetsPanel>(m_PanelStorage);
@@ -2110,6 +2123,8 @@ bool EditorApplication::Initialize()
             m_Packages->Initialize(std::move(packageDeps));
         }
         m_Packages->MountForProject(EngineCore::GetInstance().GetWorkspaceRoot());
+        m_UndoTrashSweep = std::make_unique<Editor::UndoTrashSweep>(EngineCore::GetInstance().GetJobSystem());
+        m_UndoTrashSweep->OpenProject(EngineCore::GetInstance().GetWorkspaceRoot());
     }
     Logger::Log::Info("[Startup] EditorAssetSource: {:.1f}ms", MsSince(tPhase));
 
@@ -2264,7 +2279,7 @@ bool EditorApplication::Initialize()
             // in EditorTopToolbar.css), so Escape is its only visible exit and
             // is intercepted ahead of the runtime forward. Windowed play leaves
             // Escape to the game: exit with Ctrl/Cmd+P or the toolbar Stop.
-            if (m_PlayFullscreenActive && state != GameEngine::Editor::PlayModeState::Edit)
+            if (m_PlayFullscreen->IsActive() && state != GameEngine::Editor::PlayModeState::Edit)
             {
                 m_PlayMode->ExitPlayMode();
                 return true;
@@ -2508,11 +2523,21 @@ bool EditorApplication::Initialize()
             Logger::Log::Error("Editor: RenderServices was not created for the main window render context");
             return false;
         }
+        // Own the main window before rs reaches EngineCore, the editor services, the context or a preload job:
+        // OnShutdown then stops those users before the window's RenderServices ends.
+        // The reserve keeps tool windows (color picker, tear-offs) from moving the vector.
+        m_Windows.reserve(8);
+        m_Windows.emplace_back(std::move(mainCtx));
+
         // Primitive creation commands in HierarchyPanel resolve mesh/material handles
         // from these registries. Register them at startup so entity creation works
         // even when world bootstrapping is disabled.
         Engine::Renderer::PrimitiveGenerator::RegisterAll(*rs);
         engine.EnableRenderingLoop(rs);
+        // Undo steps and the snapshot of Play keep the bytes of components, so the spline of a deleted entity can come
+        // back.
+        if (auto* splines = SplineECS::SplineService::TryGet())
+            splines->KeepReleasedSplinesOf(engine.EnsurePrimaryWorld()->GetWorldId());
 
         // The Editor owns the render-graph lifecycle (BeginFrame / Compile /
         // Execute) and schedules pipeline + present passes itself during
@@ -2526,7 +2551,7 @@ bool EditorApplication::Initialize()
             {
                 if (auto* rgBuild = sm->GetSystem<Engine::Renderer::RenderGraphBuildSystem>())
                     rgBuild->SetSkipFrameGraphBuild(true);
-                m_EditorServices.Start({m_UndoRedo.get(), *sm, rs, &m_RenderGraphTicks});
+                m_EditorServices.Start({m_UndoRedo.get(), *sm, rs, &m_RenderGraphTicks, m_ChangeNotifications.get()});
             }
         }
 
@@ -2546,14 +2571,13 @@ bool EditorApplication::Initialize()
         // Load active render pipeline path from <ProjectRoot>/.Editor/ProjectSettings.json (if present).
         {
             const auto& wsRoot = engine.GetWorkspaceRoot();
-            Logger::Log::Info("Editor: loading render pipeline settings (workspace root: '{}')", wsRoot.string());
+            Logger::Log::Info("Editor: loading render pipeline settings (workspace root: '{}')", PathToUtf8(wsRoot));
             const std::filesystem::path pipelinePath = Editor::LoadActiveRenderPipelinePathFromProjectSettings(wsRoot);
-            // The main window enters m_Windows later, so it is named here.
-            Editor::ApplyProjectRenderSettingsToWindows(wsRoot, {rs}, engine.GetPlayerSettings(),
+            Editor::ApplyProjectRenderSettingsToWindows(wsRoot, CollectWindowRenderServices(), engine.GetPlayerSettings(),
                                                         [this] { return CollectWindowRenderServices(); });
             if (!pipelinePath.empty())
             {
-                Logger::Log::Info("Editor: loaded active render pipeline from settings: {}", pipelinePath.generic_string());
+                Logger::Log::Info("Editor: loaded active render pipeline from settings: {}", PathToUtf8(pipelinePath));
                 rs->Spine().SetActiveRenderPipelinePath(pipelinePath);
             }
             else
@@ -2608,37 +2632,36 @@ bool EditorApplication::Initialize()
         }
     }
 
-    // Store as the first window
     // Create minimal SceneViewController for this window
-    mainCtx->scene = std::make_unique<SceneViewController>(
-        mainCtx->renderCtx ? mainCtx->renderCtx->GetRenderServices() : nullptr,
+    mainCtxRaw->scene = std::make_unique<SceneViewController>(
+        mainCtxRaw->renderCtx ? mainCtxRaw->renderCtx->GetRenderServices() : nullptr,
         *EngineCore::GetInstance().EnsurePrimaryWorld());
-    if (mainCtx->scene)
+    if (mainCtxRaw->scene)
     {
-        mainCtx->scene->SetUndoRedoService(m_UndoRedo.get());
-        if (auto* tool = mainCtx->scene->GetTransformTool())
+        mainCtxRaw->scene->SetUndoRedoService(m_UndoRedo.get());
+        if (auto* tool = mainCtxRaw->scene->GetTransformTool())
         {
             tool->SetUndoRedoService(m_UndoRedo.get());
             tool->SetChangeNotifications(m_ChangeNotifications.get());
         }
-        mainCtx->scene->SetChangeNotifications(m_ChangeNotifications.get());
+        mainCtxRaw->scene->SetChangeNotifications(m_ChangeNotifications.get());
     }
     {
-        auto* rs = mainCtx->renderCtx ? mainCtx->renderCtx->GetRenderServices() : nullptr;
+        auto* rs = mainCtxRaw->renderCtx ? mainCtxRaw->renderCtx->GetRenderServices() : nullptr;
         const SceneViewController::FixedViewOrientation orientations[] = {
             SceneViewController::FixedViewOrientation::Top,
             SceneViewController::FixedViewOrientation::Front,
             SceneViewController::FixedViewOrientation::Side,
         };
         const char* prefixes[] = {"SceneView.Top", "SceneView.Front", "SceneView.Side"};
-        for (size_t i = 0; i < mainCtx->sceneQuadViews.size(); ++i)
+        for (size_t i = 0; i < mainCtxRaw->sceneQuadViews.size(); ++i)
         {
-            mainCtx->sceneQuadViews[i] = std::make_unique<SceneViewController>(rs, *EngineCore::GetInstance().EnsurePrimaryWorld());
-            mainCtx->sceneQuadViews[i]->SetRenderNamePrefix(prefixes[i]);
-            mainCtx->sceneQuadViews[i]->SetFixedViewOrientation(orientations[i]);
-            mainCtx->sceneQuadViews[i]->SetUndoRedoService(m_UndoRedo.get());
-            mainCtx->sceneQuadViews[i]->SetChangeNotifications(m_ChangeNotifications.get());
-            if (auto* tool = mainCtx->sceneQuadViews[i]->GetTransformTool())
+            mainCtxRaw->sceneQuadViews[i] = std::make_unique<SceneViewController>(rs, *EngineCore::GetInstance().EnsurePrimaryWorld());
+            mainCtxRaw->sceneQuadViews[i]->SetRenderNamePrefix(prefixes[i]);
+            mainCtxRaw->sceneQuadViews[i]->SetFixedViewOrientation(orientations[i]);
+            mainCtxRaw->sceneQuadViews[i]->SetUndoRedoService(m_UndoRedo.get());
+            mainCtxRaw->sceneQuadViews[i]->SetChangeNotifications(m_ChangeNotifications.get());
+            if (auto* tool = mainCtxRaw->sceneQuadViews[i]->GetTransformTool())
             {
                 tool->SetUndoRedoService(m_UndoRedo.get());
                 tool->SetChangeNotifications(m_ChangeNotifications.get());
@@ -2650,22 +2673,17 @@ bool EditorApplication::Initialize()
     // this to orient sprite drops upright toward the 2D camera).
     if (m_EditorContext)
     {
-        SceneViewController* primaryScene = mainCtx->scene.get();
+        SceneViewController* primaryScene = mainCtxRaw->scene.get();
         m_EditorContext->IsSceneView2D = [primaryScene]() {
             return primaryScene && primaryScene->Is2DMode();
         };
     }
 
     // Create minimal GameViewController for this window (ECS camera -> engine("game_main")).
-    mainCtx->gameView = std::make_unique<GameViewController>(
-        mainCtx->renderCtx ? mainCtx->renderCtx->GetRenderServices() : nullptr,
+    mainCtxRaw->gameView = std::make_unique<GameViewController>(
+        mainCtxRaw->renderCtx ? mainCtxRaw->renderCtx->GetRenderServices() : nullptr,
+        EngineCore::GetInstance().GetVideoEncodeChannel(),
         m_ChangeNotifications.get());
-
-    // Reserve capacity for the main window + a few tool windows (color picker, tear-offs).
-    // This reduces the chance of m_Windows reallocating during iteration when a tool window
-    // is added from a UI event handler (e.g. opening the color picker from Settings).
-    m_Windows.reserve(8);
-    m_Windows.emplace_back(std::move(mainCtx));
 
     // ThumbnailService-backed provider: dispatches to per-asset handlers and
     // preserves existing behavior for images/models via a fallback path.
@@ -2867,7 +2885,7 @@ bool EditorApplication::Initialize()
                                                {
                         m_SelectedProjectPath = path;
                         m_ProjectFolderSelected = true;
-                        Logger::Log::Info("Editor: Project folder selected: {}", path.string());
+                        Logger::Log::Info("Editor: Project folder selected: {}", PathToUtf8(path));
                         OpenPickedProject(path); });
                     modal->SetOnCancelled([this]()
                                           {
@@ -2911,7 +2929,7 @@ bool EditorApplication::Initialize()
                                     ResolveAutoLoadProjectRoot(config))
                             {
                                 Logger::Log::Info("Editor: Auto-loading last project: {}",
-                                                  lastProject->string());
+                                                  PathToUtf8(*lastProject));
                                 m_SelectedProjectPath = *lastProject;
                                 m_ProjectFolderSelected = true;
                                 if (m_ProjectPickerModal)
@@ -2919,6 +2937,9 @@ bool EditorApplication::Initialize()
                                 SetProjectFolder(*lastProject, /*outgoingChangesDiscarded=*/false);
                                 autoLoaded = true;
                             }
+                            else if (const std::optional<std::filesystem::path> refused = FindLastProjectToLoad(config))
+                                SetStartupNotice(GameEngine::Editor::kProjectNotOpenedTitle,
+                                                 GameEngine::Editor::DescribeUnopenableProject(*refused));
                             else if (!config.AutoOpenLastProjectOnBoot)
                             {
                                 Logger::Log::Info(
@@ -2944,8 +2965,9 @@ bool EditorApplication::Initialize()
                     }
                     else
                     {
-                        Logger::Log::Info("Editor: Using explicit project from command line: {}", config.WorkspaceDirectory);
-                        std::filesystem::path explicitProject = std::filesystem::path(config.WorkspaceDirectory);
+                        Logger::Log::Info("Editor: Using explicit project from command line: {}",
+                                          PathToUtf8(config.WorkspaceDirectory));
+                        const std::filesystem::path explicitProject = config.WorkspaceDirectory;
                         m_SelectedProjectPath = explicitProject;
                         m_ProjectFolderSelected = true;
                         if (m_ProjectPickerModal)
@@ -2955,7 +2977,7 @@ bool EditorApplication::Initialize()
                         GameEngine::Editor::SettingsStore prefs = GameEngine::Editor::OpenEditorPreferences();
                         std::string err;
                         (void)prefs.Load(&err);
-                        prefs.SetString("lastProjectPath", explicitProject.string());
+                        prefs.SetString("lastProjectPath", PathToUtf8(explicitProject));
                         (void)prefs.Save(&err);
                     }
                     SyncWorldPathForProjectPicker();
@@ -3180,8 +3202,13 @@ bool EditorApplication::Initialize()
         Logger::Log::Info("[Startup]   Panel creation + layout config: {:.1f}ms", MsSince(tPhase));
         tDockSub = std::chrono::high_resolution_clock::now();
         m_PanelManager = std::make_unique<EditorPanelManager>();
+        // The notice of the export posts on the main window: the user can close the panel during the write.
+        const auto exportCpuProfile = [this](Profiling::CpuProfiler::Reading reading) {
+            if (UIElement* root = m_Windows.empty() ? nullptr : m_Windows[0]->ui->GetRootElement())
+                Editor::ExportCpuProfile(std::move(reading), root->GetPostHandle());
+        };
         m_DiagnosticShortcuts = std::make_unique<Editor::DiagnosticShortcuts>(
-            [this] { return BuildPerfDumpLine(); },
+            [exportCpuProfile] { exportCpuProfile(Profiling::CpuProfiler::Get().SnapshotReading()); },
             [this] { m_PanelManager->ShowOrActivateUIDemoPanel(m_Windows.empty() ? nullptr : m_Windows[0].get()); });
         m_PanelManager->SetDocking(m_Docking.get());
         m_PanelManager->SetPanelStorage(&m_PanelStorage);
@@ -3210,7 +3237,10 @@ bool EditorApplication::Initialize()
             else if (auto* rgPanel = dynamic_cast<RenderGraphPanel*>(p.get()))
                 m_PanelManager->RegisterUpdateCallback(rgPanel, [rgPanel](const EditorPanelManager::PanelUpdateContext& ctx) { rgPanel->Update(ctx.renderDoc, ctx.rg2Frame); });
             else if (auto* cpuPanel = dynamic_cast<CpuProfilerPanel*>(p.get()))
+            {
+                cpuPanel->SetOnExport(exportCpuProfile);
                 m_PanelManager->RegisterUpdateCallback(cpuPanel, [cpuPanel](const EditorPanelManager::PanelUpdateContext&) { cpuPanel->Update(); });
+            }
             else if (auto* visPanel = dynamic_cast<VisualProfilerPanel*>(p.get()))
                 m_PanelManager->RegisterUpdateCallback(visPanel, [visPanel](const EditorPanelManager::PanelUpdateContext& ctx) { visPanel->Update(ctx.rg2Frame); });
             else if (auto* vramPanel = dynamic_cast<VramPanel*>(p.get()))
@@ -3218,10 +3248,9 @@ bool EditorApplication::Initialize()
             else if (auto* nodeGraphPanel = dynamic_cast<GraphPanel*>(p.get()))
                 m_PanelManager->RegisterUpdateCallback(nodeGraphPanel, [nodeGraphPanel](const EditorPanelManager::PanelUpdateContext&) { nodeGraphPanel->Update(); });
             else if (auto* hierarchyPanelUpd = dynamic_cast<HierarchyPanel*>(p.get()))
-                // Version-poll backstop: rebuilds when the world's entity set changes via a path
-                // that doesn't emit EditorChangeNotifications (IPC bulk spawn, scripts, gameplay).
-                // alwaysUpdate stays false — the poll is a cheap atomic read gated to the visible
-                // panel, and a hidden hierarchy catches up the frame it is shown.
+                // Shows the changes that send no EditorChangeNotifications event (IPC bulk spawn, scripts,
+                // gameplay). alwaysUpdate stays false: a hidden panel reads nothing, and shows what changed
+                // in the frame it is back.
                 m_PanelManager->RegisterUpdateCallback(hierarchyPanelUpd, [hierarchyPanelUpd](const EditorPanelManager::PanelUpdateContext&) { hierarchyPanelUpd->Update(); });
         }
 
@@ -3248,7 +3277,11 @@ bool EditorApplication::Initialize()
         // Defer the expensive InitializeForProject (git detection, status) to first Update().
         if (!m_VcsService)
         {
-            m_VcsService = std::make_unique<EditorVersionControlService>();
+            m_VcsService = std::make_unique<EditorVersionControlService>(EngineCore::GetInstance().GetJobSystem());
+            m_VcsService->Scene().SetScenePathProvider([this]() -> const std::filesystem::path*
+            {
+                return m_SceneEditor ? m_SceneEditor->FindActiveScenePath() : nullptr;
+            });
             if (m_EditorContext)
                 m_EditorContext->VcsService = m_VcsService.get();
             m_PendingVcsInit = true;
@@ -3392,6 +3425,8 @@ bool EditorApplication::Initialize()
                         inspectorPanel->ShowEntities(world, entities);
                 });
             inspectorPanel->SetOpenColorPickerWindow(m_ColorPicker->AsOpenCallback());
+            inspectorPanel->SetGetSceneDocument([this]() -> const Editor::SceneDocumentManager*
+                                                { return m_SceneEditor ? m_SceneEditor->GetDocument() : nullptr; });
         }
 
         // Wire ScriptEditorPanel to InspectorPanel for variable inspection
@@ -3618,6 +3653,7 @@ bool EditorApplication::Initialize()
                     {
                         inspectorPanel->ShowCustomInspector(title, "inspector-header-kind-node", std::move(buildContent));
                     });
+                panel->SetOnTimelineInspectorClosed([inspectorPanel]() { inspectorPanel->ClearCustomInspectorIfShown(); });
             }
         });
         if (inspectorPanel && hierarchyPanel)
@@ -3740,7 +3776,7 @@ bool EditorApplication::Initialize()
 
         // The Log panel's Open Source and stack-frame clicks open the named source location.
         if (logPanel)
-            logPanel->SetOnOpenSourceFile([sourceOpener](const std::string& file, int line)
+            logPanel->SetOnOpenSourceFile([sourceOpener](const std::filesystem::path& file, int line)
                                           { sourceOpener.OpenLogSourceFile(file, line); });
 
         // Context-menu "Edit (Internal)" for text-ish assets:
@@ -3991,6 +4027,7 @@ bool EditorApplication::Initialize()
                         if (auto* world = EngineCore::GetInstance().EnsurePrimaryWorld())
                         {
                             m_SceneEditor->AttachToRoot(*rootEl, *world, *m_ChangeNotifications, m_UndoRedo.get());
+                            ShowStartupNotice();
                         }
                     }
                     // The "Import Unity Package" modal ships in the
@@ -4013,7 +4050,7 @@ bool EditorApplication::Initialize()
                     }
                     if (m_SceneEditor)
                     {
-                        m_SceneEditor->SetEditorCameraCaptureForSave([this]() -> Scene::SceneEditorCamera {
+                        m_SceneEditor->SetEditorCameraCapture([this]() -> Scene::SceneEditorCamera {
                             Scene::SceneEditorCamera out{};
                             SceneViewController* sceneController = nullptr;
                             for (const auto& win : m_Windows)
@@ -4066,41 +4103,15 @@ bool EditorApplication::Initialize()
                                 if (bookmarksPanel)
                                     bookmarksPanel->NavigateToBookmark(b);
                             });
-                            // Wire "Add to Bookmarks" context menu → BookmarksPanel entity drop handler
-                            hierarchyPanel->SetOnAddEntitiesToBookmarks([this, bookmarksPanel](const std::vector<ECS::EntityHandle>& entities) {
-                                if (!bookmarksPanel)
-                                    return;
-                                ECS::World* world = EngineCore::GetInstance().EnsurePrimaryWorld();
-                                if (!world)
-                                    return;
-                                std::string scenePath;
-                                if (m_SceneEditor)
-                                {
-                                    auto opt = m_SceneEditor->GetActiveScenePath();
-                                    if (opt.has_value())
-                                        scenePath = opt->string();
-                                }
-                                for (const ECS::EntityHandle& handle : entities)
-                                {
-                                    if (!world->IsValid(handle))
-                                        continue;
-                                    std::string entityName = "Entity";
-                                    if (auto* n = world->GetComponent<Components::Name>(handle))
-                                        if (!n->View().empty())
-                                            entityName = std::string(n->View());
-                                    std::string entityId = handle.ToString();
-                                    Bookmark bm;
-                                    bm.Type = BookmarkType::Entity;
-                                    bm.Reference = scenePath + "|" + entityId;
-                                    bm.Name = entityName;
-                                    bookmarksPanel->AddBookmark(bm);
-                                }
-                            });
+                            // Wire "Add to Bookmarks" context menu → BookmarksPanel
+                            hierarchyPanel->SetOnAddEntitiesToBookmarks(
+                                [bookmarksPanel](const std::vector<ECS::EntityHandle>& entities)
+                                { bookmarksPanel->AddEntityBookmarks(entities, /*insertIndex=*/0); });
                         }
                         if (bookmarksPanel)
                         {
-                            // Defer a refresh to re-validate bookmarks after asset registry is populated.
-                            // This ensures bookmarks are validated against the complete asset list.
+                            // Reads the bookmarks at the next drain. While the startup scan runs, the panel keeps
+                            // those of files that the scan has not read yet.
                             BookmarksPanel* bmPanel = bookmarksPanel;
                             bookmarksPanel->PostAction([bmPanel]()
                             {
@@ -4450,7 +4461,9 @@ bool EditorApplication::Initialize()
                             Editor::RegisterSteamDeckBuildExporter();
                         }
                         // Load play fullscreen preference from cached prefs.
-                        cachedPrefs.TryGetBool("ui.playFullscreen", m_PlayFullscreenOnEnter);
+                        bool playFullscreenOnEnter = false;
+                        if (cachedPrefs.TryGetBool("ui.playFullscreen", playFullscreenOnEnter))
+                            m_PlayFullscreen->SetEnabledOnEnter(playFullscreenOnEnter);
 
                         toolbarCb.onSaveSceneClicked = [this](int mods) {
                             const bool saveAs = ((mods & Input::kModShift) != 0);
@@ -4505,7 +4518,7 @@ bool EditorApplication::Initialize()
                                         if (curState == GameEngine::Editor::PlayModeState::Edit || m_Windows.empty())
                                             return;
 
-                                        if (!m_PlayFullscreenActive)
+                                        if (!m_PlayFullscreen->IsActive())
                                         {
                                             EnterPlayFullscreen();
                                         }
@@ -4515,7 +4528,7 @@ bool EditorApplication::Initialize()
                                         }
 
                                         if (m_TopToolbar)
-                                            m_TopToolbar->SetFullscreenActive(m_PlayFullscreenActive);
+                                            m_TopToolbar->SetFullscreenActive(m_PlayFullscreen->IsActive());
                                     });
                                 return;
                             }
@@ -4525,11 +4538,12 @@ bool EditorApplication::Initialize()
                             auto prefs = Editor::OpenEditorPreferences();
                             std::string err;
                             prefs.Load(&err);
-                            m_PlayFullscreenOnEnter = !m_PlayFullscreenOnEnter;
-                            prefs.SetBool("ui.playFullscreen", m_PlayFullscreenOnEnter);
+                            const bool playFullscreenOnEnter = !m_PlayFullscreen->IsEnabledOnEnter();
+                            m_PlayFullscreen->SetEnabledOnEnter(playFullscreenOnEnter);
+                            prefs.SetBool("ui.playFullscreen", playFullscreenOnEnter);
                             prefs.Save(&err);
                             if (m_TopToolbar)
-                                m_TopToolbar->SetFullscreenActive(m_PlayFullscreenOnEnter);
+                                m_TopToolbar->SetFullscreenActive(playFullscreenOnEnter);
                         };
 
                         toolbarCb.onPlayClicked = [this]() {
@@ -4572,7 +4586,7 @@ bool EditorApplication::Initialize()
                         tDockSub = std::chrono::high_resolution_clock::now();
                         m_TopToolbar->WireControls(rootEl, main->window.get(), toolbarCb);
                         // Initialize fullscreen toggle visual state.
-                        m_TopToolbar->SetFullscreenActive(m_PlayFullscreenOnEnter);
+                        m_TopToolbar->SetFullscreenActive(m_PlayFullscreen->IsEnabledOnEnter());
 
                         if (auto* recordBtn = m_TopToolbar->GetRecordButton())
                         {
@@ -4628,7 +4642,7 @@ bool EditorApplication::Initialize()
                         auto* dragDrop = m_SceneViewToolbarDragDrop.get();
                         auto* panelMgr = m_PanelManager.get();
                         auto* sceneViewPanelPtr = sceneViewPanel;
-                        // The toolbar owns its right-click menus (option B on PR #1107);
+                        // The toolbar owns its right-click menus;
                         // only the actions that leave the toolbar are wired here.
                         sceneViewPanel->SetOnToolbarReady([main, dragDrop, panelMgr, sceneViewPanelPtr](SceneViewToolbar* toolbar) {
                             if (!main || !main->ui)
@@ -4744,35 +4758,9 @@ bool EditorApplication::Initialize()
             }
             if (hierarchyPanel && bookmarksPanel)
             {
-                hierarchyPanel->SetOnAddEntitiesToBookmarks([this, bookmarksPanel](const std::vector<ECS::EntityHandle>& entities) {
-                    if (!bookmarksPanel)
-                        return;
-                    ECS::World* world = EngineCore::GetInstance().EnsurePrimaryWorld();
-                    if (!world)
-                        return;
-                    std::string scenePath;
-                    if (m_SceneEditor)
-                    {
-                        auto opt = m_SceneEditor->GetActiveScenePath();
-                        if (opt.has_value())
-                            scenePath = opt->string();
-                    }
-                    for (const ECS::EntityHandle& handle : entities)
-                    {
-                        if (!world->IsValid(handle))
-                            continue;
-                        std::string entityName = "Entity";
-                        if (auto* n = world->GetComponent<Components::Name>(handle))
-                            if (!n->View().empty())
-                                entityName = std::string(n->View());
-                        std::string entityId = handle.ToString();
-                        Bookmark bm;
-                        bm.Type = BookmarkType::Entity;
-                        bm.Reference = scenePath + "|" + entityId;
-                        bm.Name = entityName;
-                        bookmarksPanel->AddBookmark(bm);
-                    }
-                });
+                hierarchyPanel->SetOnAddEntitiesToBookmarks(
+                    [bookmarksPanel](const std::vector<ECS::EntityHandle>& entities)
+                    { bookmarksPanel->AddEntityBookmarks(entities, /*insertIndex=*/0); });
             }
         }
         {
@@ -4813,14 +4801,14 @@ bool EditorApplication::Initialize()
     Logger::Log::Info("[Startup] Docking + panel wiring: {:.1f}ms", MsSince(tPhase));
     tPhase = std::chrono::high_resolution_clock::now();
 
-    Logger::Log::Info("Editor: Project Assets root: '{}'", EngineCore::GetInstance().GetAssetManager().GetAssetRoot().string());
-    Logger::Log::Info("Editor: Editor Assets root: '{}'", m_AssetsDirectory.string());
+    Logger::Log::Info("Editor: Project Assets root: '{}'", PathToUtf8(EngineCore::GetInstance().GetAssetManager().GetAssetRoot()));
+    Logger::Log::Info("Editor: Editor Assets root: '{}'", PathToUtf8(m_AssetsDirectory));
 
     // Start MCP debug server eagerly (needed for AI agent IPC).
     {
         // Precedence: --debug-port (explicit, per-launch) > GE_EDITOR_DEBUG_PORT
         // (ambient, often inherited by a whole shell) > the default. The flag
-        // must win, or a lane that asks for its own port lands on the default —
+        // must win, or an editor that asks for its own port lands on the default —
         // which is where another developer's editor is already listening.
         uint16_t debugPort = kDefaultEditorDebugPort;
         const char* portSource = "default";
@@ -4912,7 +4900,7 @@ void EditorApplication::AttachPackagePanelConsumers()
                 m_SceneEditor->RequestOpenScene(scenePath, /*additive=*/false);
             else
                 Logger::Log::Warning("Editor: OpenScene('{}') before the scene editor exists; ignored",
-                                     scenePath.string());
+                                     PathToUtf8(scenePath));
         });
     // Runs on the calling module's worker thread; the registry is internally
     // synchronized and registration is idempotent against concurrent watcher
@@ -5065,17 +5053,16 @@ void EditorApplication::OpenPickedProject(const std::filesystem::path& projectPa
         SetProjectFolder(projectPath, /*outgoingChangesDiscarded=*/false);
         return;
     }
-    // The save prompt is answered with the picker closed: it would otherwise sit over the prompt.
-    if (m_SceneEditor->IsSceneDirty() && m_ProjectPickerModal)
+    const bool asksToSave = m_SceneEditor->ClosingProjectLosesWork();
+    const bool requested = m_SceneEditor->RequestProjectOpen(
+        projectPath, [this, projectPath](bool changesDiscarded) { SetProjectFolder(projectPath, changesDiscarded); },
+        [this]() { ShowPickerAfterNotice(); });
+    // The save prompt and a refusal's notice show with the picker closed: the picker would otherwise sit over them.
+    if ((asksToSave || !requested) && m_ProjectPickerModal)
     {
         m_ProjectPickerModal->HideLoading();
         m_ProjectPickerModal->Hide();
     }
-    m_SceneEditor->PromptSaveBefore(
-        "opening another project",
-        [this, projectPath](bool changesDiscarded) { SetProjectFolder(projectPath, changesDiscarded); },
-        [projectPath]()
-        { Logger::Log::Info("Editor: kept the current project; '{}' was not opened", projectPath.string()); });
 }
 
 void EditorApplication::SetProjectFolder(const std::filesystem::path& projectPath, bool outgoingChangesDiscarded)
@@ -5091,14 +5078,14 @@ void EditorApplication::SetProjectFolder(const std::filesystem::path& projectPat
     if (m_ProjectSwitchPending)
     {
         Logger::Log::Warning("Editor: a project switch is still finishing; ignoring the request to open '{}'",
-                             projectPath.string());
+                             PathToUtf8(projectPath));
         return;
     }
 
     std::error_code ec;
     if (!std::filesystem::exists(projectPath, ec) || !std::filesystem::is_directory(projectPath, ec))
     {
-        Logger::Log::Error("Editor: Project folder does not exist or is not a directory: {}", projectPath.string());
+        Logger::Log::Error("Editor: Project folder does not exist or is not a directory: {}", PathToUtf8(projectPath));
         // Hide loading indicator on error
         if (m_ProjectPickerModal)
         {
@@ -5107,7 +5094,7 @@ void EditorApplication::SetProjectFolder(const std::filesystem::path& projectPat
         return;
     }
 
-    Logger::Log::Info("Editor: Setting project folder to: {}", projectPath.string());
+    Logger::Log::Info("Editor: Setting project folder to: {}", PathToUtf8(projectPath));
 
     // Get current AssetManager configuration before shutdown
     auto& engine = EngineCore::GetInstance();
@@ -5123,11 +5110,16 @@ void EditorApplication::SetProjectFolder(const std::filesystem::path& projectPat
     std::filesystem::create_directories(newAssetRoot, ec);
     if (ec)
     {
-        Logger::Log::Warning("Editor: Failed to create Assets directory: {}", ec.message());
+        Logger::Log::Error("Editor: the project '{}' did not open, because its folder '{}' cannot be created: {}. Make "
+                           "sure that the project folder is writable and holds no file with that name.",
+                           PathToUtf8(projectPath), PathToUtf8(newAssetRoot), ec.message());
+        if (m_ProjectPickerModal)
+            m_ProjectPickerModal->HideLoading();
+        return;
     }
 
     // Calculate new DB file and cache root
-    std::filesystem::path newDbFile = projectPath / "AssetDatabase.assetdb";
+    std::filesystem::path newDbFile = projectPath / kDefaultAssetDatabaseFile;
     std::filesystem::path newCacheRoot = projectPath / ".Cache" / "AssetDatabase";
 
     // Apply the new project's LOD import policy before the source rebinds — model
@@ -5140,13 +5132,17 @@ void EditorApplication::SetProjectFolder(const std::filesystem::path& projectPat
     pending.OldAssetRoot = currentAssetRoot;
     pending.OldDbFile = currentDbFile;
     pending.OldCacheRoot = currentCacheRoot;
-    pending.OutgoingChangesDiscarded = outgoingChangesDiscarded;
 
     // Rebind just the project source. Editor source + loaded editor assets are preserved.
     AssetManager::SourceRebindDesc rebindDesc;
     rebindDesc.NewRoot = newAssetRoot;
     rebindDesc.AuthoritativeDbFile = newDbFile;
     rebindDesc.CacheRoot = newCacheRoot;
+
+    // The asset registry, the packages and the C++ modules are still those of the outgoing project, and no frame comes
+    // between the answer about unsaved changes and this close.
+    if (m_SceneEditor)
+        m_SceneEditor->CloseSceneForProjectSwitch(projectPath, outgoingChangesDiscarded);
 
     m_ProjectSwitchPending = true;
 
@@ -5178,31 +5174,33 @@ void EditorApplication::SetProjectFolder(const std::filesystem::path& projectPat
 
 void EditorApplication::RollBackProjectFolderSwitch(const ProjectSwitch& pending)
 {
+    // Before the source rebinds, as in SetProjectFolder: the models of the old project import with its own policy.
+    ApplyProjectLodImportPolicy(EngineCore::GetInstance().GetWorkspaceRoot());
+
     AssetManager& am = EngineCore::GetInstance().GetAssetManager();
     AssetManager::SourceRebindDesc rollback;
     rollback.NewRoot = pending.OldAssetRoot;
     rollback.AuthoritativeDbFile = pending.OldDbFile;
     rollback.CacheRoot = pending.OldCacheRoot;
     const bool started = am.BeginRebindSource("project", rollback,
-                                              [this](bool)
-                                              {
-                                                  // The workspace root was never moved, so the old
-                                                  // project's packages remount against it.
-                                                  m_Packages->MountForProject(
-                                                      EngineCore::GetInstance().GetWorkspaceRoot());
-                                                  if (m_ProjectPickerModal)
-                                                      m_ProjectPickerModal->HideLoading();
-                                                  m_ProjectSwitchPending = false;
-                                              });
+                                              [this](bool) { ReturnToOutgoingProject(); });
     if (started)
         return;
 
     Logger::Log::Error("Editor: could not roll the project source back to '{}'",
-                       pending.OldAssetRoot.string());
+                       PathToUtf8(pending.OldAssetRoot));
+    ReturnToOutgoingProject();
+}
+
+void EditorApplication::ReturnToOutgoingProject()
+{
+    // The workspace root was never moved, so the old project's packages remount against it.
     m_Packages->MountForProject(EngineCore::GetInstance().GetWorkspaceRoot());
     if (m_ProjectPickerModal)
         m_ProjectPickerModal->HideLoading();
     m_ProjectSwitchPending = false;
+    if (m_SceneEditor)
+        m_SceneEditor->ReopenSceneAfterFailedProjectSwitch();
 }
 
 void EditorApplication::FinishProjectFolderSwitch(const ProjectSwitch& pending)
@@ -5231,6 +5229,7 @@ void EditorApplication::FinishProjectFolderSwitch(const ProjectSwitch& pending)
 
     // Mount the new project's packages now that the project source points at it.
     m_Packages->MountForProject(projectPath);
+    m_UndoTrashSweep->OpenProject(projectPath);
 
     // Reload layout presets from the newly-opened project. The initial load during Initialize()
     // ran against the startup/default workspace root; without this reload, saves go to the new
@@ -5245,11 +5244,6 @@ void EditorApplication::FinishProjectFolderSwitch(const ProjectSwitch& pending)
     RestoreWorkingLayout(/*rebuildDockspace=*/true);
     SyncLayoutPresetToolbar();
 
-    // Re-apply project-scoped runtime settings after workspace/project switch.
-    if (ECS::World* world = engine.EnsurePrimaryWorld())
-    {
-        EnsureWorldHasPhysicsSettingsFromProject(*world, projectPath);
-    }
     if (auto* rs = m_EditorContext ? m_EditorContext->RenderServices : nullptr)
     {
         // Drop the material-side caches keyed on the previous project's paths:
@@ -5262,43 +5256,11 @@ void EditorApplication::FinishProjectFolderSwitch(const ProjectSwitch& pending)
         // switch.  The asset rebind may have invalidated registry entries that
         // were populated during initial startup.
         Engine::Renderer::PrimitiveGenerator::RegisterAll(*rs);
-
-        const std::filesystem::path pipelinePath = Editor::LoadActiveRenderPipelinePathFromProjectSettings(projectPath);
-        if (!pipelinePath.empty())
-        {
-            Logger::Log::Info("Editor: loaded active render pipeline from project settings after switch: {}",
-                              pipelinePath.generic_string());
-            rs->Spine().SetActiveRenderPipelinePath(pipelinePath);
-        }
-        else
-        {
-            Logger::Log::Info("Editor: project settings contain no active render pipeline after switch; using default");
-            rs->Spine().SetActiveRenderPipelinePath(std::filesystem::path("RenderPipelines/ForwardPlus.rendergraph"));
-        }
     }
 
-    // The project's renderer knobs — MSAA, AA mode, TAAU render scale,
-    // render-scale mode, mesh LOD — all live on a RenderServices that this
-    // switch does not tear down, so they keep the OUTGOING project's values
-    // unless re-applied. The settings page reads its displayed values back from
-    // the incoming project's file, so skipping this shows the user a value the
-    // renderer is not using, and re-selecting the shown value fires no callback
-    // for the page to heal itself with.
-    //
-    // Per window, not just m_EditorContext->RenderServices: a floating window
-    // owns a private RenderServices, and two panes running different AA modes in
-    // one session is exactly what that would produce. Ordered after
-    // PrimitiveGenerator::RegisterAll above, which the LOD apply re-derives
-    // over, and after SetWorkspaceRoot, which the fan-out reads projectPath
-    // back from.
-    ApplyProjectRenderSettingsToAllWindows();
-
-    // rendering.hdr is the one project-scoped renderer setting outside that
-    // apply: HDR output is per-window swapchain state owned by
-    // HdrOutputController, which re-reads the request from the workspace root
-    // when the queued (settle-gated) refresh lands. When the incoming project
-    // resolves to the mode already active, the swapchain is left untouched.
-    RequestHdrOutputRefreshForAllWindows();
+    // After PrimitiveGenerator::RegisterAll, which the LOD apply re-derives over, and after
+    // SetWorkspaceRoot, which the fan-out over the windows reads the root back from.
+    ApplyProjectSettings(projectPath);
 
     // Update EditorContext
     if (m_EditorContext)
@@ -5318,25 +5280,28 @@ void EditorApplication::FinishProjectFolderSwitch(const ProjectSwitch& pending)
 
     const std::filesystem::path deferredProjectPath = projectPath;
     const std::filesystem::path deferredAssetRoot = newAssetRoot;
-    const bool outgoingChangesDiscarded = pending.OutgoingChangesDiscarded;
     if (!m_Windows.empty() && m_Windows[0] && m_Windows[0]->ui && m_Windows[0]->ui->GetDispatcher())
     {
-        m_Windows[0]->ui->PostToUI([this, deferredProjectPath, deferredAssetRoot, outgoingChangesDiscarded]()
-        { ApplyProjectFolderUiAsync(deferredProjectPath, deferredAssetRoot, outgoingChangesDiscarded); });
+        m_Windows[0]->ui->PostToUI([this, deferredProjectPath, deferredAssetRoot]()
+        { ApplyProjectFolderUiAsync(deferredProjectPath, deferredAssetRoot); });
     }
     else
     {
-        ApplyProjectFolderUiAsync(deferredProjectPath, deferredAssetRoot, outgoingChangesDiscarded);
+        ApplyProjectFolderUiAsync(deferredProjectPath, deferredAssetRoot);
     }
-    m_ProjectSwitchPending = false;
 }
 
 void EditorApplication::ApplyProjectFolderUiAsync(const std::filesystem::path& projectPath,
-                                                    const std::filesystem::path& newAssetRoot,
-                                                    bool outgoingChangesDiscarded)
+                                                    const std::filesystem::path& newAssetRoot)
 {
     if (m_IsShuttingDown)
         return;
+
+    // The end of the switch: another project can open from here, and scenes open again. Before the panels, so that a
+    // failure in one of them does not keep the switch open. The startup scene loads in the next Update.
+    m_ProjectSwitchPending = false;
+    if (m_SceneEditor)
+        m_SceneEditor->OpenProjectStartupScene(projectPath, /*outgoingChangesDiscarded=*/false);
 
     // Update AssetsPanel
     for (auto& panel : m_PanelStorage)
@@ -5352,7 +5317,7 @@ void EditorApplication::ApplyProjectFolderUiAsync(const std::filesystem::path& p
             if (m_EditorContext)
             {
                 bookmarksPanel->SetEditorContext(m_EditorContext.get());
-                // Defer a refresh to ensure bookmarks are validated after asset registry is updated
+                // Reads the bookmarks of the new project at the next drain, also while its startup scan runs.
                 bookmarksPanel->PostAction([bookmarksPanel]()
                 {
                     if (bookmarksPanel)
@@ -5374,17 +5339,14 @@ void EditorApplication::ApplyProjectFolderUiAsync(const std::filesystem::path& p
         }
     }
 
-    Logger::Log::Info("Editor: Project folder updated successfully. New asset root: {}", newAssetRoot.string());
-
-    if (m_SceneEditor)
-        m_SceneEditor->OpenProjectStartupScene(projectPath, outgoingChangesDiscarded);
+    Logger::Log::Info("Editor: Project folder updated successfully. New asset root: {}", PathToUtf8(newAssetRoot));
 
     // Save the project path to preferences for next launch
     {
         GameEngine::Editor::SettingsStore prefs = GameEngine::Editor::OpenEditorPreferences();
         std::string err;
         (void)prefs.Load(&err); // Load existing preferences
-        prefs.SetString("lastProjectPath", projectPath.string());
+        prefs.SetString("lastProjectPath", PathToUtf8(projectPath));
         (void)prefs.Save(&err);
         if (!err.empty())
         {
@@ -5460,9 +5422,11 @@ void EditorApplication::WireNativeScriptingForProject(const std::filesystem::pat
     std::string manifestErr;
     if (!GameEngine::NativeScripting::LoadSdkManifest(sdkRoot, cfg, manifestErr))
     {
-        Logger::Log::Info("Editor: native C++ scripting unavailable ({}); user scripts disabled", manifestErr);
+        Logger::Log::Warning("Editor: native C++ scripting unavailable ({}); user scripts disabled", manifestErr);
         return;
     }
+
+    nativeScripts->SetEditorInterface(GE_EDITOR_INTERFACE);
 
     // Native sources live anywhere under <project>/Assets, the tree the AssetManager watches.
     // The user DLL builds in the cache of this engine's build configuration in <project>/.Cache,
@@ -5498,12 +5462,13 @@ void EditorApplication::WireNativeScriptingForProject(const std::filesystem::pat
                 !RetainPackageNativeCache(module.CacheDir, EngineCore::GetInstance().GetStartupChannel()))
             {
                 Logger::Log::Error("Editor: cannot lease native cache '{}' for package '{}'; module skipped",
-                                   module.CacheDir.string(), module.PackageName);
+                                   PathToUtf8(module.CacheDir), module.PackageName);
                 continue;
             }
             GameEngine::NativeScripting::NativeBuildConfig pkgCfg = cfg;
             pkgCfg.SourceDir = module.RootDir;
             pkgCfg.PackageRootDir = module.PackageRootDir;
+            pkgCfg.PackageName = module.PackageName;
             // One generated-project/build/active triple per module half, all under
             // the package's writable cache: package sources can sit in read-only or
             // signed installs (generated files must never land there), and the
@@ -5523,11 +5488,8 @@ void EditorApplication::WireNativeScriptingForProject(const std::filesystem::pat
             pkgCfg.Dependencies = GameEngine::NativeDependenciesOf(module, m_Packages->GetCodeModules());
             if (!isEditorModule)
             {
-                // Runtime modules must not fold the editor surface into their
-                // ABI digest (they never link it) — keep their digests
-                // editor-independent and Player-identical.
+                // A runtime module never links the editor, so its mark names none and a Player loads it.
                 pkgCfg.EditorImportLib.clear();
-                pkgCfg.EditorBinary.clear();
                 pkgCfg.EditorIncludeDirs.clear();
             }
             GameEngine::NativeScripting::AppendPackageDefines(pkgCfg, module.Defines);
@@ -5537,19 +5499,20 @@ void EditorApplication::WireNativeScriptingForProject(const std::filesystem::pat
     }
 
     // The project module compiles with the union of enabled-package defines, so
-    // game C++ can `#if GE_PACKAGE_OCEAN_PACK` (defines propagation). Shared
-    // helper: BuildPipeline recomputes the ABI digest from the same input.
-    // Project user scripts are runtime code — they never see the EditorSDK,
-    // and their ABI digest must stay editor-independent (BuildPipeline
-    // recomputes it without any editor interface).
+    // game C++ can `#if GE_PACKAGE_OCEAN_PACK` (defines propagation). BuildPipeline
+    // compares the mark of the module with the same set.
+    // Project user scripts are runtime code — they never see the EditorSDK.
     cfg.EditorImportLib.clear();
-    cfg.EditorBinary.clear();
     cfg.EditorIncludeDirs.clear();
     GameEngine::NativeScripting::AppendPackageDefines(cfg, m_Packages->GetPackageDefines());
     // The project module includes the public headers of every enabled package.
     cfg.Dependencies = GameEngine::CollectProjectNativeDependencies(m_Packages->GetCodeModules());
+    // Takes the modules of the project before out of the engine. Its scene is closed (CloseSceneForProjectSwitch), and
+    // the scene of this project opens after this call.
     nativeScripts->SetBuildConfig(cfg);
-
+    // The status is of the opened project: a late build of the closed one does not report, and a project with no C++
+    // sources has no state.
+    m_ScriptStatus->SetNativeState(Editor::NativeScriptState::None);
 
     // Build STARTED (main thread): only fires for a real compile, not a cached no-op load.
     nativeScripts->SetBuildStartedCallback([this]() {
@@ -5579,7 +5542,8 @@ void EditorApplication::WireNativeScriptingForProject(const std::filesystem::pat
         }
     });
 
-    // Hot-reload component migration: bracket each real (re)load so a component whose fields
+    // Hot-reload component migration: bracket each real (re)load, and the end of the modules of
+    // the project before (SetBuildConfig above), so a component whose fields
     // changed (added/removed/reordered/retyped) while already placed on entities is migrated
     // rather than reading stale/aliased bytes. The migrator owns the whole S8 policy: the
     // before-hook snapshots each placeable component's field table + byte size with OWNED name
@@ -5587,15 +5551,15 @@ void EditorApplication::WireNativeScriptingForProject(const std::filesystem::pat
     // C12 unload may unmap inside the load this brackets); the after-hook re-packs placed
     // instances of any component whose layout changed — same-named fields carry, new fields
     // default, no-reflection components reset loudly.
-    auto layoutMigrator = std::make_shared<ECS::ComponentLayoutReloadMigrator>();
     nativeScripts->SetReloadHooks(
-        [layoutMigrator]() { layoutMigrator->SnapshotLayouts(); },
-        [this, layoutMigrator]() {
+        [this]() { m_ComponentLayoutMigrator->SnapshotLayouts(); },
+        [this]() {
             ECS::World* world = EngineCore::GetInstance().EnsurePrimaryWorld();
             if (!world)
                 return;
             const std::vector<ECS::ComponentTypeId> migratedIds =
-                layoutMigrator->MigrateChangedLayouts(*world);
+                m_ComponentLayoutMigrator->MigrateChangedLayouts(*world,
+                                                                 &GameEngine::Scene::MigrateLayoutKeepingValues);
 
             // Apply kept scene components whose type a module just registered (it finished
             // compiling after the scene loaded). After layout migration, so a component lands at
@@ -5654,7 +5618,12 @@ void EditorApplication::WireNativeScriptingForProject(const std::filesystem::pat
                         return m.Lang == GameEngine::PackageModuleRecord::ModuleLang::Cpp;
                     });
     if (hasNativeSources || hasPackageNativeModules)
+    {
+        // A build from before this open can still run, and one build runs at a time.
+        if (nativeScripts->IsBuildRunning())
+            m_ScriptStatus->SetNativeState(Editor::NativeScriptState::Waiting);
         nativeScripts->RequestRebuild();
+    }
 }
 
 void EditorApplication::RefreshMainWindowTitle()
@@ -5669,9 +5638,9 @@ void EditorApplication::RefreshMainWindowTitle()
     std::string project;
     if (!workspaceRoot.empty())
     {
-        project = workspaceRoot.filename().string();
+        project = PathToUtf8(workspaceRoot.filename());
         if (project.empty())
-            project = workspaceRoot.string();
+            project = PathToNativeUtf8(workspaceRoot);
     }
     std::string scene;
     bool sceneDirty = false;
@@ -5683,7 +5652,7 @@ void EditorApplication::RefreshMainWindowTitle()
         if (sceneDisplayName.has_value() && !sceneDisplayName->empty())
             scene = *sceneDisplayName;
         else if (scenePath.has_value() && !scenePath->empty())
-            scene = scenePath->lexically_normal().filename().string();
+            scene = PathToUtf8(scenePath->lexically_normal().filename());
         else
             scene = "Untitled";
     }
@@ -5737,6 +5706,49 @@ void EditorApplication::FlushPostUiDeferredActions()
     m_DeferredPostUiActions.FlushOnce();
 }
 
+
+void EditorApplication::ApplyProjectSettings(const std::filesystem::path& projectRoot)
+{
+    if (ECS::World* world = EngineCore::GetInstance().EnsurePrimaryWorld())
+        EnsureWorldHasPhysicsSettingsFromProject(*world, projectRoot);
+    if (auto* rs = m_EditorContext ? m_EditorContext->RenderServices : nullptr)
+    {
+        std::filesystem::path pipelinePath = Editor::LoadActiveRenderPipelinePathFromProjectSettings(projectRoot);
+        if (pipelinePath.empty())
+            pipelinePath = "RenderPipelines/ForwardPlus.rendergraph";
+        Logger::Log::Info("Editor: the project's active render pipeline is {}", PathToUtf8(pipelinePath));
+        rs->Spine().SetActiveRenderPipelinePath(pipelinePath);
+    }
+
+    // The renderer knobs (MSAA, AA mode, render scale, mesh LOD) live on a RenderServices that outlives the
+    // project, so they keep the old values unless re-applied, while the settings page shows those of the file.
+    // Per window, not just m_EditorContext->RenderServices: a floating window owns a private one.
+    ApplyProjectRenderSettingsToAllWindows();
+
+    // rendering.hdr is outside that apply: HDR output is per-window swapchain state. HdrOutputController reads
+    // the request from the workspace root when the queued refresh lands, and leaves an equal mode untouched.
+    RequestHdrOutputRefreshForAllWindows();
+}
+
+void EditorApplication::TakeRepairedSettings(const std::filesystem::path& file)
+{
+    const std::filesystem::path& root = EngineCore::GetInstance().GetWorkspaceRoot();
+    // The end of a switch reads each setting of the new project.
+    if (root.empty() || m_ProjectSwitchPending)
+        return;
+    const bool isProjectFile = file == Editor::OpenProjectSettings(root).GetFilePath();
+    if (!isProjectFile && file != Editor::OpenUserProjectSettings(root).GetFilePath())
+        return;
+    if (m_MarkupBridge)
+        m_MarkupBridge->LoadProjectState(root);
+    if (!isProjectFile)
+        return;
+    Editor::SvgRasterSettings::ApplySavedDefault(root);
+    Editor::EditorPluginRegistry::Get().InvalidateEnabledCache();
+    ApplyProjectLodImportPolicy(root);
+    ReloadLayoutPresetList();
+    ApplyProjectSettings(root);
+}
 
 void EditorApplication::RequestHdrOutputRefreshForAllWindows()
 {
@@ -5827,6 +5839,7 @@ void EditorApplication::BindGraphPanel(GraphPanel& panel)
                 inspectorPanel->ShowGraphNode(nodeId, nodeTypeId, displayName, parameters, kindId);
             });
         panel.SetOnNodeDeselected([inspectorPanel]() { inspectorPanel->ClearGraphNodeIfShown(); });
+        panel.SetIsNodeInspected([inspectorPanel]() { return inspectorPanel->ShowsGraphNode(); });
         panel.SetOnTransitionSelected(
             [inspectorPanel](const std::string& linkId, const std::string& fromName,
                              const std::string& toName, const GraphTransitionDesc& desc) {
@@ -5896,12 +5909,6 @@ bool EditorApplication::OpenGraphAsset(const std::filesystem::path& path)
     {
         if (auto* hashed = dynamic_cast<GraphPanel*>(ctx->docking->GetPanel(assetDockId)))
         {
-            if (hashed->GetCurrentGraphPath() == path)
-            {
-                ActivateGraphDock(ctx, *hashed);
-                hashed->NoteAsLastOpened();
-                return true;
-            }
             if (hashed->GetCurrentGraphPath().empty() && !hashed->HasUnsavedChanges())
             {
                 ActivateGraphDock(ctx, *hashed);
@@ -5972,8 +5979,9 @@ bool EditorApplication::OpenAnimationAsset(const std::filesystem::path& path, Ed
         return false;
     if (m_PanelManager)
         m_PanelManager->ShowOrActivatePanel(m_Windows[0].get(), targetPanelId, EditorPanelIds::SceneView);
+    // False sends the file to the default program of the system.
     if (!targetPanel->OpenAnimationAssetPath(path))
-        return false;
+        return targetPanel->KeepsRefusedFile(path);
     const std::filesystem::path& previewPath = targetPanel->GetPreviewModelPath();
     if (previewPath.empty())
         return true;
@@ -6052,6 +6060,8 @@ void EditorApplication::Update(float64 deltaTime)
     // Heartbeat for the hang watchdog: reaching here each frame means the
     // message pump (PollEvents, immediately before Update) is being serviced.
     Editor::MainThreadHangWatchdog::NotifyAlive();
+    if (m_PlayMode)
+        m_PlayMode->GetStageLog().NotifyFrameStarted(GetFrameCount());
 
     EditorWindowContext* mainWindow = m_Windows.empty() ? nullptr : m_Windows[0].get();
     m_FramePhaseRecorder.RecordPreviousFrame({
@@ -6108,6 +6118,9 @@ void EditorApplication::Update(float64 deltaTime)
         }
     }
 
+    if (!m_IsShuttingDown)
+        m_BrokenSettingsNotice->Update(std::chrono::steady_clock::now());
+
     if (m_ScriptStatus && !m_IsShuttingDown)
         m_ScriptStatus->Update(EngineCore::GetInstance().GetScriptManager().GetScriptAssemblyStatus());
 
@@ -6130,9 +6143,9 @@ void EditorApplication::Update(float64 deltaTime)
         }
     }
 
-    // Provider (re)registrations defer their heavy work (integration
-    // shutdown joins poll threads; Initialize spawns processes) because they
-    // fire from module static init under the loader lock. Run it here.
+    // Provider (re)registrations fire under the loader lock and defer their heavy work (a shutdown
+    // waits for a running status poll; Initialize starts processes). The pump runs that work here
+    // and submits the status polls that are due.
     if (m_VcsService && !m_IsShuttingDown)
         m_VcsService->PumpDeferredWork();
 
@@ -6209,36 +6222,18 @@ void EditorApplication::Update(float64 deltaTime)
     // scene would otherwise keep the placeholder window title for its whole life, naming
     // neither the project nor the session.
     //
-    // The display name is watched alongside the path because it is what the title
-    // actually prints, and the two move independently: consecutive failed opens all
-    // leave the path empty while the name follows the file that failed, so watching
-    // the path alone pins the title to the FIRST failure's file name forever.
+    // The given name is watched apart from the path: consecutive failed opens leave the path
+    // empty and move only the name, so a watch on the path alone keeps the first failure's name.
     {
         const bool dirty = m_SceneEditor && m_SceneEditor->IsSceneDirty();
-        std::optional<std::filesystem::path> activeScenePath;
-        std::optional<std::string> sceneDisplayName;
-        if (m_SceneEditor)
-        {
-            activeScenePath = m_SceneEditor->GetActiveScenePath();
-            if (activeScenePath.has_value() && !activeScenePath->empty())
-                activeScenePath = activeScenePath->lexically_normal();
-            sceneDisplayName = m_SceneEditor->GetActiveSceneDisplayName();
-        }
+        // Read by reference: a frame in which the scene did not change copies nothing.
+        const Editor::SceneDocumentManager* document = m_SceneEditor ? m_SceneEditor->GetDocument() : nullptr;
+        const bool sceneChanged = document ? m_TitleScene.Update(document->GetScenePath(), document->GetGivenSceneName())
+                                           : m_TitleScene.Update(std::nullopt, std::nullopt);
 
         // An empty last-title is the "never computed" state. A window with no scene, no project
         // and no session keeps an empty title and recomputes it each frame, with no SetTitle call.
-        bool shouldRefreshTitle = m_LastMainWindowTitle.empty();
-        if (activeScenePath != m_LastTitleScenePath)
-        {
-            m_LastTitleScenePath = activeScenePath;
-            shouldRefreshTitle = true;
-        }
-
-        if (sceneDisplayName != m_LastTitleSceneDisplayName)
-        {
-            m_LastTitleSceneDisplayName = std::move(sceneDisplayName);
-            shouldRefreshTitle = true;
-        }
+        bool shouldRefreshTitle = m_LastMainWindowTitle.empty() || sceneChanged;
 
         if (dirty != m_LastSaveDirty)
         {
@@ -6284,24 +6279,9 @@ void EditorApplication::Update(float64 deltaTime)
     m_VideoPlayer.Update();
 
     // Advance asset view panel video previews.
-    {
-        // Per-frame path: a change of this container needs a frame-time measurement.
-        std::unordered_set<AssetViewPanel*> updatedAssetViews;
-        for (const auto& panel : m_PanelStorage)
-        {
-            if (auto* avp = dynamic_cast<AssetViewPanel*>(panel.get()))
-            {
-                avp->Update(static_cast<float>(deltaTime));
-                updatedAssetViews.insert(avp);
-            }
-        }
-
-        if (auto* sceneAssetViewPanel = FindAssetViewPanelById(m_Docking.get(), EditorPanelIds::AssetViewSceneCopy);
-            sceneAssetViewPanel && updatedAssetViews.find(sceneAssetViewPanel) == updatedAssetViews.end())
-        {
-            sceneAssetViewPanel->Update(static_cast<float>(deltaTime));
-        }
-    }
+    Editor::UpdateAssetViewsOnce(m_PanelStorage,
+                                 FindAssetViewPanelById(m_Docking.get(), EditorPanelIds::AssetViewSceneCopy),
+                                 static_cast<float>(deltaTime));
 
     // Poll download-in-progress modal (auto-dismiss when all downloads finish).
     if (m_DownloadModal)
@@ -6374,16 +6354,16 @@ void EditorApplication::Update(float64 deltaTime)
             [this](const std::string& cachePath, const std::string& scenePath)
             {
                 auto& assetManager = EngineCore::GetInstance().GetAssetManager();
-                const GUID thumbGuid = assetManager.ResolveAssetGuid(std::filesystem::path(cachePath));
+                const std::filesystem::path cacheFile = PathFromUtf8(cachePath);
+                const GUID thumbGuid = assetManager.ResolveAssetGuid(cacheFile);
                 if (!thumbGuid.IsNull())
                 {
-                    const std::string eventPath = std::filesystem::path(cachePath).string();
                     const bool reloaded =
                         assetManager.ReloadAssetNow(thumbGuid) == ReloadOutcome::Reloaded;
                     assetManager.GetEventDispatcher().DispatchEvent(
                         reloaded
-                            ? AssetEvents::AssetReloaded(thumbGuid, AssetType::Texture, eventPath)
-                            : AssetEvents::AssetModified(thumbGuid, AssetType::Texture, eventPath));
+                            ? AssetEvents::AssetReloaded(thumbGuid, AssetType::Texture, cacheFile)
+                            : AssetEvents::AssetModified(thumbGuid, AssetType::Texture, cacheFile));
                 }
 
                 for (auto& win : m_Windows)
@@ -6394,7 +6374,7 @@ void EditorApplication::Update(float64 deltaTime)
                 if (!scenePath.empty())
                 {
                     if (auto* assetsPanel = FindFirstPanelOfType<AssetsPanel>(m_PanelStorage))
-                        assetsPanel->InvalidateThumbnailForPath(std::filesystem::path(scenePath));
+                        assetsPanel->InvalidateThumbnailForPath(PathFromUtf8(scenePath));
                 }
             });
     }
@@ -6566,16 +6546,6 @@ void EditorApplication::Update(float64 deltaTime)
 
                 // Non-blocking style/layout bootstrap for windows that opted into async setup.
                 PumpEditorWindowUiBootstrap(win);
-
-                // Keep thumbnail external texture bindings in sync before we
-                // build this frame's UI draw lists.
-                if (win->capabilities.thumbnails && win->ui)
-                {
-                    if (auto* svc = dynamic_cast<ThumbnailService*>(m_ThumbnailProvider.get()))
-                    {
-                        svc->RegisterReadyThumbnails(win->windowId, win->ui.get());
-                    }
-                }
 
                 const bool isReplayWindow = (m_UiReplay && m_UiReplay->IsEnabled() && wi == (size_t)replayWindowIndex);
 
@@ -6924,70 +6894,22 @@ void EditorApplication::Update(float64 deltaTime)
 
 bool EditorApplication::TryInterceptQuitForDirtyScene()
 {
-    const bool sceneDirty   = m_SceneEditor && m_SceneEditor->IsSceneDirty();
-    std::vector<GraphPanel*> dirtyGraphs;
-    GraphPanel::ForEachLive([&dirtyGraphs](GraphPanel& panel) {
-        if (panel.HasUnsavedChanges())
-            dirtyGraphs.push_back(&panel);
-    });
-    ScriptEditorPanel* sePanel = FindFirstPanelOfType<ScriptEditorPanel>(m_PanelStorage);
-    const bool graphDirty  = !dirtyGraphs.empty();
-    const bool scriptDirty = sePanel && sePanel->HasUnsavedChanges();
-
-    if (!sceneDirty && !graphDirty && !scriptDirty)
+    if (!m_SceneEditor || !m_SceneEditor->ClosingProjectLosesWork())
         return false;
 
-    auto focusMainEditorWindow = [this]()
-    {
-        if (!m_Windows.empty() && m_Windows[0] && m_Windows[0]->window && MayAskForForeground())
-            m_Windows[0]->window->Focus();
-    };
-
-    if (m_SceneEditor && m_SceneEditor->IsAnyModalOpen())
-    {
-        focusMainEditorWindow();
+    if (!m_Windows.empty() && m_Windows[0] && m_Windows[0]->window && MayAskForForeground())
+        m_Windows[0]->window->Focus();
+    if (m_SceneEditor->IsAnyModalOpen())
         return true;
-    }
 
-    focusMainEditorWindow();
-
-    /* Build a chain: scene → node graph → script editor → quit.
-       Each step calls the next only when the user saves or discards. A later Cancel ends the chain, so the scene's
-       answer is recorded only when the quit is requested. */
-    auto sceneChangesDiscarded = std::make_shared<bool>(false);
-    auto doQuit = [this, sceneChangesDiscarded]()
-    {
-        m_QuitDiscardedSceneChanges = *sceneChangesDiscarded;
-        RequestExit();
-    };
-
-    auto checkScript = [sePanel, scriptDirty, doQuit]()
-    {
-        if (scriptDirty && sePanel)
-            sePanel->PromptSaveBeforeQuit(doQuit);
-        else
-            doQuit();
-    };
-
-    std::function<void()> checkGraph = checkScript;
-    for (auto it = dirtyGraphs.rbegin(); it != dirtyGraphs.rend(); ++it)
-    {
-        GraphPanel* panel = *it;
-        auto next = checkGraph;
-        checkGraph = [panel, next]() { panel->PromptSaveBeforeQuit(next); };
-    }
-
-    if (sceneDirty && m_SceneEditor)
-        m_SceneEditor->PromptSaveBefore("quitting",
-                                        [checkGraph, sceneChangesDiscarded](bool changesDiscarded)
-                                        {
-                                            *sceneChangesDiscarded = changesDiscarded;
-                                            checkGraph();
-                                        },
-                                        {});
-    else
-        checkGraph();
-
+    // The answer about the scene is recorded only when the quit is requested: a document that is not saved stops it.
+    m_SceneEditor->PromptSaveBefore("quitting",
+                                    [this, sceneDirty = m_SceneEditor->ClosingLosesWork()](bool changesDiscarded)
+                                    {
+                                        m_QuitDiscardedSceneChanges = sceneDirty && changesDiscarded;
+                                        RequestExit();
+                                    },
+                                    {});
     return true;
 }
 
@@ -7541,6 +7463,13 @@ std::string EditorApplication::BuildPerfDumpLine() const
 
 void EditorApplication::Render()
 {
+    RenderWindows();
+    if (m_DebugServer)
+        m_DebugServer->EndFrame();
+}
+
+void EditorApplication::RenderWindows()
+{
     if (m_Windows.empty())
         return;
 
@@ -7895,7 +7824,10 @@ WindowInputRouterConfig::PlaySurface EditorApplication::GetPlaySurface(Platform:
         surface.gameUi = win->gameView ? win->gameView->GetGameUI() : nullptr;
         surface.pointerLocked = m_GameViewPointerLock->IsLockedTo(win->cursorLock.get());
         if (const GameViewPanel* gameView = GameViewPanel::FindDocked(*win->docking))
+        {
             surface.holdsKeyboard = gameView->HoldsKeyboard();
+            surface.isUnderPointer = [gameView]() { return gameView->IsUnderPointer(); };
+        }
         // The mapper maps from the context resolved here instead of finding the
         // window again. Holding it raw is safe because a surface is built and
         // spent inside one routing call (WindowInputRouter::RouteMouseMove), with
@@ -7949,6 +7881,9 @@ EditorApplication::EditorWindowContext* EditorApplication::FindWindowHostingGame
 
 void EditorApplication::OnShutdown()
 {
+    // The watch leaves the asset manager's dispatcher before the engine shuts the asset manager down.
+    m_ExportedMaterialsWatch = {};
+
     // While the dock and its UI are alive: the next session reopens this layout.
     SaveWorkingLayout();
 
@@ -7986,7 +7921,8 @@ void EditorApplication::OnShutdown()
     // Stop MCP debug server before tearing down subsystems.
     if (m_DebugServer)
     {
-        m_DebugServer->Stop();
+        // Registered callbacks may own readbacks. Release them while the render device is alive.
+        m_DebugServer.reset();
         Editor::SetEditorDebugPort(0);
     }
 
@@ -8100,8 +8036,9 @@ void EditorApplication::OnShutdown()
     // to destroy the thumbnail provider without risking re-entry during resize events.
     m_ThumbnailProvider.reset();
 
-    // Shutdown VCS glue before destroying UI -- VCS background threads
-    // invoke callbacks that post to UI dispatchers.
+    // Shut VCS down before the UI: status polls on the job system call back into UI dispatchers.
+    // The service owns the poll host, so it also goes before the engine's job system, which
+    // Application::Shutdown destroys after this.
     if (m_VcsService)
     {
         m_VcsService->Shutdown();
@@ -8110,6 +8047,8 @@ void EditorApplication::OnShutdown()
         m_VcsService.reset();
     }
     m_VcsUi.reset();
+    // Also before the job system, which runs its jobs.
+    m_UndoTrashSweep.reset();
 
     // Null out PlayModeManager reference before implicit member destruction
     // (m_PlayMode may be destroyed before m_EditorContext due to declaration order).
@@ -8407,7 +8346,7 @@ EditorApplication::RenderWindowFrameResult EditorApplication::RenderWindowFrame(
                 if (rs && rs->FrameRG().For.IsFor(frame))
                     svc->TickThumbnailsForWindowRG(ctx->windowId, frame);
                 if (ctx->ui)
-                    svc->RegisterReadyThumbnailsRG(ctx->windowId, ctx->ui.get(), &frame);
+                    svc->RegisterReadyThumbnailsRG(ctx->windowId, ctx->ui.get(), frame);
             }
             result.thumbnailsMs = MsBetween(tThumb0, MsNow());
         }
@@ -8431,8 +8370,8 @@ EditorApplication::RenderWindowFrameResult EditorApplication::RenderWindowFrame(
         // 8c-4: a pending debug capture (MCP screenshot) reads the composite
         // via tickets — the backbuffer import is discard-contract and may not
         // support readback.
-        const bool captureWantsComposite =
-            m_DebugServer && m_DebugServer->HasAnyPendingRenderCallbacks();
+        const bool primaryFrame = !passiveUi && ctx == m_Windows[0].get();
+        const bool captureWantsComposite = m_DebugServer && m_DebugServer->WantsComposite(primaryFrame);
         // 8e-7: a pixel-probing replay reads the composite the same way.
         const bool uiReplayWantsComposite =
             !passiveUi && m_UiReplay && m_UiReplay->WantsPixelReadbackComposite();
@@ -8576,38 +8515,23 @@ EditorApplication::RenderWindowFrameResult EditorApplication::RenderWindowFrame(
             ctx->rg2Capture.backbufferId = backbuffer.Id;
             ctx->rg2Capture.pure = true;
             ctx->rg2Capture.frameIndex = frame.FrameIndex();
-            m_DebugServer->RunRenderCallbacks();
+            m_DebugServer->RunRenderCallbacks(primaryFrame);
         }
 
-        // A2.4-P0-R (§D6.6): inject a fork-join primitive so RGFrame can record the
-        // RecordInSecondary pass interiors on job-system workers. Type-erased at
-        // the RGFrame boundary so the render-graph module stays decoupled from
-        // JobSystem; here (engine layer) it is backed by WorkStealingThreadPool::Run
-        // + a participating Wait (never ParallelFor — §A2.4-D3). Inert unless
-        // GE_PARALLEL_RECORD is set (RecordAndSubmit gates on the env kill switch).
-        // The frame thread's Wait participates: it records interiors itself
-        // beside the workers until none is left to claim.
-        frame.SetRecordParallel(
-            [](uint32_t count, const std::function<void(uint32_t)>& body)
-            {
-                auto& pool = EngineCore::GetInstance().GetJobSystem();
-                JobSystem::JobCounter counter;
-                for (uint32_t i = 0; i < count; ++i)
-                    pool.Run([&body, i]() { body(i); }, counter);
-                pool.Wait(counter);
-            });
-
+        Rendering::ConnectRecordWorkers(frame);
         const auto tExec0 = MsNow();
         frame.Execute();
-        result.rgExecuteMs = MsBetween(tExec0, MsNow());
-        result.rgCompileMs = 0.0; // RenderGraph has no compile phase — declaration IS the build
+        // rgCompileMs is the graph's compile and submission plan inside Execute; rgExecuteMs is the rest of Execute.
+        const auto& graphStats = frame.Stats();
+        result.rgCompileMs = graphStats.CompileMs + graphStats.ScheduleMs + graphStats.GenerateBarriersMs +
+                             graphStats.BuildSubmissionPlanMs;
+        result.rgExecuteMs = MsBetween(tExec0, MsNow()) - result.rgCompileMs;
         if (auto* rs = MainRenderServices())
             rs->Spine().OnFrameSubmittedRG(frame, frame.SubmissionToken());
         Rendering::OnFrameSubmittedReadbacksRG(frame, frame.SubmissionToken());
 
         // Phase C RG CSV sidecar (--bench-rg-csv): lazy-open on first frame,
-        // then one row per frame. rgCompileMs is 0 in RenderGraph (declaration IS the
-        // build); rgExecuteMs is the per-frame Execute time.
+        // then one row per frame: the graph's compile and the rest of Execute.
         if (m_BenchRgCsvPath.has_value())
         {
             if (!m_RgCsvSidecar)

@@ -49,6 +49,11 @@
     background-tint: var(--particle_tint_motion);
 }
 
+.particle-choice-attract {
+    background-image: url("editor:Icons/planet.svg");
+    background-tint: var(--particle_tint_motion);
+}
+
 .particle-choice-noise {
     background-image: url("editor:Icons/wind.svg");
     background-tint: var(--particle_tint_noise);

@@ -5,9 +5,9 @@
 // sources.
 
 #include "ECS/ECS.h"
+#include "Scene/WorldRecords.h"
 #include "Types/Types.h"
 
-#include <cstdint>
 #include <mutex>
 #include <span>
 #include <string>
@@ -22,11 +22,16 @@ class World;
 namespace GameEngine::Scene
 {
 
-// A record is the key of a "Component.field" line of the scene saver, compared without case. A clear of
-// the world drops its records. Any thread.
+// A record is the key of a "Component.field" line of the scene saver, compared without case. The
+// records belong to one run of the entity handles of the world (WorldRecords). A record holds the full name of its
+// component (SceneSchemaRegistry::FullComponentName), because a module that loads can change the scene token; Find
+// gives the token of now. Record, Forget and Find read the schemas, so they run on the main thread; the others on any
+// thread.
 class PrefabOverrideRecords
 {
   public:
+    using KeysByEntity = FastHashMap<ECS::EntityHandle, std::vector<std::string>, ECS::EntityHandleHash>;
+
     static PrefabOverrideRecords& Get();
 
     /// Records the field `field` of the component `component` (its scene token) on `entity`. False when the record
@@ -35,8 +40,13 @@ class PrefabOverrideRecords
     /// Drops the record of `field` of `component` on `entity`. An empty `field` drops every field of `component`; an
     /// empty `component` drops every record of `entity`. False when no record was dropped.
     bool Forget(const ECS::World& world, ECS::EntityHandle entity, std::string_view component, std::string_view field);
+    /// Gives `to` the records of `from` in place of its own.
+    void Copy(const ECS::World& world, ECS::EntityHandle from, ECS::EntityHandle to);
     /// The line keys recorded on `entity`; empty when it has none.
     std::vector<std::string> Find(const ECS::World& world, ECS::EntityHandle entity) const;
+    /// Every record of `world`, for ReplaceAll at the restore of the world.
+    KeysByEntity All(const ECS::World& world) const;
+    void ReplaceAll(const ECS::World& world, KeysByEntity records);
 
     /// The key of a saver line "Component.field = value": the text before the first '=', without the spaces
     /// around it. A key has no '=', so a value with one keeps its key.
@@ -45,17 +55,8 @@ class PrefabOverrideRecords
     static bool HoldsLine(std::span<const std::string> keys, std::string_view line);
 
   private:
-    struct WorldRecords
-    {
-        std::uint64_t Epoch = 0;
-        FastHashMap<ECS::EntityHandle, std::vector<std::string>, ECS::EntityHandleHash> KeysByEntity;
-    };
-
-    // The records of `world` for its current epoch, made empty when the world was cleared. Caller holds the lock.
-    WorldRecords& RecordsOf(const ECS::World& world);
-
     mutable std::mutex m_Mutex;
-    FastHashMap<std::uint64_t, WorldRecords> m_ByWorld; // by world id
+    WorldRecords<KeysByEntity> m_ByWorld; // under the lock
 };
 
 } // namespace GameEngine::Scene

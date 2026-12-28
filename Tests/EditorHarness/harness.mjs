@@ -472,9 +472,8 @@ async function scenarioSearchDialogScroll() {
 //   restore  -> the same, back to the original bytes
 //   switch   -> second material registration + extraction re-resolve
 // Asserts channel dominance of the plane region, not just "something changed".
-// Known gap (pre-existing, deliberately NOT tested): editing a .material ON
-// DISK only invalidates pipelines (RenderingHotReloadBridge) — texture
-// bindings are re-read only through in-editor edit paths.
+// Not covered here: an edit of a .material ON DISK (MaterialSystem's
+// .material reload subscriber re-registers the document).
 // =====================================================================
 async function scenarioSceneMaterialTexture() {
     const name = 'texture-scene-material';

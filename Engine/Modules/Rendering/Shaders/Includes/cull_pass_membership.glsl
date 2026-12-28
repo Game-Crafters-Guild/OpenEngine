@@ -7,8 +7,23 @@
 // kCullPassDropEditorHidden (GPUScene.h).
 const uint kInstanceFlagShadowsOnly = 1u << 7;
 const uint kInstanceFlagEditorHidden = 1u << 8;
+const uint kInstanceFlagRigidBounds = 1u << 13;
+const uint kInstanceFlagBoundedMotion = 1u << 14;
 const uint kCullPassShadowDispatch = 1u << 0;
 const uint kCullPassDropEditorHidden = 1u << 1;
+
+// Only camera draws with a complete sphere can use the precision allowance.
+// A moving mesh also needs the displacement from this dispatch's material table.
+// A missing, refused or zero envelope leaves the original radius unchanged.
+const float kRigidDrawMargin = 1.05;
+
+float FrustumDrawMargin(uint instanceFlags, uint passFlags, float margin, bool expanded)
+{
+    uint eligible = kInstanceFlagRigidBounds | (expanded ? kInstanceFlagBoundedMotion : 0u);
+    if ((instanceFlags & eligible) != 0u && (passFlags & kCullPassShadowDispatch) == 0u)
+        return min(margin, kRigidDrawMargin);
+    return margin;
+}
 
 // A dispatch of the editor Scene View (kCullPassDropEditorHidden) drops what
 // its eye hides, bit 8, from its color and its shadow passes alike. Otherwise

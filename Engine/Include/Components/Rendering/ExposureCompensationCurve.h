@@ -11,7 +11,8 @@ namespace GameEngine::Components
 // Camera::ExposureCompensation, after the clamps, so it still acts when the exposure is held at the
 // floor.
 //
-// The default, keyed on the Picture meter's readings of the Basic 3D template (Game View camera):
+// The default, keyed on the Picture meter's readings of the Basic 3D template under a clear sky at
+// IblIntensity 1 (Game View camera):
 // - EV100 0.5 and brighter: 0. Daylight, shade, dusk and a lamp-lit room (one 60 W lamp reads 0.8) are
 //   left as metered.
 // - EV100 -4.25 (a full moon at 21:00) and darker: -2.5, so the moonlit ground sits about 4 stops under

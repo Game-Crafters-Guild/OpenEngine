@@ -18,6 +18,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -328,6 +329,35 @@ TEST(AssetDbJournalGrowth, LoadArmsTheWallClockCompactionTrigger)
         << "age trigger never fired: a load-only session leaves it disarmed";
 }
 
+// A save that only removes rows never rewrites the file, so a row that comes back can take its line out again. The
+// lines of a large delete stay until the next change of another kind, and a load reads them as the rewritten file.
+TEST(AssetDbJournalGrowth, TheLinesOfALargeDeleteStayUntilTheNextOtherChange)
+{
+    const std::filesystem::path dir = TestUtils::MakeUniqueTempDirectory("ge_assetdb_journal_delete");
+    const std::filesystem::path dbFile = dir / "AssetDatabase.assetdb";
+    constexpr size_t kAssets = 3000; // three times the compaction threshold
+    const auto makeRecord = [](size_t i)
+    {
+        return MakeRecord(std::format("{:08x}-9d86-4a50-b183-109a0b59c2f8", i + 1).c_str(),
+                          std::format("scenes/{}.scene", i));
+    };
+    AssetStore_TextJsonl store(nullptr);
+    for (size_t i = 0; i < kAssets; ++i)
+        ASSERT_TRUE(store.UpsertAsset(makeRecord(i), nullptr));
+    ASSERT_TRUE(store.SaveToFile(dbFile, nullptr));
+    for (size_t i = 1; i < kAssets; ++i)
+        ASSERT_TRUE(store.RemoveAsset(makeRecord(i).guid, nullptr));
+    ASSERT_TRUE(store.SaveToFile(dbFile, nullptr));
+    EXPECT_EQ(CountRecordLines(dbFile), kAssets + kAssets - 1);
+
+    AssetStore_TextJsonl nextSession(nullptr);
+    ASSERT_TRUE(nextSession.LoadFromFile(dbFile, nullptr));
+    EXPECT_EQ(nextSession.EnumerateAssets(), std::vector{makeRecord(0)});
+    ASSERT_TRUE(nextSession.SetKeyValue(makeRecord(0).guid, "tags", "kept", nullptr));
+    ASSERT_TRUE(nextSession.SaveToFile(dbFile, nullptr));
+    EXPECT_EQ(CountRecordLines(dbFile), 1u);
+}
+
 // A store that loads its file and changes nothing has nothing to write. The
 // registry marks its store dirty on paths that change nothing, so a save that
 // rewrote the file anyway turned an editor session in which no asset changed
@@ -463,33 +493,31 @@ TEST(AssetDbJournalGrowth, RowsSavedToAnotherFileStillReachTheStoresOwnFile)
     }
 }
 
-// Git leaves conflict markers in a .assetdb that two branches appended rows to
-// (nothing merges the file for git), and the load reports each marker as a
-// conflict. Only a rewrite removes them, so a save with nothing to write still
-// writes that file whole, once: the clean file is then left alone again. A
-// shared store judges the file it re-reads under the lock, which may have
-// gained the markers after the store's own load.
+// A cut last line, which a save that stopped left, is a conflict of the load. Only a rewrite removes it, so a save with
+// nothing to write still writes that file whole, once: the clean file is then left alone again. A shared store judges
+// the file that it reads again under the lock, which may have gained the line after the store's own load. Any other
+// line that is no row, and merge markers, are for a person (AssetDbFileJoinTests.cpp).
 TEST(AssetDbJournalGrowth, ASaveWithNothingToWriteRewritesAFileThatLoadedWithConflicts)
 {
     namespace fs = std::filesystem;
     const fs::path dir = TestUtils::MakeUniqueTempDirectory("ge_assetdb_save_nothing_conflicts");
     const fs::path dbFile = dir / "AssetDatabase.assetdb";
-    const std::string conflicted = JoinLines({kFormatLine, AssetLine(kGuidA, "scenes/a.scene"), "<<<<<<< HEAD",
-                                              AssetLine(kGuidC, "scenes/c.scene"), "=======",
-                                              AssetLine(kGuidB, "scenes/b.scene"), ">>>>>>> feature"});
+    const std::string conflicted = JoinLines({kFormatLine, AssetLine(kGuidA, "scenes/a.scene"),
+                                              AssetLine(kGuidC, "scenes/c.scene"), AssetLine(kGuidB, "scenes/b.scene")}) +
+                                   "no row";
 
     struct Case
     {
         const char* name;
         bool shared;
-        bool markersAfterLoad;
+        bool conflictAfterLoad;
     };
     for (const Case& c : {Case{"a store one process owns", false, false},
                           Case{"a store shared across processes", true, false},
-                          Case{"a shared store whose file gained the markers after its load", true, true}})
+                          Case{"a shared store whose file gained the line after its load", true, true}})
     {
         SCOPED_TRACE(c.name);
-        WriteTextFile(dbFile, c.markersAfterLoad ? JoinLines({kFormatLine, AssetLine(kGuidA, "scenes/a.scene"),
+        WriteTextFile(dbFile, c.conflictAfterLoad ? JoinLines({kFormatLine, AssetLine(kGuidA, "scenes/a.scene"),
                                                               AssetLine(kGuidC, "scenes/c.scene"),
                                                               AssetLine(kGuidB, "scenes/b.scene")})
                                                  : conflicted);
@@ -497,13 +525,13 @@ TEST(AssetDbJournalGrowth, ASaveWithNothingToWriteRewritesAFileThatLoadedWithCon
         if (c.shared)
             store.SetCrossProcessWriteLockFile(dbFile.string() + ".lock");
         ASSERT_TRUE(store.LoadFromFile(dbFile, nullptr));
-        ASSERT_EQ(store.HasLoadConflicts(), !c.markersAfterLoad);
-        if (c.markersAfterLoad)
+        ASSERT_EQ(store.HasLoadConflicts(), !c.conflictAfterLoad);
+        if (c.conflictAfterLoad)
             WriteTextFile(dbFile, conflicted);
 
         ASSERT_TRUE(store.SaveToFile(dbFile, nullptr));
         const std::string rewritten = ReadTextFile(dbFile);
-        EXPECT_EQ(rewritten.find("<<<<<<<"), std::string::npos) << "the save left the conflict markers in the file";
+        EXPECT_EQ(rewritten.find("no row"), std::string::npos) << "the save left the line that is no row in the file";
         AssetStore_TextJsonl reread(nullptr);
         ASSERT_TRUE(reread.LoadFromFile(dbFile, nullptr));
         EXPECT_FALSE(reread.HasLoadConflicts());

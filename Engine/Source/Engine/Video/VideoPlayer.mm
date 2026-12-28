@@ -1,5 +1,8 @@
 #include "Video/VideoPlayer.h"
 
+#include "Engine/Video/PackedClipLoader.h"
+#include "Engine/Video/PackedClipSource.h"
+
 #import <AVFoundation/AVFoundation.h>
 #import <CoreVideo/CoreVideo.h>
 #import <QuartzCore/QuartzCore.h>
@@ -36,11 +39,38 @@ constexpr double kPausedPullInterval = 0.02;
 // Run-loop slice the load-time first-frame pull gives AVFoundation between tries.
 constexpr CFTimeInterval kLoadPullRunLoopSlice = 0.02;
 constexpr int kBytesPerPixel = 4;
+// A packed clip whose source failed ends when its time has not moved for this long: AVFoundation alone only stalls.
+constexpr double kFailedStallSeconds = 0.5;
 
 std::chrono::nanoseconds SecondsToDuration(double seconds)
 {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::duration<double>(seconds));
+}
+
+// Unload gives the AVFoundation objects to this serial queue and does not wait. When the caller's thread tears down
+// a player that just started, CoreMedia can call through freed memory from its first read. A block holds only those
+// objects and no engine memory, so nothing waits for the queue, also not at the program's end.
+dispatch_queue_t TeardownQueue()
+{
+    static dispatch_queue_t queue = dispatch_queue_create("com.gameengine.video.teardown", DISPATCH_QUEUE_SERIAL);
+    return queue;
+}
+
+// Runs on TeardownQueue. Takes over one reference to each object; any of them can be nil.
+void TearDownPlayback(AVPlayer* player, AVPlayerItem* item, AVPlayerItemVideoOutput* output, AVURLAsset* asset)
+{
+    @autoreleasepool
+    {
+        [player pause];
+        if (item && output)
+            [item removeOutput:output];
+        [player replaceCurrentItemWithPlayerItem:nil];
+        [player release];
+        [output release];
+        [item release];
+        [asset release];
+    }
 }
 } // namespace
 
@@ -54,14 +84,20 @@ std::chrono::nanoseconds SecondsToDuration(double seconds)
 // Threading: Mutex guards the shared state AND serialises every AVFoundation
 // call, since a caller changing rate or seeking must not overlap the pump's pull.
 // It is never held across the frame copy — the pump takes the pixel buffer under
-// the lock, converts outside it, and re-takes it to publish. AVFoundation objects
-// are created and released by Load/Unload while no pump thread exists.
+// the lock, converts outside it, and re-takes it to publish. Load creates the
+// AVFoundation objects, and Unload gives them to TeardownQueue, while no pump
+// thread exists.
 struct VideoPlayer::Impl
 {
     // ── Immutable between Load and Unload ─────────────────────────────────
     AVPlayer* player = nil;
     AVPlayerItem* item = nil;
     AVPlayerItemVideoOutput* output = nil;
+    // A packed clip: the asset, its loader's delegate and the delegate's queue, owned until Unload.
+    AVURLAsset* asset = nil;
+    GEPackedClipLoader* loader = nil;
+    dispatch_queue_t loaderQueue = nil;
+    std::shared_ptr<PackedClipSource> source;
     float duration = 0.0f;
     double frameInterval = 1.0 / kDefaultFrameRate;
     bool loaded = false;   // written only by Load/Unload
@@ -87,6 +123,8 @@ struct VideoPlayer::Impl
 
     // ── Pump-thread-owned ─────────────────────────────────────────────────
     std::vector<uint8_t> DecodeBuffer;
+    float FailedAtTime = -1.0f;
+    Clock::time_point FailedSince;
 
     // ── Caller-owned ──────────────────────────────────────────────────────
     std::vector<uint8_t> PresentBuffer;
@@ -120,22 +158,32 @@ struct VideoPlayer::Impl
         // them, so tearing them down under a live thread is a use-after-free.
         StopThread();
 
-        if (player)
-            [player pause];
-        if (item && output)
-            [item removeOutput:output];
-        if (player)
+        if (player || item || output || asset)
         {
-            [player replaceCurrentItemWithPlayerItem:nil];
-            [player release];
-            player = nil;
+            AVPlayer* oldPlayer = player;
+            AVPlayerItem* oldItem = item;
+            AVPlayerItemVideoOutput* oldOutput = output;
+            AVURLAsset* oldAsset = asset;
+            dispatch_async(TeardownQueue(), ^{ TearDownPlayback(oldPlayer, oldItem, oldOutput, oldAsset); });
         }
-        if (output)
-            [output release];
-        if (item)
-            [item release];
+        player = nil;
         item = nil;
         output = nil;
+        asset = nil;
+        // A packed clip: the asset holds its delegate by a zeroing weak reference, so the delegate can close and go
+        // before the asset's teardown. The empty task waits for a request in progress, which stops at its next block
+        // once the delegate is closed. The queue goes last.
+        [loader close];
+        if (loaderQueue)
+            dispatch_sync(loaderQueue, ^{});
+        if (loader)
+            [loader release];
+        loader = nil;
+        if (loaderQueue)
+            dispatch_release(loaderQueue);
+        loaderQueue = nil;
+        source.reset();
+        FailedAtTime = -1.0f;
 
         duration = 0.0f;
         frameInterval = 1.0 / kDefaultFrameRate;
@@ -296,6 +344,15 @@ struct VideoPlayer::Impl
             return;
         const float cur = CurrentTimeLocked();
         Position = cur;
+        if (SourceFailedAndStalled(cur))
+        {
+            // A looping clip ends too: its next pass would stop at the same read.
+            [player pause];
+            Playing = false;
+            Ended = true;
+            Cv.notify_all();
+            return;
+        }
         if (cur < duration - kEndThresholdSeconds)
             return;
 
@@ -309,6 +366,21 @@ struct VideoPlayer::Impl
         Ended = true;
         Position = duration;
         Cv.notify_all();
+    }
+
+    // True when the packed clip's source failed and the clip's time has not moved for kFailedStallSeconds.
+    bool SourceFailedAndStalled(float cur)
+    {
+        if (!source || !source->Failed())
+            return false;
+        const Clock::time_point now = Clock::now();
+        if (cur != FailedAtTime)
+        {
+            FailedAtTime = cur;
+            FailedSince = now;
+            return false;
+        }
+        return now - FailedSince >= SecondsToDuration(kFailedStallSeconds);
     }
 
     // ── Pump thread ───────────────────────────────────────────────────────
@@ -375,12 +447,32 @@ bool VideoPlayer::Load(const std::string& path)
 
     @autoreleasepool
     {
-        NSString* nsPath = [NSString stringWithUTF8String:path.c_str()];
-        NSURL* url = [NSURL fileURLWithPath:nsPath];
-
-        AVAsset* asset = [AVAsset assetWithURL:url];
+        // The mounted content is asked first: a clip in the packed file is read through the loader's delegate.
+        m_Impl->source = PackedClipSource::OpenIfPacked(path);
+        if (m_Impl->source)
+        {
+            if (m_Impl->source->Size() < 0)
+            {
+                m_Impl->Unload();
+                return false;
+            }
+            m_Impl->loaderQueue = dispatch_queue_create(kPackedClipQueueLabel, DISPATCH_QUEUE_SERIAL);
+            m_Impl->loader = [[GEPackedClipLoader alloc] initWithSource:m_Impl->source];
+            m_Impl->asset = [[AVURLAsset alloc] initWithURL:[GEPackedClipLoader urlForExtension:m_Impl->source->Extension()]
+                                                    options:nil];
+            [m_Impl->asset.resourceLoader setDelegate:m_Impl->loader queue:m_Impl->loaderQueue];
+        }
+        else
+        {
+            NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+            m_Impl->asset = [[AVURLAsset alloc] initWithURL:url options:nil];
+        }
+        AVURLAsset* asset = m_Impl->asset;
         if (!asset)
+        {
+            m_Impl->Unload();
             return false;
+        }
 
         // Synchronously get duration and video track dimensions.
         m_Impl->duration = static_cast<float>(CMTimeGetSeconds(asset.duration));
@@ -397,7 +489,10 @@ bool VideoPlayer::Load(const std::string& path)
             }
         }
         if (!track)
+        {
+            m_Impl->Unload();
             return false;
+        }
         CGSize naturalSize = track.naturalSize;
         CGAffineTransform t = track.preferredTransform;
         // Account for rotation (portrait video has swapped dimensions after transform).

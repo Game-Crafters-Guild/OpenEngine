@@ -116,6 +116,13 @@ struct WorldPositionReflectProbe
 };
 GE_REFLECT(WorldPositionReflectProbe, Anchor, After);
 
+struct TextReflectProbe
+{
+    GameEngine::Memory::ProcessLifetimeText Path;
+    std::uint32_t                           Plain;
+};
+GE_REFLECT(TextReflectProbe, Path, Plain);
+
 GE_REFLECT(GameEngine::Components::Camera,
     Perspective, FovY, OrthographicSize, NearZ, FarZ, VisibleLayers,
     PostProcessProfileId, MSAASamples, VolumeLayers, AspectPreset,
@@ -328,6 +335,24 @@ TEST(ComponentReflectionTests, WorldPositionMapsToItsOwnFieldType)
     EXPECT_EQ(fields[0].Size, 24u);
     EXPECT_EQ(FieldElementSize(fields[0].Type), 24u);
     EXPECT_EQ(fields[1].Type, FieldTypeId::Float);
+}
+
+// A process-lifetime text is its own field type. It has no element size, so no writer takes its pointer for a number.
+// Its JSON is the text.
+TEST(ComponentReflectionTests, ProcessLifetimeTextMapsToItsOwnFieldTypeAndDumpsAsItsText)
+{
+    const auto fields = GetReflectedFields<TextReflectProbe>();
+    ASSERT_EQ(fields.size(), 2u);
+    EXPECT_EQ(fields[0].Type, FieldTypeId::Text);
+    EXPECT_EQ(fields[0].Size, sizeof(void*));
+    EXPECT_EQ(FieldElementSize(fields[0].Type), 0u);
+
+    const std::string path(100, 'p');
+    TextReflectProbe probe{};
+    EXPECT_EQ(ComponentToJson(probe), R"({"Path":"","Plain":0})");
+    probe.Path = GameEngine::Memory::ProcessLifetimeText(path + "\".");
+    probe.Plain = 7;
+    EXPECT_EQ(ComponentToJson(probe), "{\"Path\":\"" + path + "\\\".\",\"Plain\":7}");
 }
 
 // Its JSON is [x, y, z]: each number reads back as the same double, to the last bit, 300 km out.
@@ -642,10 +667,10 @@ TEST(ComponentReflectionTests, VersionDefaultsToZeroAndCanBeSet)
 // server's refusals read these names.
 TEST(ComponentReflectionTests, FieldTypeNameSpellsEveryKindAsItsEnumerator)
 {
-    constexpr std::array<std::string_view, 24> kNames{
+    constexpr std::array<std::string_view, 25> kNames{
         "Unknown", "Bool",  "Int8",  "Int16", "Int32", "Int64", "UInt8",     "UInt16",       "UInt32", "UInt64", "Float",
         "Double",  "Vec2",  "Vec3",  "Vec4",  "Quat",  "Mat4",  "Color",     "AssetGuid",    "EntityHandle",
-        "String",  "Bytes", "RenderLayerMask", "WorldPosition"};
+        "String",  "Bytes", "RenderLayerMask", "WorldPosition", "Text"};
     for (std::size_t id = 0; id < kNames.size(); ++id)
         EXPECT_EQ(FieldTypeName(static_cast<FieldTypeId>(id)), kNames[id]) << "FieldTypeId " << id;
     EXPECT_EQ(FieldTypeName(static_cast<FieldTypeId>(kNames.size())), "Unknown");

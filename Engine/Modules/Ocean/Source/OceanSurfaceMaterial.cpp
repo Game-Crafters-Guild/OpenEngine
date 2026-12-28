@@ -8,20 +8,26 @@ namespace GameEngine::Ocean
 {
 namespace
 {
-std::array<GUID, kOceanSurfacePassKeywordSetCount> DeriveSurfaceGuids()
+// The user keyword of the clipped program: ocean_surface.glsl reads it as GE_USER_OCEAN_CLIP.
+constexpr const char* kClipKeyword = "OCEAN_CLIP";
+
+std::array<GUID, kOceanSurfaceRegistrationCount> DeriveSurfaceGuids()
 {
-    std::array<GUID, kOceanSurfacePassKeywordSetCount> guids{};
-    guids[0] = GUID::Derive(GUID{}, "ocean/default_material");
-    for (std::size_t index = 1u; index < guids.size(); ++index)
-        guids[index] = GUID::Derive(
-            GUID{}, "ocean/default_material/pass_keywords/" +
-                        std::to_string(static_cast<std::uint64_t>(OceanSurfacePassKeywordSet(index))));
+    std::array<GUID, kOceanSurfaceRegistrationCount> guids{};
+    for (std::size_t set = 0u; set < kOceanSurfacePassKeywordSetCount; ++set)
+    {
+        const Rendering::MaterialKeyword passKeywords = OceanSurfacePassKeywordSet(set);
+        const std::string name = "ocean/default_material/pass_keywords/" +
+                                 std::to_string(static_cast<std::uint64_t>(passKeywords));
+        guids[OceanSurfaceRegistrationIndex(passKeywords, OceanSurfaceProgram::Open)] = GUID::Derive(GUID{}, name);
+        guids[OceanSurfaceRegistrationIndex(passKeywords, OceanSurfaceProgram::Clipped)] =
+            GUID::Derive(GUID{}, name + "/clipped");
+    }
     return guids;
 }
-} // namespace
 
 // Bit i of a set's index stands for the i-th lowest keyword of kOceanSurfacePassKeywords.
-std::size_t OceanSurfacePassKeywordSetIndex(Rendering::MaterialKeyword passKeywords)
+std::size_t PassKeywordSetIndex(Rendering::MaterialKeyword passKeywords)
 {
     const std::uint64_t keywords = static_cast<std::uint64_t>(passKeywords);
     std::uint64_t mask = static_cast<std::uint64_t>(kOceanSurfacePassKeywords);
@@ -30,6 +36,12 @@ std::size_t OceanSurfacePassKeywordSetIndex(Rendering::MaterialKeyword passKeywo
         if ((keywords & mask & ~(mask - 1u)) != 0u)
             index |= std::size_t{1} << bit;
     return index;
+}
+} // namespace
+
+std::size_t OceanSurfaceRegistrationIndex(Rendering::MaterialKeyword passKeywords, OceanSurfaceProgram program)
+{
+    return PassKeywordSetIndex(passKeywords) * kOceanSurfaceProgramCount + static_cast<std::size_t>(program);
 }
 
 Rendering::MaterialKeyword OceanSurfacePassKeywordSet(std::size_t index)
@@ -42,16 +54,18 @@ Rendering::MaterialKeyword OceanSurfacePassKeywordSet(std::size_t index)
     return static_cast<Rendering::MaterialKeyword>(keywords);
 }
 
-const GUID& OceanSurfaceMaterialGuid(Rendering::MaterialKeyword passKeywords)
+const GUID& OceanSurfaceMaterialGuid(Rendering::MaterialKeyword passKeywords, OceanSurfaceProgram program)
 {
-    static const std::array<GUID, kOceanSurfacePassKeywordSetCount> guids = DeriveSurfaceGuids();
-    return guids[OceanSurfacePassKeywordSetIndex(passKeywords)];
+    static const std::array<GUID, kOceanSurfaceRegistrationCount> guids = DeriveSurfaceGuids();
+    return guids[OceanSurfaceRegistrationIndex(passKeywords, program)];
 }
 
-MaterialDocument BuildOceanSurfaceMaterialDocument()
+MaterialDocument BuildOceanSurfaceMaterialDocument(OceanSurfaceProgram program)
 {
     MaterialDocument doc{};
-    doc.materialName = "Ocean/Default";
+    doc.materialName = program == OceanSurfaceProgram::Clipped ? "Ocean/Clipped" : "Ocean/Default";
+    if (program == OceanSurfaceProgram::Clipped)
+        doc.keywords = {kClipKeyword};
     doc.lightingModel = "StandardPBR";
     doc.surfaceShader = "Ocean/ocean_surface.glsl";
     doc.vertexModifier = "Ocean/ocean_vertex_modifier.glsl";

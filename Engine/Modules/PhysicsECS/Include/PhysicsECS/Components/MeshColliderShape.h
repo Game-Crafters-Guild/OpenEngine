@@ -19,6 +19,8 @@ struct MeshColliderShape
     GenerationalVector::Handle Mesh;
     // The handle the current physics shape was built from, written by PhysicsInitSystem.
     GenerationalVector::Handle BuiltMesh;
+
+    bool operator==(const MeshColliderShape&) const = default;
 };
 
 static_assert(std::is_trivially_copyable_v<MeshColliderShape>, "MeshColliderShape must be trivially copyable for ECS storage");

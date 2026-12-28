@@ -4,7 +4,6 @@
 
 #include <filesystem>
 #include <memory>
-#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -12,7 +11,12 @@
 namespace GameEngine
 {
 class ByteBuffer;
-class SharedFileReader;
+}
+
+namespace GameEngine::FileSystem
+{
+class ContentFileReader;
+struct FileRead;
 }
 
 namespace GameEngine::PageStreaming
@@ -21,10 +25,10 @@ namespace GameEngine::PageStreaming
 class PageCodec;
 
 /// Reads one page store: a .gepage file, or one field of a terrain container (.geterrain) at the
-/// field's offset. The layout is read and validated once at Open; pages are read synchronously by
-/// seek + read. Every page call may run on any thread (reads share one handle under a lock). A
-/// PageFetcher with a file read queue reads pages by File()'s path on that queue, which opens the
-/// file for each read: when the file is removed after Open, those reads fail.
+/// field's offset: the entry of the mounted content's packed file when it has one, else the file on disk.
+/// The layout is read and validated once at Open. Pages are read by position, so every page call may
+/// run on any thread at once. A PageFetcher with a file read queue reads pages on that queue as PageRead
+/// gives them; a loose file removed after Open fails those reads.
 class PageStoreReader
 {
 public:
@@ -46,6 +50,11 @@ public:
     /// Where the store starts in File(); a page's file position is BaseOffset() + its entry's Offset.
     uint64 BaseOffset() const { return m_BaseOffset; }
 
+    /// The file read queue's read of the stored bytes of `entry`, a present page of Layout(): File() at the page's
+    /// position, with the packed file's entry that the store reads, so the queue does not look up the path. The
+    /// store keeps both in place while it lives.
+    FileSystem::FileRead PageRead(const PageIndexEntry& entry) const;
+
     /// Reads a present page's stored bytes. False, with `outBytes` empty, when the page is absent
     /// or the read fails.
     bool ReadPageBytes(const PageAddress& address, ByteBuffer& outBytes) const;
@@ -65,9 +74,8 @@ private:
     uint64 m_BaseOffset = 0;
     PageStoreLayout m_Layout;
     bool m_IsOpen = false;
-    std::unique_ptr<SharedFileReader> m_Reader;
+    std::unique_ptr<FileSystem::ContentFileReader> m_Reader;
     std::unique_ptr<PageCodec> m_Codec;
-    mutable std::mutex m_ReadMutex;
 };
 
 } // namespace GameEngine::PageStreaming

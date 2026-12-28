@@ -13,14 +13,6 @@ namespace GameEngine::ECS { class World; }
 namespace GameEngine::Editor
 {
 
-// Collect all entities in the hierarchy rooted at `root` (including root itself).
-void CollectEntitiesInSubtree(ECS::World& world, ECS::EntityHandle root,
-                              std::vector<ECS::EntityHandle>& out);
-
-// Find the first model GUID from MeshRenderer components in the subtree.
-GUID FindFirstModelGuidInSubtree(ECS::World& world,
-                                 const std::vector<ECS::EntityHandle>& subtree);
-
 // Set AnimatorRef to rest state (ClipIndex=0, Time=0, paused) on all animated
 // entities in the subtree.
 void ApplyAnimatorRestState(ECS::World& world,
@@ -38,6 +30,11 @@ void ApplyAnimatorPlayState(ECS::World& world,
                             bool section = false,
                             float32 sectionStartSeconds = 0.0f,
                             float32 sectionEndSeconds = 0.0f);
+
+// Write a spawned model's clip, from time 0, into the producers of the pose subtree of `root`: the entities that hold
+// both SkeletonRef and AnimatorRef. A part under a node carrier gets nothing; the carrier follows the root's pose.
+void ApplySpawnedModelClip(ECS::World& world, ECS::EntityHandle root, uint32_t clipIndex, float32 speed, bool loop,
+                           bool paused);
 
 // Load a model asset by GUID with a bounded wait. Returns nullptr on failure.
 SharedPtr<Asset> TryAcquireModelAsset(AssetManager& am, const GUID& modelGuid);

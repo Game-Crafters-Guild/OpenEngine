@@ -38,6 +38,8 @@ struct NavigationGeometrySources
         uint32 Mesh = 0;
         Components::WorldTransform Pose;
         Navigation::BakeSource Source;
+        // True for closed solid colliders (box, sphere, capsule) whose interior is not walkable.
+        bool SolidVolume = false;
     };
 
     // One per collider shape, one per distinct mesh; each has at least one triangle.

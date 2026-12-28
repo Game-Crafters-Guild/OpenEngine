@@ -7,9 +7,11 @@
 #include "Components/Animation/Animator.h"
 #include "Core/Engine.h"
 #include "DllEngineBootstrap.h"
+#include "ECSModules/Rendering/Systems/BoneSocketOperations.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "Engine/Rendering/AnimatorScenePlayback.h"
+#include "Engine/Rendering/Playback/Playback.h"
 #include "Logger/Logger.h"
 #include "ScriptThunks.h"
 #include "Types/StringId.h"
@@ -21,7 +23,9 @@
 #include <cstring>
 #include <exception>
 #include <span>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace
 {
@@ -158,6 +162,54 @@ GE_API GE_Result GE_CDECL GE_Animator_SeekOnEntity(GE_Handle worldHandle, GE_ECS
 namespace
 {
 
+constexpr const char* kGetTime = "AnimatorApi.GetTime";
+
+// The walk of GetTime, kept from call to call: GetTime runs on the main thread only, so a script that reads the time
+// each frame asks no memory.
+GameEngine::Engine::Renderer::Playback::TimedPartScratch& GetTimeScratch()
+{
+    static GameEngine::Engine::Renderer::Playback::TimedPartScratch scratch;
+    return scratch;
+}
+
+} // namespace
+
+GE_API GE_Result GE_CDECL GE_Animator_GetTimeOnEntity(GE_Handle worldHandle, GE_ECS_Entity entityId, float* outTimeSeconds)
+{
+    try
+    {
+        if (!outTimeSeconds)
+            return GameEngine::ScriptingAbi::RefuseNull(kGetTime, "outTimeSeconds");
+        *outTimeSeconds = 0.0f;
+        World* world = WorldFromHandle(worldHandle);
+        if (!world || entityId == 0)
+            return GameEngine::ScriptingAbi::RefuseZeroWorldOrEntity(kGetTime);
+        if (!GameEngine::ScriptingAbi::OnEngineMainThreadFor(GameEngine::EngineCore::GetInstance()))
+            return GameEngine::ScriptingAbi::RefuseThread(kGetTime, GameEngine::ScriptingAbi::ThreadRule::Main);
+        const EntityHandle entity = EntityFromId(entityId);
+        if (!world->IsValid(entity))
+            return GameEngine::ScriptingAbi::RefuseDeadEntity(kGetTime);
+        const EntityHandle part = GameEngine::Engine::Renderer::Playback::TimedPartOf(*world, entity, GetTimeScratch());
+        if (!part.IsValid())
+            return GameEngine::ScriptingAbi::RefuseNotFound(
+                std::string(kGetTime) + ": the entity plays no clip. Pass an entity with an Animator, an AnimatorRef or "
+                                        "a HumanoidRetargeterComponent");
+        *outTimeSeconds = GameEngine::Engine::Renderer::Playback::ClipTimeOf(*world, part);
+        return GE_Result_Ok;
+    }
+    catch (const std::exception& exception)
+    {
+        return GameEngine::ScriptingAbi::CallFailed(kGetTime, exception.what());
+    }
+    catch (...)
+    {
+        return GameEngine::ScriptingAbi::CallFailed(kGetTime, "an unknown exception");
+    }
+}
+
+namespace
+{
+
 // Stamps the entity's Animator (added when it has none), like StampAndApply with no clip commands.
 template <typename Stamp>
 static GE_Result StampOnly(const char* function, World* world, GE_ECS_Entity entityId, Stamp&& stamp)
@@ -263,13 +315,15 @@ void ReportPollRefusedOffEngineThreads()
                        "the poll to the main thread with MainThread.Post.");
 }
 
-GE_AnimationEventRecord ToRecord(const GameEngine::Animation::AnimationEvent& event)
+GE_AnimationEventRecord ToRecord(const GameEngine::Animation::FiredEvent& fired)
 {
+    static_assert(GameEngine::Animation::FiredEvent::kNameCapacity == GE_ANIMATION_EVENT_NAME_CAPACITY);
     GE_AnimationEventRecord record{};
-    record.nameId = GameEngine::HashStringId(event.Name);
-    record.timeSeconds = event.Time;
-    record.nameLength = static_cast<uint32_t>(event.Name.size());
-    std::memcpy(record.name, event.Name.data(), std::min<size_t>(event.Name.size(), sizeof(record.name)));
+    record.nameId = fired.NameId;
+    record.timeSeconds = fired.Time;
+    record.nameLength = fired.NameLength;
+    const std::string_view name = fired.GetName();
+    std::memcpy(record.name, name.data(), name.size());
     return record;
 }
 
@@ -299,7 +353,7 @@ GE_Result PollEvents(World* world, GE_ECS_Entity entityId, GE_AnimationEventReco
     const std::span<const GameEngine::Animation::FiredEvent> unpolled = collector->GetUnpolledEvents();
     const size_t count = std::min(unpolled.size(), static_cast<size_t>(recordCapacity));
     for (size_t i = 0; i < count; ++i)
-        records[i] = ToRecord(unpolled[i].Event);
+        records[i] = ToRecord(unpolled[i]);
     collector->MarkPolled(count);
     *outCount = static_cast<int32_t>(count);
     return GE_Result_Ok;
@@ -330,5 +384,97 @@ GE_API GE_Result GE_CDECL GE_Animator_PollEventsOnEntity(GE_Handle worldHandle,
     {
         Logger::Log::Error("GE_Animator_PollEventsOnEntity (AnimatorApi.PollEvents) failed with an unknown exception.");
         return GE_Result_Fail;
+    }
+}
+
+namespace
+{
+
+using GameEngine::Engine::Renderer::BoneWorldPose;
+using GameEngine::Engine::Renderer::WatchedBoneQuery;
+
+constexpr const char* kGetBoneWorldTransform = "AnimatorApi.GetBoneWorldTransform";
+
+static_assert(sizeof(GE_BonePose) == 40, "BonePose in Managed/Scripting.ABI mirrors 40 bytes");
+static_assert(offsetof(GE_BonePose, rotation) == 24);
+
+GE_Result GetBoneWorldTransform(World& world, GE_ECS_Entity characterId, std::string_view boneKey, GE_BonePose& out)
+{
+    const EntityHandle character = EntityFromId(characterId);
+    if (!world.IsValid(character))
+        return GameEngine::ScriptingAbi::RefuseDeadEntity(kGetBoneWorldTransform);
+    BoneWorldPose pose;
+    std::vector<std::string> closestKeys;
+    const std::string head = std::string(kGetBoneWorldTransform) + ": ";
+    const std::string bone = "'" + std::string(boneKey) + "'";
+    switch (GameEngine::Engine::Renderer::WatchedBoneWorldPose(world, character, boneKey, pose, closestKeys))
+    {
+    case WatchedBoneQuery::Found:
+        break;
+    case WatchedBoneQuery::NoCharacter:
+        return GameEngine::ScriptingAbi::RefuseNotFound(
+            head + "`character` has no skeleton. Pass the entity of the character that has the SkeletonRef, or the "
+                   "root of its model");
+    case WatchedBoneQuery::NoPose:
+        return GameEngine::ScriptingAbi::RefuseNotFound(
+            head + "the model of the character is still loading. Ask again in a later frame, when a BoneSocket on "
+                   "bone " + bone + " reports Attached");
+    case WatchedBoneQuery::NoBone:
+        return GameEngine::ScriptingAbi::RefuseNotFound(
+            head + "the character has no bone " + bone + ". Pass a bone key of its skeleton, as BoneSocket.BoneName " +
+            "holds it." + GameEngine::Engine::Renderer::DescribeClosestBoneKeys(
+                                closestKeys, GameEngine::Engine::Renderer::ClosestBoneKeysReader::Log));
+    case WatchedBoneQuery::NotWatched:
+        return GameEngine::ScriptingAbi::RefuseNotFound(
+            head + "no BoneSocket of the character watches bone " + bone +
+            ", so the engine keeps no CPU pose of it. Add a BoneSocket for this bone under the character (best in its "
+            "prefab), and ask when the socket reports Attached");
+    }
+    out.position[0] = pose.Position.X;
+    out.position[1] = pose.Position.Y;
+    out.position[2] = pose.Position.Z;
+    const glm::quat rotation = pose.Rotation.GetGLM();
+    out.rotation[0] = rotation.x;
+    out.rotation[1] = rotation.y;
+    out.rotation[2] = rotation.z;
+    out.rotation[3] = rotation.w;
+    return GE_Result_Ok;
+}
+
+} // namespace
+
+GE_API GE_Result GE_CDECL GE_Animator_GetBoneWorldTransformOnEntity(GE_Handle worldHandle,
+                                                                    GE_ECS_Entity characterId,
+                                                                    const char* boneKeyUtf8,
+                                                                    uint32_t boneKeyLength,
+                                                                    GE_BonePose* outPose)
+{
+    try
+    {
+        if (!outPose)
+            return GameEngine::ScriptingAbi::RefuseNull(kGetBoneWorldTransform, "outPose");
+        *outPose = GE_BonePose{};
+        if (!boneKeyUtf8 && boneKeyLength > 0)
+            return GameEngine::ScriptingAbi::RefuseNull(kGetBoneWorldTransform, "boneKey");
+        World* world = WorldFromHandle(worldHandle);
+        if (!world || characterId == 0)
+            return GameEngine::ScriptingAbi::RefuseZeroWorldOrEntity(kGetBoneWorldTransform);
+        if (!GameEngine::ScriptingAbi::OnEngineMainThreadFor(GameEngine::EngineCore::GetInstance()))
+            return GameEngine::ScriptingAbi::RefuseThread(kGetBoneWorldTransform,
+                                                          GameEngine::ScriptingAbi::ThreadRule::Main);
+        GE_BonePose pose{};
+        const GE_Result result = GetBoneWorldTransform(
+            *world, characterId, std::string_view(boneKeyUtf8 ? boneKeyUtf8 : "", boneKeyLength), pose);
+        if (result == GE_Result_Ok)
+            *outPose = pose;
+        return result;
+    }
+    catch (const std::exception& exception)
+    {
+        return GameEngine::ScriptingAbi::CallFailed(kGetBoneWorldTransform, exception.what());
+    }
+    catch (...)
+    {
+        return GameEngine::ScriptingAbi::CallFailed(kGetBoneWorldTransform, "an unknown exception");
     }
 }

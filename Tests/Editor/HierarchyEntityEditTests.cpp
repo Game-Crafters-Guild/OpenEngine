@@ -11,6 +11,7 @@
 #include "RecordingContextMenu.h"
 #include "UndoRedo/DeleteEntitiesCommand.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "UndoStepAt.h"
 
 #include "Components/Hierarchy.h"
 #include "Components/Name.h"
@@ -60,7 +61,6 @@ protected:
 
     ECS::EntityHandle Spawn(ECS::EntityHandle parent = {})
     {
-        // Every editor entity carries components; a bare one has no archetype to snapshot.
         const ECS::EntityHandle e = m_World.CreateEntity();
         m_World.AddComponentImmediate(e, Components::Name{});
         if (parent.IsValid())
@@ -134,7 +134,7 @@ TEST_F(HierarchyEntityDeleteTest, TheHierarchyDeleteIsOneUndoStepThatRestoresThe
     EXPECT_FALSE(m_World.IsValid(parent));
     EXPECT_FALSE(m_World.IsValid(child));
     ASSERT_EQ(undo.GetUndoCount(), 1u) << "the delete is not one step on the undo stack";
-    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Delete Entities");
+    EXPECT_STREQ(NewestUndoStep(undo).GetName(), "Delete Entities");
     EXPECT_EQ(deselects, 1);
 
     undo.Undo();
@@ -144,6 +144,22 @@ TEST_F(HierarchyEntityDeleteTest, TheHierarchyDeleteIsOneUndoStepThatRestoresThe
     ASSERT_NE(restoredParent, nullptr) << "undo brought the child back without its parent";
     EXPECT_EQ(restoredParent->Entity, parent) << "undo brought the child back under another parent";
     EXPECT_EQ(reselects, 1) << "undo did not restore the selection";
+}
+
+TEST_F(HierarchyEntityDeleteTest, AnEntityWithoutComponentsIsDeletedAgainAfterTheUndo)
+{
+    const ECS::EntityHandle entity = Spawn();
+    m_World.RemoveComponentImmediate<Components::Name>(entity);
+    const std::vector<ECS::EntityHandle> selected{entity};
+    Editor::UndoRedoService undo;
+
+    ASSERT_TRUE(Editor::DeleteHierarchySelection(m_World, &undo, &m_Notifications, selected, [] {}, [] {}));
+    ASSERT_FALSE(m_World.IsValid(entity));
+    undo.Undo();
+    ASSERT_TRUE(m_World.IsValid(entity)) << "undo did not bring the entity back";
+
+    ASSERT_TRUE(Editor::DeleteHierarchySelection(m_World, &undo, &m_Notifications, selected, [] {}, [] {}));
+    EXPECT_FALSE(m_World.IsValid(entity)) << "the delete left the entity and is a step that changes nothing";
 }
 
 // A Hierarchy with no undo service still deletes, once, and still deselects.

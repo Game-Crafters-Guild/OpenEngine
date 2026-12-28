@@ -3,10 +3,10 @@
 #include <string>
 
 #include "UI/Interaction/Payload.h"
+#include "UI/UIElement.h"
 
 namespace GameEngine
 {
-class UIElement;
 class Label;
 
 namespace UI::Interaction
@@ -22,14 +22,16 @@ class DragDropOverlay final
     void Hide();
 
   private:
+    // Forgets the ghost, and the tooltip, that its tree destroyed or detached; the next one is made new.
     void ResetIfDetached();
     void EnsureGhost(UIElement* root);
     void EnsureTooltip(UIElement* root);
 
-    UIElement* m_Ghost = nullptr;                 // not owned (child of root)
-    UIElement* m_GhostIcon = nullptr;             // not owned (child of ghost)
-    Label* m_GhostLabel = nullptr;            // not owned (child of ghost)
-    Label* m_GhostBadge = nullptr;            // not owned (child of ghost)
+    // The ghost and the tooltip are children of the root, so a new root destroys them with the old tree.
+    UIElement::WeakRef<> m_Ghost;
+    UIElement::WeakRef<> m_GhostIcon;
+    UIElement::WeakRef<Label> m_GhostLabel;
+    UIElement::WeakRef<Label> m_GhostBadge;
     std::string m_LastGhostText;
     DragGhostIconKind m_LastGhostIconKind = DragGhostIconKind::None;
     std::string m_LastGhostThumbnailEngineName;
@@ -37,8 +39,8 @@ class DragDropOverlay final
     int m_LastGhostX = 0;
     int m_LastGhostY = 0;
 
-    UIElement* m_Tooltip = nullptr; // not owned (child of root)
-    Label* m_TooltipLabel = nullptr;            // not owned (child of tooltip)
+    UIElement::WeakRef<> m_Tooltip;
+    UIElement::WeakRef<Label> m_TooltipLabel;
     std::string m_LastTooltipText;
     bool m_LastTooltipVisible = false;
     int m_LastTooltipX = 0;

@@ -14,6 +14,9 @@ namespace GameEngine::Components
 // @ge-engine-internal scene loading
 struct SceneSubsceneInstance
 {
+    // The switch of a subscene is the switch of its entity. A save writes it as the `enabled` line of the section.
+    static constexpr bool NotToggleable = true;
+
     char sourcePath[260]{};
     char sourceGuid[64]{};
 

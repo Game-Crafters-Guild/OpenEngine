@@ -4,12 +4,15 @@
 #include "Animation/HumanBone.h"
 #include "Animation/Humanoid/HumanoidRig.h"
 #include "Animation/RetargetMap.h"
+#include "Animation/RootMotion.h"
 
+#include "Mathematics/Matrix3x3.h"
 #include "Mathematics/Quaternion.h"
 #include "Mathematics/Vector3.h"
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace GameEngine
@@ -29,15 +32,17 @@ struct EvaluationContext;
 //     session-build time; runtime is one quat copy + 2 quat muls per bone).
 //   * Stage 2 — FK transport (Mode A canonical-axis-frame; Mode B
 //     transport-then-slerp; Mode C none; Mode D world-rotation-slerp-along-arc).
-//   * Stage 3 — Translation retargeting on TranslationBones with hip-height
-//     proportional scale; non-translation bones forced to retarget pose.
+//   * Stage 3 — Translation retargeting on TranslationBones: carried through
+//     model space by the source parents as the clip turns them, scaled by
+//     the hip height ratio and taken to the target parents' rest;
+//     non-translation bones forced to retarget pose.
 //
 // Stages 0 (clip sample), 4 (IK goals), 5 (IK), 6 (op stack) live elsewhere
 // or are deferred to later phases.
 //
 // Cross-profile is supported but axis frames are treated as identity at this
-// stage (M_src == M_tgt == identity). Same-profile is the dominant Synty +
-// Mixamo + MetaHuman case and is the fast path.
+// stage (M_src == M_tgt == identity). Same-profile is the dominant
+// case and is the fast path.
 class RetargetNode : public AnimGraphNode
 {
 public:
@@ -108,14 +113,20 @@ public:
         std::vector<Mathematics::Quaternion> TargetBindLocal;     // authored local bind per tgt bone
         std::vector<Mathematics::Vector3>    TargetRestPos;       // rest local translation per tgt bone
         std::vector<Mathematics::Vector3>    TargetRestScale;     // rest local scale per tgt bone
-        // Per-target-bone canonical routing (sized = TargetBoneCount).
-        // SourceIdx == ~0u for non-canonical bones; BindCorrection is identity.
+        // Per-target-bone routing (sized = TargetBoneCount): the source bone that turns the bone, and the world
+        // correction. SourceIdx == ~0u and BindCorrection identity for a bone that keeps its bind local.
         std::vector<uint32>                  TargetSourceIdx;
         std::vector<Mathematics::Quaternion> TargetBindCorrection;
         // Stage 3 translation.
         uint32_t SourceHipBoneIndex = ~0u;
         uint32_t TargetHipBoneIndex = ~0u;
-        float    HipScale = 1.0f;
+        // The source hips' rest translation: their place when the clip does not key it.
+        Mathematics::Vector3 SourceHipRestPos;
+        // The hips' TranslationBinding: their source ancestors, parent first, with each one's
+        // rest scale, and the map from model space to the target hips' parent space.
+        std::vector<uint32> HipSourceAncestors;
+        std::vector<Mathematics::Vector3> HipSourceAncestorScales;
+        Mathematics::Matrix3x3 HipModelToTargetParents;
         std::vector<uint32>                  TranslationTargetBones;
     };
     void ExportForGPU(GPUExport& out) const;
@@ -161,10 +172,10 @@ private:
     };
 
     // Stage 2 — World-space FK retarget. Single topological walk over the
-    // target skeleton. For canonical bones with a mapped source: applies
+    // target skeleton. For a bone with a source in m_TargetSourceBone: applies
     // the world-space delta `target_world = (src_world * inv(src_world_bind))
     // * target_world_bind`, then converts to local via the running parent
-    // world. For non-canonical bones: keeps the bind local and just
+    // world. For other bones: keeps the bind local and just
     // accumulates parent world for downstream children. This sidesteps the
     // per-bone-axis-frame mismatch that the legacy local-frame formula
     // (`qTgtLocal = TargetRetargetPose * inv(srcBind) * key`) cannot bridge
@@ -180,9 +191,37 @@ private:
     void TranslateStage3(const AnimationPose& sourcePose,
                          AnimationPose& outPose) const;
 
+    // Fill m_TargetSourceBone and m_TargetBindCorrection: the mapped bones, then the followed bones. A target bone
+    // outside the target map follows the source bone of the same name outside the source map when the nearest mapped
+    // ancestor of each is the same head, jaw or eye bone.
+    void BuildTargetRouting(const SkeletonData& sourceSkeleton, const SkeletonData& targetSkeleton);
+
     // Look up canonical routing by HumanBone enum. Returns nullptr if the
     // bone is not part of the canonical mapping.
     const CanonicalRouting* FindCanonical(HumanBone bone) const;
+    // Stage 3 binding of one bone in TranslationBones. The source translation goes to model
+    // space through the source ancestors as the clip turns them at that moment, then to the
+    // target bone's parent space through the target ancestors' rest.
+    struct TranslationBinding
+    {
+        uint32_t SourceBoneIndex = ~0u;
+        uint32_t TargetBoneIndex = ~0u;
+        Mathematics::Vector3 SourceRestPos;                     // the source bone's rest translation
+        std::vector<uint32> SourceAncestors;                    // parent first
+        std::vector<Mathematics::Vector3> SourceAncestorScales; // rest scale of each
+        // The inverse rest rotation and scale of the target ancestors, times the model hip height ratio.
+        Mathematics::Matrix3x3 ModelToTargetParents;
+        // The target's model hip height over the source's.
+        float HipHeightRatio = 1.0f;
+        // The rest of the source ancestors, with which the source measures the root motion of this bone in its model
+        // space; empty when they rest at the identity.
+        std::optional<ParentRest> SourceParentRest;
+    };
+    // The binding that gives `targetBone` its translation from the source, or null when it keeps its rest translation.
+    const TranslationBinding* FindTranslationSource(uint32_t targetBone) const;
+    // `translation`, local to the binding's source parent in `sourcePose`, in the target bone's parent space.
+    Mathematics::Vector3 MapTranslation(const TranslationBinding& binding, const AnimationPose& sourcePose,
+                                        const Mathematics::Vector3& translation) const;
 
     // Per-bone identity-vs-retarget map filler used by Stage 2 default path.
     // Non-chain bones get target's retarget pose written through.
@@ -246,18 +285,20 @@ private:
     std::array<CanonicalRouting, static_cast<size_t>(HumanBone::Count)> m_Canonical{};
 
     // Per-target-bone canonical lookup. Indexed by target-skeleton bone
-    // index; HumanBone::None for non-canonical bones. Used by the world-
-    // space retarget walk to decide per-bone whether to apply the
-    // delta-from-source or fall back to bind local.
+    // index; HumanBone::None for non-canonical bones.
     std::vector<HumanBone> m_TargetBoneCanonical;
+
+    // Per-target-bone routing, read by Stage 2 and by ExportForGPU. The source bone that turns the
+    // target bone (~0u: the bone keeps its bind local), and BindCorrection = inv(src_world_bind) * tgt_world_bind.
+    std::vector<uint32> m_TargetSourceBone;
+    std::vector<Mathematics::Quaternion> m_TargetBindCorrection;
 
     // Per-chain dispatch (one entry per ChainPairing in the map that maps to
     // a chain on both rigs).
     std::vector<ChainDispatch> m_Chains;
 
-    // Stage 3 scale of the hip translation: the target hip height over the
-    // source hip height, each in the space of the hips' parent bone.
-    float m_HipTranslationScale = 1.0f;
+    // Stage 3: one binding per bone in the target rig's TranslationBones that both rigs map.
+    std::vector<TranslationBinding> m_TranslationBindings;
 };
 
 } // namespace Animation

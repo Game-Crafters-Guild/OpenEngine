@@ -1,6 +1,6 @@
 #pragma once
 
-// Test-only seam onto the kept debug names of ViewRegistry. Friended by ViewRegistry.
+// Test-only seam onto view identifiers and kept debug names. Friended by ViewRegistry.
 
 #include "Engine/Rendering/ViewRegistry.h"
 
@@ -8,6 +8,12 @@ namespace GameEngine::Engine::Renderer
 {
 struct ViewRegistryTestAccess
 {
+    // Exercise long view suffixes without creating all preceding views.
+    static void SetNextViewId(ViewRegistry& registry, Rendering::ViewId id)
+    {
+        registry.m_NextViewId = id;
+    }
+
     // True when the registry keeps a debug name of `view`.
     static bool KeepsViewNameOf(const ViewRegistry& registry, Rendering::ViewId view)
     {

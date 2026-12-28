@@ -38,8 +38,8 @@
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/DeviceFormatting.h"
-#include "Rendering/Core/HotReloadIntegration.h"
 #include "Rendering/Core/PassPhase.h"
+#include "Rendering/Core/Pipeline/PipelineCache.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Core/RenderGraph/RGResourcePool.h"
 #include "Rendering/Core/RenderGraph/RGTransientPool.h"
@@ -396,9 +396,9 @@ TEST(TonemapPass, DescriptorSetIsMadeOncePerSourceAndLut)
 		<< "a LUT texture pair bound the set of no LUT";
 }
 
-// A shader hot reload clears the device's pipeline cache. The kept tonemap and encode ids are
+// A device rebuild clears the device's pipeline cache. The kept tonemap and encode ids are
 // pinned, so each still resolves after it.
-TEST(TonemapPass, KeptPipelinesResolveAfterAShaderHotReload)
+TEST(TonemapPass, KeptPipelinesResolveAfterAPipelineCacheClear)
 {
 	PinEnvironment();
 	auto device = CreateDeviceOrNull();
@@ -410,7 +410,7 @@ TEST(TonemapPass, KeptPipelinesResolveAfterAShaderHotReload)
 	const GraphicsPipelineId encode = Passes::GetOrCreateSRGBEncodePipeline(*device);
 	ASSERT_TRUE(encode.IsValid()) << "encode_srgb.shaderpkg not staged next to the test";
 
-	NotifyShadersHotReloaded(*device);
+	device->GetMutablePipelineCache().ClearConcreteOnly();
 	EXPECT_NE(device->LookupGraphicsPipeline(tonemap), nullptr) << "the kept tonemap id is a tombstone";
 	EXPECT_NE(device->LookupGraphicsPipeline(encode), nullptr) << "the kept encode id is a tombstone";
 }

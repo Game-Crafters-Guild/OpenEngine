@@ -245,7 +245,7 @@ void RegisterOceanWaveSpectrumInspector()
         if (!ctx.Parent || !ctx.World || !ctx.Entity.IsValid())
             return;
 
-        // Scalar fields (WindSpeed, Multiplier, Chop, Weight, ...) via the
+        // Scalar fields (Turbulence, Multiplier, Chop, Weight, ...) via the
         // reflection-driven default drawer; the hidden arrays are skipped.
         RenderDefaultComponentInspector(ctx, ECS::GetComponentTypeId<OceanWaveSpectrum>());
 

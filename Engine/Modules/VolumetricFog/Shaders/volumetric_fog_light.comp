@@ -17,9 +17,20 @@ layout(set = 0, binding = 4, std140) uniform ShadowData
     vec4 ge_shadowPcss;
     vec4 ge_shadowPcssCascades[4];
     vec4 ge_shadowPcssPyramid[4];
+    vec4 ge_shadowFilterParams;
+    vec4 ge_terrainShadowGrid[4];
+    uvec4 ge_terrainShadowSource;
+    uvec4 ge_terrainShadowField;
+    vec4 ge_cloudShadowPlane;
+    vec4 ge_cloudShadowMap;
+    uvec4 ge_cloudShadowSource;
 };
 
 layout(set = 0, binding = 5) uniform sampler2DArrayShadow ge_shadowMapArray;
+
+// The shadow map of the volumetric clouds; white where the view has none.
+#include "../../Rendering/Shaders/Includes/cloud_shadow.glsl"
+layout(set = 0, binding = 21) uniform sampler2D uCloudShadowMap;
 
 // Engine-shared diffuse irradiance cube (sky + reflection probes), the same
 // resource the forward pass binds as ge_irradianceCube. Sampled per froxel for
@@ -326,6 +337,17 @@ float FogSampleShadow(vec3 positionRel, vec3 lightDir)
     return visibility * 0.2;
 }
 
+// The share of the sun's light that the volumetric clouds let through to a froxel. One tap: a froxel is wider than
+// the filter that a surface needs.
+float FogSampleCloudShadow(vec3 positionRel)
+{
+    if (ge_cloudShadowMap.w <= 0.0)
+        return 1.0;
+    vec2 uv = GE_CloudShadowUV(positionRel, ge_cloudShadowPlane, ge_cloudShadowMap);
+    return GE_CloudShadowFactor(textureLod(uCloudShadowMap, uv, 0.0).r, positionRel.y,
+                                GE_CloudShadowWeight(uv, ge_cloudShadowMap), ge_cloudShadowPlane);
+}
+
 void main()
 {
     ivec3 gid = ivec3(gl_GlobalInvocationID.xyz);
@@ -366,7 +388,7 @@ void main()
         for (int sampleIndex = 0; sampleIndex < kFogShadowSamples; ++sampleIndex)
             shadowVisibility += FogSampleShadow(shadowStart + shadowStep * float(sampleIndex), sunDir);
         shadowVisibility /= float(kFogShadowSamples);
-        direct = fog.uSunColor.rgb * phase * shadowVisibility;
+        direct = fog.uSunColor.rgb * phase * shadowVisibility * FogSampleCloudShadow(positionRel);
     }
     direct += FogEvaluateLocalLights(positionRel, viewRay, gid, froxelFootprint, shadowStart, shadowStep);
 

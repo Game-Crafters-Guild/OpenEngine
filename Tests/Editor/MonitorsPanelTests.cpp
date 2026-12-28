@@ -67,8 +67,8 @@ constexpr std::string_view kRenderTimeDisplayName = "Render";
 constexpr std::string_view kProcessTimeDisplayName = "Process";
 constexpr std::string_view kTrianglesDisplayName = "Triangles";
 constexpr std::string_view kHdrActiveDisplayName = "Active";
-constexpr std::string_view kTimeGroupExpandedText = "\xE2\x96\xBC Time";
-constexpr std::string_view kTimeGroupCollapsedText = "\xE2\x96\xB6 Time";
+constexpr std::string_view kTimeGroupExpandedText = "\xE2\x88\x92 Time";
+constexpr std::string_view kTimeGroupCollapsedText = "+ Time";
 // The groups that the panel registers itself, in name order after "Time".
 constexpr std::array<std::string_view, 7> kRegisteredGroupsAfterTime = {
     {"Audio", "ECS", "HDR", "Memory", "Physics", "Pipeline", "Render"}};

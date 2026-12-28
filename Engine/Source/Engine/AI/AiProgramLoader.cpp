@@ -106,7 +106,7 @@ void AiProgramLoader::AddFinishedFileLoads()
         // The file by its name when the project's asset registry has its path.
         AssetMetadata metadata;
         const std::string file = m_Assets.GetRegistry().TryGetAssetMetadata(load.File, metadata)
-                                     ? PathToUtf8(metadata.Path.filename()) + " (" + load.File.ToString() + ")"
+                                     ? PathToUtf8(metadata.Path.OnDisk().filename()) + " (" + load.File.ToString() + ")"
                                      : load.File.ToString();
         Logger::Log::Error("AiProgramLoader: the program file {} that a state of a program runs did not load or is not "
                            "a .scribe asset, so each program that runs it waits and does not change. Fix the errors "

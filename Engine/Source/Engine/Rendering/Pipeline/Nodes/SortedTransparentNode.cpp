@@ -20,6 +20,29 @@ bool SortedTransparentNode::Initialize(std::string nodeId, std::string nodeJson,
     return true;
 }
 
+Rendering::MaterialKeyword SortedTransparentNode::DrainKeywords(RenderServices& services,
+                                                                const Rendering::ViewDesc& view,
+                                                                Rendering::MaterialKeyword heightFog) const
+{
+    return m_PassKeywords | heightFog | DecideViewSkyLightKeyword(services, view, m_PassKeywords);
+}
+
+void SortedTransparentNode::RequestPipelinesAhead(const ViewPipelinesAhead& ahead)
+{
+    // The gate of BuildSortedTransparentForView: without device addresses the world pass draws the blends.
+    if (!ahead.View.worldPaused || !ahead.Services.GetDevice()->GetCapabilities().supportsBufferDeviceAddress)
+        return;
+    // The drain writes the world pass's own targets.
+    const std::optional<PipelineFormatKey> formats = ahead.WorldColorTargetsKey();
+    if (!formats)
+        return;
+    const PostProcessSettings& settings =
+        ahead.Services.GetEffectivePostProcessSettings(ahead.View.id, ahead.View.worldId);
+    ahead.Services.Views().PerView(ahead.View.id).SortedPassKey = {
+        *formats, DrainKeywords(ahead.Services, ahead.View,
+                                HeightFogKeyword(settings, ahead.PublishesBuffer(Names::Res::HeightFogParams)))};
+}
+
 void SortedTransparentNode::DeclareForView(ViewDeclare& d)
 {
     if (!d.ViewColor.IsValid() && !d.ViewDepth.IsValid())
@@ -33,11 +56,8 @@ void SortedTransparentNode::DeclareForView(ViewDeclare& d)
     if (!d.Services.IsSortedTransparentActive(d.View.id))
         return;
 
-    // Reconstruct the world targets from this node's own view-declare (same
-    // pattern as ScatterBNode) so the drain writes the same MSAA colour + depth
-    // and re-resolves into SceneColor. Because this node is declared after
-    // HZBBuild / OcclusionCullP2 / ScatterB, the transparents blend over both
-    // opaque phases (phase A + the phase-B recover) instead of before the recover.
+    // The drain writes the world pass's own MSAA color and depth, and resolves into SceneColor again. The world
+    // pass drew both occlusion phases, so the transparents blend over the whole opaque scene.
     Engine::Renderer::RenderServices::WorldPassTargetsRG t{};
     t.Color = d.ViewColor;
     t.Depth = d.ViewDepth;
@@ -51,8 +71,7 @@ void SortedTransparentNode::DeclareForView(ViewDeclare& d)
     // These transparents draw before the volumetric fog composite, which fogs them by the opaque
     // depth behind them; the height fog they take in their own shaders.
     d.Services.AddSortedTransparentDrainForView(d.Frame, d.View.id, t,
-                                                m_PassKeywords | HeightFogPassKeyword(d) |
-                                                    DecideViewSkyLightKeyword(d.Services, d.View, m_PassKeywords));
+                                                DrainKeywords(d.Services, d.View, HeightFogPassKeyword(d)));
 }
 
 } // namespace GameEngine::Engine::Renderer::Pipeline::Nodes

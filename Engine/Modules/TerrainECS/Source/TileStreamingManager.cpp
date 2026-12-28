@@ -9,6 +9,8 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <iterator>
 #include <limits>
 #include <span>
 
@@ -609,29 +611,18 @@ void TileStreamingManager::DispatchFullJob(TerrainStream& stream,
 
 // ---- Main-thread integration (budget-limited) ----
 
-void TileStreamingManager::IntegrateCompletedTiles(TerrainStream& stream,
-                                                   TiledTerrainData& tiled,
-                                                   TerrainService& service,
-                                                   float32 heightScale)
+void TileStreamingManager::CollectCompletedResults(TerrainStream& stream)
 {
-    const TiledTerrainHandle tiledHandle = stream.Handle;
-
-    // Swap completed results out under lock (minimize hold time). Update's reset gives a new set in the slot a new
-    // queue, so a result of an older set never reaches this integrate.
-    std::vector<std::shared_ptr<TileGenerationResult>> results;
+    std::vector<std::shared_ptr<TileGenerationResult>>& waiting = stream.ResultsWaiting;
+    const auto carried = static_cast<std::ptrdiff_t>(waiting.size());
     {
+        // Update's reset gives a new set in the slot a new queue, so a result of an older set never comes here.
         std::lock_guard<std::mutex> lock(stream.Completed->Mutex);
-        results.swap(stream.Completed->Results);
+        std::vector<std::shared_ptr<TileGenerationResult>>& finished = stream.Completed->Results;
+        waiting.insert(waiting.end(), std::make_move_iterator(finished.begin()), std::make_move_iterator(finished.end()));
+        finished.clear();
     }
-
-    if (results.empty())
-    {
-        stream.LastIntegrationTimeMs = 0.0f;
-        return;
-    }
-
-    // Sort by priority (nearest camera first).
-    std::sort(results.begin(), results.end(),
+    std::sort(waiting.begin() + carried, waiting.end(),
         [&stream](const auto& a, const auto& b) {
             const TileTracker* trackerA = stream.Trackers.Find(a->Coord);
             const TileTracker* trackerB = stream.Trackers.Find(b->Coord);
@@ -639,28 +630,40 @@ void TileStreamingManager::IntegrateCompletedTiles(TerrainStream& stream,
             if (trackerB == nullptr) return true;
             return trackerA->Priority < trackerB->Priority;
         });
+}
+
+void TileStreamingManager::IntegrateCompletedTiles(TerrainStream& stream,
+                                                   TiledTerrainData& tiled,
+                                                   TerrainService& service,
+                                                   float32 heightScale)
+{
+    const TiledTerrainHandle tiledHandle = stream.Handle;
+
+    CollectCompletedResults(stream);
+    std::vector<std::shared_ptr<TileGenerationResult>>& results = stream.ResultsWaiting;
+    if (results.empty())
+    {
+        stream.LastIntegrationTimeMs = 0.0f;
+        return;
+    }
 
     const auto startTime = std::chrono::high_resolution_clock::now();
     const float32 budgetMs = stream.TeleportModeActive
         ? m_Config.IntegrationBudgetMsTeleport
         : m_Config.IntegrationBudgetMs;
+    const std::size_t tileBudget = std::max(1u, stream.TeleportModeActive ? m_Config.TilesIntegratedPerFrameTeleport
+                                                                          : m_Config.TilesIntegratedPerFrame);
     uint32 integrated = 0;
 
     for (auto& result : results)
     {
-        // Check budget (but always integrate at least one).
+        // Check the budgets (but always integrate at least one). The rest waits for the next Update.
         if (integrated > 0)
         {
             const auto elapsed = std::chrono::high_resolution_clock::now() - startTime;
             const float32 elapsedMs = std::chrono::duration<float32, std::milli>(elapsed).count();
-            if (elapsedMs >= budgetMs)
-            {
-                // Push remaining results back.
-                std::lock_guard<std::mutex> lock(stream.Completed->Mutex);
-                for (size_t i = integrated; i < results.size(); ++i)
-                    stream.Completed->Results.push_back(std::move(results[i]));
+            if (elapsedMs >= budgetMs || stream.IntegratedThisFrame.size() >= tileBudget)
                 break;
-            }
         }
 
         // Each result ends one counted job, also a result that no tracker waits for.
@@ -833,6 +836,7 @@ void TileStreamingManager::IntegrateCompletedTiles(TerrainStream& stream,
 
         ++integrated;
     }
+    results.erase(results.begin(), results.begin() + integrated);
 
     const auto endTime = std::chrono::high_resolution_clock::now();
     stream.LastIntegrationTimeMs = std::chrono::duration<float32, std::milli>(endTime - startTime).count();

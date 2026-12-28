@@ -17,7 +17,7 @@
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/GPUScene.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <vector>
 
@@ -32,7 +32,7 @@ class MeshGPUResidencyGateTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
         m_Scene = std::make_unique<GPUScene>(m_Device.get());
@@ -306,8 +306,7 @@ TEST_F(MeshGPUResidencyGateTest, RouteALeavesAnEntryAbsentWhileItsStorageIsGone)
 // Refresh rebuilds it — and Refresh runs several times per frame. A skip is
 // therefore erased microseconds after it happens, so the census alone cannot
 // carry a steady-state claim. The process total can: it survives the rebuild
-// that clears the census, and the Refresh count says the gate ran at all
-// (Route A does not run with draw consolidation off).
+// that clears the census, and the Refresh count says the gate ran at all.
 TEST_F(MeshGPUResidencyGateTest, RouteASkipSurvivesInTheTotalAfterTheCensusIsRebuilt)
 {
     constexpr uint32_t kMeshCount = 3u;
@@ -427,7 +426,7 @@ TEST_F(MeshGPUResidencyGateTest, CompletedUploadKeepsItsContentHashSoDedupStillF
 // the tiny window — with kDefaultPendingWindow this test could not fail.
 TEST(MeshGPUResidencyGateTinyWindowTest, RegistrationCyclesFarMoreUploadsThanTheWindow)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 

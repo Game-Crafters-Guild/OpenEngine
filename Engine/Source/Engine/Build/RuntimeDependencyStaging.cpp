@@ -148,17 +148,20 @@ std::string NormalizedDependencyStem(std::string stem)
     return stem;
 }
 
-// The file name without its shared-library suffix, or empty for a file that is not a shared
-// library. A Linux library carries its version after ".so" (libglfw.so.3 -> libglfw).
+// The file name without its shared-library suffix (in any letter case: SDL3.DLL is a library), or empty for a file
+// that is not a shared library. A Linux library carries its version, digits first, after ".so" (libglfw.so.3 -> libglfw).
 std::string SharedLibraryStem(const std::string& fileName)
 {
     for (const std::string_view extension : {".dll", ".so", ".dylib"})
     {
-        if (fileName.size() > extension.size() && fileName.ends_with(extension))
+        if (fileName.size() > extension.size() && EndsWithIgnoreCase(fileName, extension))
             return fileName.substr(0, fileName.size() - extension.size());
     }
     const std::size_t versioned = fileName.find(".so.");
-    return versioned == std::string::npos || versioned == 0 ? std::string() : fileName.substr(0, versioned);
+    if (versioned == std::string::npos || versioned == 0 || versioned + 4 >= fileName.size() ||
+        fileName[versioned + 4] < '0' || fileName[versioned + 4] > '9')
+        return std::string();
+    return fileName.substr(0, versioned);
 }
 
 std::vector<RuntimeDependency> JoinEngineRuntimeDependencySet()
@@ -169,6 +172,11 @@ std::vector<RuntimeDependency> JoinEngineRuntimeDependencySet()
 }
 
 } // namespace
+
+bool IsSharedLibraryFileName(std::string_view fileName)
+{
+    return !SharedLibraryStem(std::string(fileName)).empty();
+}
 
 std::span<const RuntimeDependency> EngineRuntimeLibrarySet()
 {

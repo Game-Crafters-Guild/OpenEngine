@@ -33,9 +33,10 @@ class MacBundleAssembler
 {
 public:
     /// Copy the SDK's prebuilt Player.app template into bundlePath and remove any
-    /// stale per-project content and the template's Contents/Resources/Managed so
-    /// the bundle starts generic. Ensures
-    /// Contents/MacOS exists. Returns false (with errors) if the template is
+    /// stale per-project content, the template's Contents/Resources/Managed, and the
+    /// engine files that an export stages itself or that no shipped game reads (the
+    /// pictures, the .material files, the UI faces, the humanoid profile), so the
+    /// bundle starts generic. Ensures Contents/MacOS exists. Returns false (with errors) if the template is
     /// missing or the copy fails.
     static bool PrepareBundle(const std::filesystem::path& sdkTemplateApp,
                               const std::filesystem::path& bundlePath,

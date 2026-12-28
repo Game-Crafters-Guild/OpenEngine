@@ -1,9 +1,11 @@
 #include "Panels/BacktraceFrameView.h"
 
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <utility>
 
+#include "Types/PathUtils.h"
 #include "UI/Controls/Label.h"
 #include "UI/StyleProperties.h"
 #include "UI/SyntaxHighlightSettings.h"
@@ -30,7 +32,7 @@ std::unique_ptr<Label> MakeSpan(const std::string& text, const char* colorClass,
 std::unique_ptr<UIElement> BuildBacktraceFrameRow(
     std::size_t index,
     const Logger::BacktraceFrame& f,
-    std::function<void(const std::string&, int)> onOpenSource)
+    std::function<void(const std::filesystem::path&, int)> onOpenSource)
 {
     const auto& s = SyntaxHighlightSettings::Get();
     const std::uint32_t defaultColor = s.DefaultColor;
@@ -79,10 +81,12 @@ std::unique_ptr<UIElement> BuildBacktraceFrameRow(
         frame->AddChild(std::move(source));
     }
 
-    if (onOpenSource && !f.File.empty())
+    // A name that is not UTF-8 names no file, so its row opens nothing.
+    const std::optional<std::filesystem::path> file = PathFromUtf8IfValid(f.File);
+    if (onOpenSource && file && !file->empty())
     {
         frame->AddClass("stack-trace-frame-row--clickable");
-        std::string capturedFile = f.File;
+        const std::filesystem::path capturedFile = *file;
         int capturedLine = f.Line;
         auto cb = std::move(onOpenSource);
         frame->RegisterEventHandler(kEventMouseUp, [cb, capturedFile, capturedLine](UIEvent&) {

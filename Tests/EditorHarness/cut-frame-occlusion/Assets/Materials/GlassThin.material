@@ -1,0 +1,27 @@
+{
+  "alphaMode": "Opaque",
+  "doubleSided": false,
+  "lightingModel": "StandardPBR",
+  "materialName": "GlassThin",
+  "properties": {
+    "metallic": 0.0,
+    "roughness": 0.04,
+    "baseColor": [
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "enableTransmission": true,
+    "transmissionColor": [
+      0.82,
+      0.95,
+      0.92
+    ],
+    "transmissionWeight": 1.0,
+    "specularIor": 1.02
+  },
+  "schemaVersion": 3,
+  "surfaceShader": "Surfaces/standard_pbr.glsl",
+  "textures": {}
+}

@@ -171,6 +171,10 @@ public:
     /// Profiler scopes: "SplineNetwork.SearchPair" per pair searched, "SplineNetwork.RefreshCurves".
     void Update(ECS::World& world);
 
+    /// Rises each time Update derives a world's nodes again, also when NodesChanged reports nothing: a node's place
+    /// along a member can move with no other change. A reader that keeps what it read of the nodes compares it.
+    uint64 GetDerivationCount() const { return m_Derivations; }
+
     /// The nearest point within `reachMetres` of `point`, in the ground plane, where an end
     /// placed there meets a member other than `exclude`: an Area's outline, or the edge of a
     /// Road's width band (the point itself, at the Road's height, when it already lies inside
@@ -212,6 +216,7 @@ private:
     FlatMap<uint64, std::unique_ptr<State>> m_States;
     // Shared by every world, so a node id is never issued twice.
     uint32 m_NextNodeId = 1;
+    uint64 m_Derivations = 0;
 
     static std::unique_ptr<SplineNetwork> s_Instance;
 };

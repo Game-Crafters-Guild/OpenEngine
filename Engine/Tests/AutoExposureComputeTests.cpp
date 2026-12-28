@@ -259,10 +259,11 @@ class AutoExposureComputeTest : public ::testing::Test
     }
 
     // One resolve pass with the push constants AutoExposureNode writes: the settings' key, clamps
-    // and speeds (PostProcessSettings::TryWriteField), the meter, the lights reading and dt. Starts
-    // from `previousScale` as an adapted state, or from a first frame (a snap) when it is 0.
+    // and speeds (PostProcessSettings::TryWriteField), the meter, the lights reading, dt and the history
+    // reset. Starts from `previousScale` as an adapted state, or from a first frame (a snap) when it is 0.
     float RunNodeResolve(const GameEngine::Engine::Renderer::PostProcessSettings& settings,
-                         float lightsLogLuminance, float deltaTime, float previousScale = 0.0f)
+                         float lightsLogLuminance, float deltaTime, float previousScale = 0.0f,
+                         bool resetHistory = false)
     {
         return RunResolveWith(
             [&](NamedPushConstantWriter& pc)
@@ -275,6 +276,8 @@ class AutoExposureComputeTest : public ::testing::Test
                         pc.Add("exposureMeter", static_cast<uint32_t>(settings.AutoExposureMeter));
                     else if (member.Name == "lightsLogLuminance")
                         pc.Add("lightsLogLuminance", lightsLogLuminance);
+                    else if (member.Name == "resetHistory")
+                        pc.Add("resetHistory", resetHistory ? 1u : 0u);
                     else
                         EXPECT_TRUE(settings.TryWriteField(member.Name, pc)) << member.Name;
                 }
@@ -626,6 +629,15 @@ TEST_F(AutoExposureComputeTest, TheSpeedsSmoothTheLightsMeterTowardANewReading)
     const float scale = RunNodeResolve(settings, LightsLogLuminance(14.0f), 0.1f, before);
     const float expectedStops = -2.0f * (1.0f - std::exp2(-0.1f * settings.AutoExposureSpeedDown));
     EXPECT_NEAR(std::log2(scale / before), expectedStops, 1e-3f);
+}
+
+// A history reset sets the exposure to the reading at once, from an adapted state many stops away.
+TEST_F(AutoExposureComputeTest, AHistoryResetSetsTheExposureToTheReading)
+{
+    const auto settings = LightsMeterSettings(-5.0f, 20.0f);
+    const float before = EvToLinearExposure(2.0f);
+    const float scale = RunNodeResolve(settings, LightsLogLuminance(14.0f), 0.1f, before, true);
+    EXPECT_LT(StopsApart(scale, EvToLinearExposure(14.0f)), 1e-3f);
 }
 
 TEST_F(AutoExposureComputeTest, EmptyFrameMetersTheWindowFloor)

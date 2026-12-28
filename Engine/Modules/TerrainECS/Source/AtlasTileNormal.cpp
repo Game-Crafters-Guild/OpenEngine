@@ -41,9 +41,9 @@ constexpr AtlasNeighborSide kAtlasNeighborSides[] = {
 };
 } // namespace
 
-AtlasNormalNeighbors FindAtlasNormalNeighbors(const TiledTerrainData& tiled, TileCoord coord, uint32 tileRes)
+TileNormalNeighbors FindTileNormalNeighbors(const TiledTerrainData& tiled, TileCoord coord, uint32 tileRes)
 {
-    return AtlasNormalNeighbors{FindFullNeighborHeights(tiled, {coord.X - 1, coord.Z}, tileRes),
+    return TileNormalNeighbors{FindFullNeighborHeights(tiled, {coord.X - 1, coord.Z}, tileRes),
                                 FindFullNeighborHeights(tiled, {coord.X + 1, coord.Z}, tileRes),
                                 FindFullNeighborHeights(tiled, {coord.X, coord.Z - 1}, tileRes),
                                 FindFullNeighborHeights(tiled, {coord.X, coord.Z + 1}, tileRes)};
@@ -75,7 +75,7 @@ InlineVector<AtlasNormalEdgeStrip, 4> RegenerateAtlasNeighborEdgeNormals(TiledTe
         const AtlasNormalEdgeStrip strip =
             side.EdgeIsColumn ? AtlasNormalEdgeStrip{neighborCoord, &neighbor, ref.Slot, edge, 0, edge, last}
                               : AtlasNormalEdgeStrip{neighborCoord, &neighbor, ref.Slot, 0, edge, last, edge};
-        const AtlasNormalNeighbors neighbors = FindAtlasNormalNeighbors(tiled, neighborCoord, tileRes);
+        const TileNormalNeighbors neighbors = FindTileNormalNeighbors(tiled, neighborCoord, tileRes);
         GE_CPU_PROFILE_SCOPE("Terrain.NormalRegen.NeighborEdge");
         GenerateNormalmapRegionFromHeightfield(neighbor.Heightfield(), tileWorldSize, tileWorldSize, heightScale,
                                                neighbor.Normalmap, strip.MinX, strip.MinZ, strip.MaxX, strip.MaxZ,
@@ -85,8 +85,8 @@ InlineVector<AtlasNormalEdgeStrip, 4> RegenerateAtlasNeighborEdgeNormals(TiledTe
     return strips;
 }
 
-void RegenerateAtlasTileNormal(TerrainTileData& tile, float32 tileWorldSize, float32 heightScale,
-                               const AtlasNormalNeighbors& neighbors)
+void RegenerateTileNormal(TerrainTileData& tile, float32 tileWorldSize, float32 heightScale,
+                          const TileNormalNeighbors& neighbors)
 {
     const uint32 res = tile.Heightfield().GetWidth();
     const bool normalSeeded = tile.Normalmap.size() == static_cast<size_t>(res) * res * 4u &&

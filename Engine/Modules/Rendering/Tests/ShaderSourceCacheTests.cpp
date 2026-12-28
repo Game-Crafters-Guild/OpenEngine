@@ -12,10 +12,13 @@
 // timestamp check cannot see and the ones that move where a directive resolves.
 #include <gtest/gtest.h>
 
+#include "FileSystem/Content/ContentArchiveWriter.h"
+#include "FileSystem/Content/ContentSources.h"
 #include "Memory/AllocationCountScope.h"
-#include "Rendering/Core/HotReloadIntegration.h"
+#include "Rendering/Materials/Shader/ShaderCompileService.h"
 #include "Source/Materials/Shader/ShaderIncludeClosure.h"
 #include "Source/Materials/Shader/ShaderSourceCache.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
@@ -304,6 +307,103 @@ TEST_F(ShaderSourceCacheTest, TheSameOperandFromTwoDirectoriesResolvesToEachOwnF
     EXPECT_NE(fromRoot.hashes[0], fromNested.hashes[0]) << "one directory's header was served to the other";
 }
 
+// An include may name a file inside its own folder or inside a root. One that walks out of all of them, or names a
+// full path outside them, is refused: the refusal names what it reached and the roots, and the key's walk skips it.
+TEST_F(ShaderSourceCacheTest, AnIncludeOutsideEveryRootIsRefused)
+{
+    const fs::path shaders = m_Root / "Shaders";
+    const fs::path includes = shaders / "Includes";
+    fs::create_directories(includes);
+    WriteFile(m_Root / "outside.glsl", "// outside every root\n");
+    WriteFile(includes / "inside.glsl", "// inside\n");
+    const std::vector<fs::path> roots{shaders};
+    const std::string signature = ShaderSourceCache::MakeRootsSignature(roots);
+    ShaderSourceCache& cache = ShaderSourceCache::Get();
+
+    EXPECT_TRUE(cache.ResolveInclude(includes, roots, signature, "../Includes/inside.glsl"));
+    EXPECT_TRUE(cache.ResolveInclude(includes, roots, signature, GameEngine::PathToUtf8(includes / "inside.glsl")));
+    const std::string outsideByPath = GameEngine::PathToUtf8(m_Root / "outside.glsl");
+    for (const std::string& operand : {std::string("../../outside.glsl"), outsideByPath})
+    {
+        SCOPED_TRACE(operand);
+        std::string refusal;
+        EXPECT_FALSE(cache.ResolveInclude(includes, roots, signature, operand, &refusal));
+        EXPECT_NE(refusal.find("\"" + operand + "\""), std::string::npos) << refusal;
+        EXPECT_NE(refusal.find("'" + GameEngine::PathToUtf8(shaders) + "'"), std::string::npos) << refusal;
+    }
+
+    IncludeClosure closure;
+    CollectIncludeClosure("#include \"../../outside.glsl\"\n", includes / "a.glsl", roots, closure);
+    EXPECT_TRUE(closure.paths.empty()) << "the key's walk skips what the compile refuses";
+}
+
+// A root named through a link holds the files of the folder that it leads to: a full path through that folder is
+// read, not refused.
+TEST_F(ShaderSourceCacheTest, ARootNamedThroughALinkHoldsTheFilesOfItsFolder)
+{
+    const fs::path real = m_Root / "Real";
+    fs::create_directories(real / "Includes");
+    WriteFile(real / "Includes" / "inside.glsl", "// inside\n");
+    const fs::path link = m_Root / "Link";
+    std::error_code ec;
+    fs::create_directory_symlink(real, link, ec);
+    if (ec)
+        GTEST_SKIP() << "directory symlink not supported: " << ec.message();
+    const std::vector<fs::path> roots{link};
+    const std::string signature = ShaderSourceCache::MakeRootsSignature(roots);
+
+    std::string refusal;
+    const std::string operand = GameEngine::PathToUtf8(real / "Includes" / "inside.glsl");
+    EXPECT_TRUE(ShaderSourceCache::Get().ResolveInclude(link / "Includes", roots, signature, operand, &refusal))
+        << refusal;
+    EXPECT_TRUE(refusal.empty()) << refusal;
+}
+
+// The material's folder holds a Greek and a Hebrew letter, which no single-byte code page holds together; the
+// surface it names lies in a search root.
+TEST_F(ShaderSourceCacheTest, AnOperandFromAFolderWithLettersOutsideTheCodePageResolvesInARoot)
+{
+    const fs::path materialDir = m_Root / GameEngine::PathFromUtf8("Proj-\xCE\xA9\xD7\x90");
+    const fs::path shaders = m_Root / "shaders";
+    fs::create_directories(materialDir);
+    fs::create_directories(shaders);
+    WriteFile(shaders / "surface.glsl", "// the surface\n");
+    const std::vector<fs::path> roots{shaders};
+
+    const ShaderSourceCache::ResolutionPtr resolved = ShaderSourceCache::Get().Resolve(
+        materialDir, roots, ShaderSourceCache::MakeRootsSignature(roots), "surface.glsl");
+
+    ASSERT_NE(resolved, nullptr);
+    EXPECT_EQ(resolved->Key, ShaderSourceCache::NormalizedKey(shaders / "surface.glsl"));
+}
+
+// The include lies only in the game's packed file: the search finds it in a root and reads its text from there.
+TEST_F(ShaderSourceCacheTest, AShadersIncludeIsFoundWhenItIsOnlyInThePackedFile)
+{
+    const std::string text = "// the packed include\n";
+    GameEngine::FileSystem::ContentArchiveWriter writer;
+    writer.Add("shaders/packed_common.glsl", {std::vector<uint8_t>(text.begin(), text.end())});
+    std::string error;
+    ASSERT_TRUE(writer.Write(m_Root / "Content.gepak", error)) << error;
+    GameEngine::FileSystem::ContentSources sources;
+    ASSERT_TRUE(sources.AddArchive(m_Root / "Content.gepak", m_Root, error)) << error;
+    GameEngine::FileSystem::MountContent(std::move(sources));
+    const fs::path include = m_Root / "shaders" / "packed_common.glsl";
+    const std::vector<fs::path> roots{m_Root / "shaders"};
+
+    const ShaderSourceCache::ResolutionPtr resolved = ShaderSourceCache::Get().Resolve(
+        {}, roots, ShaderSourceCache::MakeRootsSignature(roots), "packed_common.glsl");
+    std::string read;
+    const bool readDone = ShaderSourceCache::Get().ReadText(include, read);
+    GameEngine::FileSystem::MountContent({});
+
+    EXPECT_FALSE(fs::exists(include));
+    ASSERT_NE(resolved, nullptr);
+    EXPECT_EQ(resolved->Key, ShaderSourceCache::NormalizedKey(include));
+    EXPECT_TRUE(readDone);
+    EXPECT_EQ(read, text);
+}
+
 // The three cases below are what a file appearing or disappearing earlier in a
 // search order does to the key once the watcher has reported it: each walk
 // reaches the file the compiler reads now.
@@ -538,41 +638,53 @@ TEST_F(ShaderSourceCacheTest, AFailedResolutionInFlightAcrossACreateIsNotHeld)
 
 // Eight roots as long as the shader folders of a project's packages: the signature is far
 // longer than the small-string capacity.
-std::vector<fs::path> MakePackageShaderRoots()
+std::vector<fs::path> MakePackageShaderRoots(const fs::path& projectFolder)
 {
     constexpr int kPackageCount = 8;
     std::vector<fs::path> roots;
     for (int package = 0; package < kPackageCount; ++package)
-        roots.push_back(fs::path("/Users/someone/Documents/Projects/AGameWithALongName/Packages") /
+        roots.push_back(fs::path("/Users/someone/Documents/Projects") / projectFolder / "Packages" /
                         ("package_number_" + std::to_string(package)) / "Assets" / "Shaders");
     return roots;
 }
 
+// The last list holds a Greek and a Hebrew letter, which no single-byte code page holds together.
 TEST(ShaderRootsSignature, ASignatureIsEachRootsTextJoinedByNewlines)
 {
-    const std::vector<std::vector<fs::path>> lists{{}, {"Shaders"}, {"", "a/b", ""}, MakePackageShaderRoots()};
+    const std::vector<std::vector<fs::path>> lists{{},
+                                                   {"Shaders"},
+                                                   {"", "a/b", ""},
+                                                   MakePackageShaderRoots("AGameWithALongName"),
+                                                   {"Shaders", GameEngine::PathFromUtf8("Proj-\xCE\xA9\xD7\x90/Assets")}};
     for (const std::vector<fs::path>& roots : lists)
     {
-        const std::string expected =
-            GameEngine::Join(roots | std::views::transform([](const fs::path& root) { return root.string(); }), "\n");
+        const std::string expected = GameEngine::Join(
+            roots | std::views::transform([](const fs::path& root) { return GameEngine::PathToNativeUtf8(root); }),
+            "\n");
         EXPECT_EQ(ShaderSourceCache::MakeRootsSignature(roots), expected);
     }
 }
 
+// The second project's folder name holds Greek and Hebrew letters, which take more UTF-8 bytes than native units.
 TEST(ShaderRootsSignature, BuildingASignatureReservesItsTextOnce)
 {
-    const std::vector<fs::path> roots = MakePackageShaderRoots();
-    // A native path that is not narrow text (Windows) converts each root through the code page: one block each.
+    // A native path that is not narrow text (Windows) converts each root to UTF-8: one block each.
     constexpr std::uint64_t kConversionsPerRoot = std::is_same_v<fs::path::value_type, char> ? 0 : 1;
-    const std::uint64_t bound = 1 + kConversionsPerRoot * roots.size();
-    std::uint64_t requests = 0;
+    for (const fs::path& projectFolder :
+         {fs::path("AGameWithALongName"), GameEngine::PathFromUtf8("Proj-\xCE\xA9\xD7\x90\xCE\xA9\xD7\x90")})
     {
-        const GameEngine::Memory::AllocationCountScope count(GameEngine::Memory::CountWindow::ThisThread);
-        const std::string signature = ShaderSourceCache::MakeRootsSignature(roots);
-        requests = count.Count();
-        EXPECT_FALSE(signature.empty());
+        const std::vector<fs::path> roots = MakePackageShaderRoots(projectFolder);
+        const std::uint64_t bound = 1 + kConversionsPerRoot * roots.size();
+        std::uint64_t requests = 0;
+        {
+            const GameEngine::Memory::AllocationCountScope count(GameEngine::Memory::CountWindow::ThisThread);
+            const std::string signature = ShaderSourceCache::MakeRootsSignature(roots);
+            requests = count.Count();
+            EXPECT_FALSE(signature.empty());
+        }
+        EXPECT_LE(requests, bound) << requests << " requests to build the signature of " << roots.size()
+                                   << " roots in " << GameEngine::PathToUtf8(projectFolder);
     }
-    EXPECT_LE(requests, bound) << requests << " requests to build the signature of " << roots.size() << " roots";
 }
 
 // Cached program keys and cache folder names are made of these values, so each one is pinned.

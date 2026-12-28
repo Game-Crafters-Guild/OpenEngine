@@ -1,17 +1,23 @@
 // Parser contract for ParseEditorCommandLine, focused on --debug-port.
 //
-// Why this file exists: a mistyped --debug-port used to be swallowed silently and
-// the editor bound the DEFAULT debug port — which is very often another
-// developer's (or the user's own) running editor. So the interesting cases here
+// A mistyped --debug-port must not bind the DEFAULT debug port, which is very
+// often another developer's running editor. So the interesting cases here
 // are all the ways a value can be wrong: every one of them must leave debugPort
 // UNSET and land a verbatim entry in unrecognizedArgs for the caller to warn
-// about. Ported from the adversarial review harness for 08906153d.
+// about.
 
 #include "Startup/EditorCommandLine.h"
+#include "Logger/FileSink.h"
+#include "Types/PathUtils.h"
+
+#include "../TestTempDir.h"
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace GameEngine::Editor::Startup
@@ -204,6 +210,120 @@ TEST(EditorCommandLineTests, PositionalArgumentStaysSilent)
     EXPECT_TRUE(r.unrecognizedArgs.empty());
 }
 
+// --- --project ---
+
+// The arguments are UTF-8 text on every platform. The folder name holds a Greek and a Hebrew letter, which no
+// single-byte code page holds together.
+TEST(EditorCommandLineTests, Project_KeepsAFolderWithLettersOutsideTheCodePage)
+{
+    const GameEngine::TestUtils::ScopedTempDir root(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("EditorCommandLineProject"));
+    const std::filesystem::path folder = root.Path() / PathFromUtf8("\xCE\xA9\xD7\x90");
+    std::filesystem::create_directories(folder);
+    const std::string folderText = PathToUtf8(std::filesystem::weakly_canonical(folder));
+    const std::string equalsForm = "--project=" + folderText;
+
+    for (const EditorCommandLineArgs& r : {Parse({"--project", folderText.c_str()}), Parse({equalsForm.c_str()})})
+    {
+        ASSERT_TRUE(r.projectRoot.has_value());
+        // UTF-8 text on both sides: gtest prints a path through the code page, which throws for these letters.
+        EXPECT_EQ(PathToUtf8(*r.projectRoot), folderText);
+    }
+}
+
+#if !defined(_WIN32)
+// A relative --project is refused, with a message that names it, when the current folder cannot be read: kept relative,
+// it would be joined to the executable's folder later, not to the current one. The test removes its own current
+// folder, which Windows does not allow, so this case has no Windows form.
+TEST(EditorCommandLineTests, Project_RelativeWithAnUnreadableCurrentFolderIsRefused)
+{
+    // Puts the current folder back at every exit of the test, a failed assert's too.
+    struct CurrentFolderRestore
+    {
+        std::filesystem::path m_Before = std::filesystem::current_path();
+        ~CurrentFolderRestore()
+        {
+            std::error_code ec;
+            std::filesystem::current_path(m_Before, ec);
+        }
+    } restore;
+
+    const std::filesystem::path gone = GameEngine::TestUtils::MakeUniqueTempDirectory("EditorCommandLineGoneCwd");
+    std::filesystem::current_path(gone);
+    std::filesystem::remove(gone);
+    std::error_code probe;
+    (void)std::filesystem::current_path(probe);
+    if (!probe)
+        GTEST_SKIP() << "this system still reads a removed current folder";
+
+    const EditorCommandLineArgs r = Parse({"--project", "SomeProject"});
+    EXPECT_FALSE(r.projectRoot.has_value());
+    ASSERT_EQ(r.refusedArgs.size(), 1u);
+    EXPECT_NE(r.refusedArgs[0].find("--project 'SomeProject'"), std::string::npos) << r.refusedArgs[0];
+}
+#endif
+
+// The other path flags read their value as UTF-8 too, in both forms. A Greek and a Hebrew letter.
+TEST(EditorCommandLineTests, PathFlags_KeepAFileWithLettersOutsideTheCodePage)
+{
+    const GameEngine::TestUtils::ScopedTempDir root(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("EditorCommandLinePathFlags"));
+    const std::filesystem::path folder = root.Path() / PathFromUtf8("\xCE\xA9\xD7\x90");
+    std::filesystem::create_directories(folder);
+    const std::string fileText = PathToUtf8(std::filesystem::weakly_canonical(folder) / "file.txt");
+    using ParsedPath = std::optional<std::filesystem::path> EditorCommandLineArgs::*;
+    const std::pair<std::string, ParsedPath> flags[] = {
+        {"--ui-replay", &EditorCommandLineArgs::uiReplayScenario},
+        {"--ui-replay-log", &EditorCommandLineArgs::uiReplayLogFile},
+        {"--bench-rg-csv", &EditorCommandLineArgs::benchRgCsv},
+    };
+
+    for (const auto& [flag, parsed] : flags)
+    {
+        const std::string equalsForm = flag + "=" + fileText;
+        for (const EditorCommandLineArgs& r : {Parse({flag.c_str(), fileText.c_str()}), Parse({equalsForm.c_str()})})
+        {
+            ASSERT_TRUE((r.*parsed).has_value()) << flag;
+            EXPECT_EQ(PathToUtf8(*(r.*parsed)), fileText) << flag;
+        }
+    }
+}
+
+// --- -logfile ---
+
+// A log path with letters that no single code page holds (Greek and Hebrew here) is kept as the path that the UTF-8
+// text spells, and the file sink opens its file there.
+TEST(EditorCommandLineTests, LogFile_APathWithLettersOutsideTheCodePageIsKeptAndTheSinkOpensIt)
+{
+    const GameEngine::TestUtils::ScopedTempDir root(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("EditorCommandLineLogFile"));
+    const std::filesystem::path logPath = root.Path() / PathFromUtf8("\xCE\xA9\xD7\x90") / "editor.log";
+    const std::string logText = PathToUtf8(logPath);
+    const std::string equalsForm = "-logfile=" + logText;
+
+    for (const EditorCommandLineArgs& r : {Parse({"-logfile", logText.c_str()}), Parse({equalsForm.c_str()})})
+    {
+        ASSERT_TRUE(r.logFile.has_value());
+        EXPECT_EQ(PathToUtf8(*r.logFile), logText);
+    }
+
+#if LOGGER_ENABLE_FILE_LOGGING
+    const EditorCommandLineArgs parsed = Parse({"-logfile", logText.c_str()});
+    ASSERT_TRUE(parsed.logFile.has_value());
+    Logger::FileSink::Config config;
+    config.path = *parsed.logFile;
+    config.autoFlush = true;
+    {
+        Logger::FileSink sink(config);
+        EXPECT_TRUE(sink.IsAvailable());
+        Logger::LogMessage message(Logger::LogLevel::Info, "editor-log-probe");
+        message.SetThreadId("test");
+        sink.Write(message);
+    }
+    EXPECT_TRUE(std::filesystem::is_regular_file(logPath)) << "the sink did not open the file that the path names";
+#endif
+}
+
 // --- --session-label ---
 //
 // The label says what an editor session is FOR, so the parser's whole job is to pass it
@@ -297,16 +417,13 @@ TEST(EditorCommandLineTests, Window_EqualsFormSizeOnly)
 }
 
 // A malformed value is refused, not ignored: the editor must not open maximized
-// when a recording asked for a fixed size.
-TEST(EditorCommandLineTests, Window_MalformedValuesRefused)
+// when a recording asked for a fixed size. The forms are in WindowGeometryTests.
+TEST(EditorCommandLineTests, Window_MalformedValueRefused)
 {
-    for (const char* value : {"1920x1080+40", "1920x1080+40,40", "0x1080", "1920*1080", "1920x1080+40+40+1"})
-    {
-        const auto r = Parse({"--window", value});
-        EXPECT_FALSE(r.windowRect.has_value()) << value;
-        ASSERT_EQ(r.refusedArgs.size(), 1u) << value;
-        EXPECT_NE(r.refusedArgs[0].find("<width>x<height>"), std::string::npos) << value;
-    }
+    const auto r = Parse({"--window", "1920x1080+40"});
+    EXPECT_FALSE(r.windowRect.has_value());
+    ASSERT_EQ(r.refusedArgs.size(), 1u);
+    EXPECT_NE(r.refusedArgs[0].find("<width>x<height>"), std::string::npos);
 }
 
 TEST(EditorCommandLineTests, Window_MissingValueDoesNotSwallowNextFlag)

@@ -6,6 +6,7 @@
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/QueryPool.h"
+#include "TestStatistics.h"
 #include "Types/Types.h"
 
 #include <gtest/gtest.h>
@@ -106,27 +107,6 @@ inline void TimeSpanOfPasses(Rendering::IDevice& device, Rendering::IQueryPool& 
     device.WaitForIdle();
     pool.BeginFrame(frameSlot);
     ASSERT_NO_FATAL_FAILURE(ReadSpanMs(pool, beginQuery, endQuery, name, outMs));
-}
-
-// `values` is not empty.
-inline double Median(std::vector<double> values)
-{
-    std::sort(values.begin(), values.end());
-    return values[values.size() / 2];
-}
-
-// A figure over the rounds: its median and its spread, the max minus the min.
-struct MedianAndSpread
-{
-    double Value = 0.0;
-    double Spread = 0.0;
-};
-
-// `values` is not empty.
-inline MedianAndSpread MedianAndSpreadOf(const std::vector<double>& values)
-{
-    const auto [lowest, highest] = std::minmax_element(values.begin(), values.end());
-    return {Median(values), *highest - *lowest};
 }
 
 // Records <key> as the median of `values` and <key>Spread as their max minus their min.

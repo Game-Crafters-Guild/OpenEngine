@@ -89,13 +89,16 @@ vec4 CBT_FoldDuplicateRoles(vec4 weights, uint roles[4])
 // materials evenly rather than going black. That input is an isolated point rather than a contour —
 // approaching it from any direction the dominant material already wins outright — so resolving it
 // by symmetry costs no continuity anywhere a terrain actually lands.
-//
-// Selection is by repeated max rather than a sort — K and the channel count are both small
-// compile-time constants, so this unrolls to a fixed comparison chain. The dynamic component
-// indices land on a vec4, which SPIR-V inserts and extracts natively; a float[4] here would spill
-// the array to per-invocation scratch instead.
 vec4 CBT_SelectTopWeights(vec4 weights)
 {
+#if CBT_MAX_BLEND_MATERIALS == 3
+    vec4 kept = weights;
+    // Only one of the four channels loses. Subtracting its weight also zeros that channel
+    // and any ties with it. With fewer than four contributors the minimum is already zero.
+    float dropMax = min(min(weights.x, weights.y), min(weights.z, weights.w));
+#else
+    // For other blend widths pick the winners in channel order on ties.
+    // SPIR-V indexes a vec4 directly. A dynamically indexed float[4] would spill to per-invocation scratch.
     vec4 kept = vec4(0.0f);
     float sum = 0.0f;
     for (int k = 0; k < CBT_MAX_BLEND_MATERIALS; ++k)
@@ -122,6 +125,7 @@ vec4 CBT_SelectTopWeights(vec4 weights)
     float dropMax = 0.0f;
     for (int i = 0; i < 4; ++i)
         dropMax = max(dropMax, weights[i]);
+#endif
 
     vec4 soft = vec4(0.0f);
     float softSum = 0.0f;
@@ -133,6 +137,12 @@ vec4 CBT_SelectTopWeights(vec4 weights)
 
     if (softSum > 0.0f)
         return soft / softSum;
+
+#if CBT_MAX_BLEND_MATERIALS == 3
+    // On a four-way tie, including an empty splat, keep the first three channels.
+    kept.w = 0.0f;
+    float sum = kept.x + kept.y + kept.z;
+#endif
     return sum > 0.0f ? kept / sum : kept;
 }
 

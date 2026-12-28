@@ -55,6 +55,11 @@ GE_Result RefuseNegativeLength(const char* function, const char* parameter)
     return Report(GE_Result_InvalidArg, std::string(function) + ": `" + parameter + "` is negative. Pass a byte count of 0 or more");
 }
 
+GE_Result RefuseArgument(std::string text)
+{
+    return Report(GE_Result_InvalidArg, std::move(text));
+}
+
 GE_Result RefuseZeroId(const char* function, const char* parameter)
 {
     return Report(GE_Result_InvalidArg,
@@ -109,6 +114,11 @@ GE_Result CallFailed(const char* function, const char* what)
 GE_Result RefuseScriptWrite(std::string text)
 {
     return Report(GE_Result_InvalidArg, std::move(text));
+}
+
+GE_Result RefuseNotFound(std::string text)
+{
+    return Report(GE_Result_NotFound, std::move(text));
 }
 
 GE_Result ServeTable(const char* module, std::uint64_t expectedHash, std::uint64_t requestedHash, const void* table,

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Engine/Rendering/Pipeline/Nodes/PipelineNodeUtils.h"
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Handle.h"
@@ -34,7 +35,11 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 //   "shaderPkg": "my_compute.shaderpkg",
 //   "shaderPkgFallbacks": ["my_compute_t16.shaderpkg"], // optional: the same kernel at smaller
 //                                // workgroups, largest first, for devices whose limit shaderPkg exceeds
-//   "dispatch": { "x": 8, "y": 8, "z": 1 }, // also supports string expressions for x/y/z
+//   "dispatch": { "x": 8, "y": 8, "z": 1 }, // also supports string expressions for x/y/z, of
+//                                // renderWidth, renderHeight and the target texture's targetWidth, targetHeight
+//   "inputs": { "uSrc": "SomeTexture" },
+//   "optionalInputs": [ "uSrc" ], // inputs whose ref may not resolve: such a binding samples the engine's
+//                                 // black texture and the dispatch still runs
 //   "buffers": { "MySsbo": "SomeBufferRef" },
 //   "bufferUsages": { "MySsbo": "StorageRead" }, // optional; StorageRead (default), StorageWrite,
 //                                                // or StorageReadWrite (a read-modify-write)
@@ -85,6 +90,9 @@ class ComputeShaderNode final : public IRenderPipelineNode
     std::string m_DispatchXExpr;
     std::string m_DispatchYExpr;
     std::string m_DispatchZExpr;
+    // Blueprint "asyncCompute": false keeps the dispatch on the graphics queue. When true, a dispatch of more than
+    // one workgroup asks for the compute queue.
+    bool m_AsyncCompute = true;
     // Effect gate, same contract as FullscreenShaderNode's: when every listed
     // resolved-settings field matches its target value the dispatch is not
     // declared at all, so a disabled effect costs no dispatch AND never
@@ -126,6 +134,8 @@ class ComputeShaderNode final : public IRenderPipelineNode
     // Named resource bindings (bindingName -> resourceRef).
     // Bound via shaderdesc metadata (set0) when available.
     FastHashMap<std::string, std::string> m_Inputs;   // textures (bindingName -> textureRef)
+    // Inputs whose ref may not resolve this frame: such a binding samples the engine's black texture.
+    std::vector<std::string> m_OptionalInputs;
     FastHashMap<std::string, std::string> m_Samplers; // samplers (bindingName -> sampler name/preset)
     FastHashMap<std::string, std::string> m_InputUsageStrings;
     FastHashMap<std::string, std::string> m_BufferBindings;
@@ -150,6 +160,8 @@ class ComputeShaderNode final : public IRenderPipelineNode
     GameEngine::Rendering::ComputePipelineId m_PipelineId{};
     // The set-0 description of each dispatch. The pipeline build sets its layout; a dispatch uses it without a copy.
     GameEngine::Rendering::DescriptorSetDesc m_Set0Desc{.debugName = "Pipeline.ComputeShader.Set0", .transient = true};
+    // The named set-0 bindings of m_ShaderMeta, filled by the pipeline build.
+    Detail::Set0Slots m_Set0Slots;
     std::vector<uint8_t> m_CsBytes;
     std::string m_PipelineDebugName;
 

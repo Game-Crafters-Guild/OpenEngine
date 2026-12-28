@@ -15,10 +15,10 @@
 #include "Mathematics/Geometry.h"
 #include "Scene/SceneTlas.h"
 #include "SplineRecipes/SplineSurfaceConform.h"
+#include "WorkerBlocker.h"
 
 #include <gtest/gtest.h>
 
-#include <atomic>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -283,39 +283,6 @@ ECS::EntityHandle CreateMesh(ECS::World& world, const Mathematics::Vector3& posi
     return entity;
 }
 
-// Holds a one-worker pool's only worker until destroyed, so a scene TLAS job queued behind it
-// stays in flight.
-class WorkerBlocker
-{
-public:
-    explicit WorkerBlocker(JobSystem::WorkStealingThreadPool& pool) : m_Pool(pool)
-    {
-        m_Pool.Run([this] { HoldTheWorker(); }, m_Counter);
-        while (!m_Started.load(std::memory_order_acquire))
-            std::this_thread::yield();
-    }
-    ~WorkerBlocker()
-    {
-        m_Released.store(true, std::memory_order_release);
-        m_Pool.Wait(m_Counter);
-    }
-    WorkerBlocker(const WorkerBlocker&) = delete;
-    WorkerBlocker& operator=(const WorkerBlocker&) = delete;
-
-private:
-    void HoldTheWorker()
-    {
-        m_Started.store(true, std::memory_order_release);
-        while (!m_Released.load(std::memory_order_acquire))
-            std::this_thread::yield();
-    }
-
-    JobSystem::WorkStealingThreadPool& m_Pool;
-    JobSystem::JobCounter m_Counter;
-    std::atomic<bool> m_Started{false};
-    std::atomic<bool> m_Released{false};
-};
-
 uint64 DigestWhenCurrent(ECS::World& world, const Mathematics::AABB& run)
 {
     Scene::SceneTlas& tlas = Scene::GetSceneTlas(world);
@@ -367,8 +334,9 @@ TEST(SplineSceneConformDigest, HoldsAMeshFarBelowTheRun)
     Scene::ReleaseSceneTlas(world);
 }
 
-// A frame with no change to the scene TLAS walks nothing; a move of a mesh walks once.
-TEST(SplineSceneConformDigest, WalksTheSceneOnlyWhenTheSceneTlasChanges)
+// A frame in which no mesh under the run changed walks nothing, also while a mesh elsewhere moves. A move of a mesh
+// under the run walks once.
+TEST(SplineSceneConformDigest, WalksTheSceneOnlyWhenAMeshUnderTheRunChanges)
 {
     constexpr int kFrames = 10;
     ECS::World world;
@@ -387,17 +355,37 @@ TEST(SplineSceneConformDigest, WalksTheSceneOnlyWhenTheSceneTlasChanges)
     EXPECT_EQ(walks, 1) << "a frame with no change to the scene walked it";
     const uint64 atRest = digest.Value;
 
-    auto* propTransform = world.GetComponentForWrite<Components::WorldTransform>(prop);
-    propTransform->Position.X = 30.0;
-    ++propTransform->Version;
+    const ECS::EntityHandle elsewhere = CreateMesh(world, Mathematics::Vector3(0.0f, 0.0f, 100.0f), false);
     walks = 0;
     for (int frame = 0; frame < kFrames; ++frame)
     {
+        auto* transform = world.GetComponentForWrite<Components::WorldTransform>(elsewhere);
+        transform->Position.X = frame;
+        ++transform->Version;
+        const uint64 versionBefore = tlas.Version();
         tlas.RequestCurrent(world);
+        ASSERT_NE(tlas.Version(), versionBefore) << "the move did not reach the tree: the case is void";
         walks += SplineRecipes::RefreshSceneConformDigest(world, tlas, GameEngine::Mathematics::WorldPosition{}, run, digest) ? 1 : 0;
     }
-    EXPECT_EQ(walks, 1) << "a mesh move did not walk the scene once";
-    EXPECT_NE(digest.Value, atRest) << "the walk after the move did not see it";
+    EXPECT_EQ(walks, 0) << "a mesh that moves elsewhere walked the scene for this run";
+    EXPECT_EQ(digest.Value, atRest);
+
+    // The rays reach far below the run, so a mesh that moves down there counts too.
+    for (const double height : {0.0, -20.0, -30.0})
+    {
+        const uint64 valueBefore = digest.Value;
+        auto* propTransform = world.GetComponentForWrite<Components::WorldTransform>(prop);
+        propTransform->Position = GameEngine::Mathematics::WorldPosition{30.0, height, 0.0};
+        ++propTransform->Version;
+        walks = 0;
+        for (int frame = 0; frame < kFrames; ++frame)
+        {
+            tlas.RequestCurrent(world);
+            walks += SplineRecipes::RefreshSceneConformDigest(world, tlas, GameEngine::Mathematics::WorldPosition{}, run, digest) ? 1 : 0;
+        }
+        EXPECT_EQ(walks, 1) << "a mesh move to the height " << height << " did not walk the scene once";
+        EXPECT_NE(digest.Value, valueBefore) << "the walk after the move did not see it";
+    }
     Scene::ReleaseSceneTlas(world);
 }
 
@@ -447,7 +435,7 @@ TEST(SplineSceneConformDigest, WalksNothingWhileTheSceneTlasIsUpdating)
     ++propTransform->Version;
     run.Expand(Mathematics::Vector3(60.0f, 0.0f, 0.0f));
     {
-        WorkerBlocker blocker(pool);
+        TestUtils::WorkerBlocker blocker(pool);
         tlas.RequestCurrent(world);
         EXPECT_FALSE(SplineRecipes::RefreshSceneConformDigest(world, tlas, GameEngine::Mathematics::WorldPosition{}, run, digest))
             << "the digest walked the scene while its TLAS was updating";

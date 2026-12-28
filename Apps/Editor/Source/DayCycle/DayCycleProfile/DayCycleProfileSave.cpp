@@ -4,8 +4,8 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Assets/DayCycleProfile.h"
-
-#include <fstream>
+#include "Assets/FollowedAssetPath.h"
+#include "FileSystem/FileSystem.h"
 
 namespace GameEngine::Editor
 {
@@ -20,14 +20,12 @@ bool WriteProfileFile(AssetManager& assets, const std::filesystem::path& path, c
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
     ExpectedAssetWrite write = assets.ExpectWrite(path);
+    // A new file takes the place of the old one, so a write that fails keeps the old profile whole.
+    if (std::string reason; !FileSystem::ReplaceFileContents(path, WriteDayCycleProfile(data), &reason))
     {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        out << WriteDayCycleProfile(data);
-        if (!out.good())
-        {
-            outError = "Could not write " + path.string() + "; check that the file is not read-only or open elsewhere.";
-            return false;
-        }
+        outError = std::format("Could not write {}: {}. Check that the file is not read-only or open elsewhere.",
+                               path.string(), reason);
+        return false;
     }
     write.Report(path);
     return true;
@@ -89,6 +87,10 @@ std::filesystem::path SaveDayCycleProfileCopy(AssetManager& assets, const DayCyc
     }
     if (!WriteProfileFile(assets, path, copy, outError))
         return {};
+    // A deleted profile can have had this free name. Its open profile and its loaded asset are not of the new file. The
+    // mark of the open profile stays after this DeletedPaths, because only Release takes it away.
+    FollowedAssetPath::DeletedPaths().Hold(&assets, path);
+    (void)assets.RegisterCreatedFile(path);
     return path;
 }
 

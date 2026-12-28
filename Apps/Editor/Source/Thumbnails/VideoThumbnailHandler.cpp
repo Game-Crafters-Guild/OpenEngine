@@ -4,6 +4,8 @@
 #include "Image/Encode.h"
 #include "Image/Resample.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 #include "Video/VideoPlayer.h"
 
 #include <cstdint>
@@ -47,9 +49,8 @@ VideoThumbnailHandler::VideoThumbnailHandler(JobSystem::WorkStealingThreadPool& 
 
 std::filesystem::path VideoThumbnailHandler::GetCachePath(const std::filesystem::path& assetPath) const
 {
-    // Hash the absolute path to create a unique cache filename.
-    std::size_t h = std::hash<std::string>{}(assetPath.string());
-    std::string filename = "vidthumb_" + std::to_string(h) + ".png";
+    // Hash the path's native UTF-8 text to create a unique cache filename.
+    std::string filename = "vidthumb_" + std::to_string(Hashing::Fnv1a64(PathToNativeUtf8(assetPath))) + ".png";
 
     if (!m_CacheRoot.empty())
         return m_CacheRoot / filename;
@@ -69,23 +70,23 @@ std::string VideoThumbnailHandler::GetOrRequest(const std::filesystem::path& ass
     std::error_code ec;
     if (std::filesystem::exists(cachePath, ec))
     {
-        std::string rel;
+        std::string relativePath;
         if (!m_AssetsRoot.empty())
         {
-            auto r = std::filesystem::relative(cachePath, m_AssetsRoot, ec);
-            if (!ec && !r.empty())
-                rel = r.generic_string();
+            auto relative = std::filesystem::relative(cachePath, m_AssetsRoot, ec);
+            if (!ec && !relative.empty())
+                relativePath = PathToUtf8(relative);
         }
-        if (rel.empty())
-            rel = cachePath.generic_string();
+        if (relativePath.empty())
+            relativePath = PathToUtf8(cachePath);
 
         if (onReady)
-            onReady(rel);
-        return rel;
+            onReady(relativePath);
+        return relativePath;
     }
 
     // A request for a source being extracted waits for that extraction.
-    const std::string key = assetPath.string();
+    const std::string key = PathToUtf8(assetPath);
     {
         std::lock_guard<std::mutex> lock(m_State->Mutex);
         if (std::vector<ReadyCallback>* inFlight = m_State->InFlight.Find(key))
@@ -107,7 +108,7 @@ std::string VideoThumbnailHandler::GetOrRequest(const std::filesystem::path& ass
         Video::VideoPlayer player;
         bool extracted = false;
 
-        if (player.Load(assetPath.string()))
+        if (player.Load(PathToUtf8(assetPath)))
         {
             const float duration = player.GetDuration();
             const int srcW = player.GetWidth();
@@ -176,21 +177,21 @@ std::string VideoThumbnailHandler::GetOrRequest(const std::filesystem::path& ass
             }
         }
 
-        std::string rel;
+        std::string relativePath;
         if (extracted)
         {
             std::error_code ec;
             if (!assetsRoot.empty())
             {
-                auto r = std::filesystem::relative(cachePath, assetsRoot, ec);
-                if (!ec && !r.empty())
-                    rel = r.generic_string();
+                auto relative = std::filesystem::relative(cachePath, assetsRoot, ec);
+                if (!ec && !relative.empty())
+                    relativePath = PathToUtf8(relative);
             }
-            if (rel.empty())
-                rel = cachePath.generic_string();
+            if (relativePath.empty())
+                relativePath = PathToUtf8(cachePath);
         }
         for (const ReadyCallback& callback : waiting)
-            callback(rel);
+            callback(relativePath);
     }, JobSystem::JobPriority::Background);
 
     return {};

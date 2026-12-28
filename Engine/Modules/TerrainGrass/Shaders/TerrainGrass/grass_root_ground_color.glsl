@@ -66,22 +66,23 @@ struct GrassRootGround
 };
 
 // The terrain's own surface normal at the root, for the triplanar projection weights: the page's
-// normal plane, else the unified normalmap, as the ground reads it there.
+// normal plane (a unit normal's x and z), else the unified normal map (the slope), as the ground reads it there.
 //
 // Called only when a contributing material is textured: an untextured record resolves to its tint
 // and never reads the projection weights.
 vec3 grassRootTerrainNormalWS(TerrainParamsEntry tp, vec2 uv, GrassRootGround ground)
 {
-    vec2 nXZ = ground.PagedNormalXZ;
-    if (!ground.Paged)
+    if (ground.Paged)
     {
-        if (tp.NormalmapBindless == 0u)
-            return vec3(0.0, 1.0, 0.0);
-        nXZ = textureLod(GE_BTEX(tp.NormalmapBindless, GE_TS_CLAMP),
-                         CBT_LatticeTextureUV(uv, vec2(textureSize(GE_BTEX(tp.NormalmapBindless, GE_TS_CLAMP), 0))),
-                         0.0).rg;
+        vec2 nXZ = ground.PagedNormalXZ;
+        return normalize(vec3(nXZ.x, sqrt(max(1.0 - dot(nXZ, nXZ), 0.0)), nXZ.y));
     }
-    return normalize(vec3(nXZ.x, sqrt(max(1.0 - dot(nXZ, nXZ), 0.0)), nXZ.y));
+    if (tp.NormalmapBindless == 0u)
+        return vec3(0.0, 1.0, 0.0);
+    return CBT_DecodeTerrainNormal(textureLod(GE_BTEX(tp.NormalmapBindless, GE_TS_CLAMP),
+                                              CBT_LatticeTextureUV(uv, vec2(textureSize(GE_BTEX(tp.NormalmapBindless,
+                                                                                                GE_TS_CLAMP), 0))),
+                                              0.0).rg);
 }
 
 // The color map at the root, read where the ground reads it: the page's color plane, else the

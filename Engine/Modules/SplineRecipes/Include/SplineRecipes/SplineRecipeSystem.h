@@ -7,6 +7,7 @@
 
 namespace GameEngine::ECS { class SystemScheduleBuilder; class World; }
 namespace GameEngine::Engine::Renderer { class RenderServices; }
+namespace GameEngine::Rendering { class MeshGPURegistry; }
 
 namespace GameEngine::SplineRecipes
 {
@@ -23,7 +24,8 @@ public:
     // The rebuild delays are authoring delays, so recipes rebuild while paused.
     static constexpr ECS::SystemTime Time = ECS::SystemTime::Real;
 
-    explicit SplineRecipeSystem(Engine::Renderer::RenderServices* renderServices);
+    explicit SplineRecipeSystem(Engine::Renderer::RenderServices* renderServices,
+                                Rendering::MeshGPURegistry& meshRegistry);
     ~SplineRecipeSystem() override;
 
     SplineRecipeSystem(const SplineRecipeSystem&) = delete;
@@ -54,6 +56,7 @@ private:
 // Adds SplineRecipeSystem to an external schedule builder, in the Extraction
 // phase after TerrainModifiers and SplineExtraction.
 void AddSplineRecipeSystemsToSchedule(ECS::SystemScheduleBuilder& b,
-                                      Engine::Renderer::RenderServices* renderServices);
+                                      Engine::Renderer::RenderServices* renderServices,
+                                      Rendering::MeshGPURegistry& meshRegistry);
 
 } // namespace GameEngine::SplineRecipes

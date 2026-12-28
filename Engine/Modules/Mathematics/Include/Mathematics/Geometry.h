@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -44,6 +45,15 @@ struct AABB
 		constexpr float kMax = std::numeric_limits<float>::max();
 		constexpr float kLowest = std::numeric_limits<float>::lowest();
 		return {{kMax, kMax, kMax}, {kLowest, kLowest, kLowest}};
+	}
+
+	// The smallest box that holds every point; Empty() for no points.
+	static AABB FromPoints(std::span<const Vector3> points)
+	{
+		AABB box = Empty();
+		for (const Vector3& point : points)
+			box.Expand(point);
+		return box;
 	}
 
 	void Expand(const Vector3& point)
@@ -353,6 +363,15 @@ inline Vector3 ClosestPointOnSegment(const Vector3& point, const Vector3& a, con
 	return a + segment * std::clamp(Vector3::Dot(point - a, segment) / lengthSquared, 0.0f, 1.0f);
 }
 
+// The point of `box` nearest to `point`: `point` itself when it is in the box or the box is empty.
+inline Vector3 ClosestPointOnAABB(const Vector3& point, const AABB& box)
+{
+	if (box.IsEmpty())
+	    return point;
+	return Vector3(std::clamp(point.x, box.min.x, box.max.x), std::clamp(point.y, box.min.y, box.max.y),
+	               std::clamp(point.z, box.min.z, box.max.z));
+}
+
 // The point of segment ab nearest to `point` on the plane; `a` when the segment has no length.
 inline Vector2 ClosestPointOnSegment(const Vector2& point, const Vector2& a, const Vector2& b)
 {
@@ -479,23 +498,27 @@ inline float GroundDistance(const WorldPosition& a, const WorldPosition& b)
 	return GroundPoint(a - b).Length();
 }
 
-// The convex hull of `points` (Andrew's monotone chain), counter-clockwise with +y up, without
-// collinear points; fewer than three distinct points come back as they are, deduplicated.
-inline std::vector<Vector2> ConvexHull(std::span<const Vector2> points)
+// The convex hull of `points` (Andrew's monotone chain) written to the front of `hull`, counter-clockwise with +y up,
+// without collinear points; fewer than three distinct points come back as they are, deduplicated. Sorts `points` in
+// place. `hull` must hold 2 * points.size() points. Returns the number of hull points. Allocates nothing.
+inline std::size_t ConvexHullInto(std::span<Vector2> points, std::span<Vector2> hull)
 {
-	std::vector<Vector2> sorted(points.begin(), points.end());
-	std::sort(sorted.begin(), sorted.end(), [](const Vector2& p, const Vector2& q) {
+	assert(hull.size() >= 2 * points.size());
+	std::sort(points.begin(), points.end(), [](const Vector2& p, const Vector2& q) {
 	    return p.x < q.x || (p.x == q.x && p.y < q.y);
 	});
-	sorted.erase(std::unique(sorted.begin(), sorted.end(),
-	                         [](const Vector2& p, const Vector2& q) { return p.x == q.x && p.y == q.y; }),
-	             sorted.end());
+	const std::span<Vector2> sorted = points.first(static_cast<std::size_t>(
+	    std::unique(points.begin(), points.end(),
+	                [](const Vector2& p, const Vector2& q) { return p.x == q.x && p.y == q.y; }) -
+	    points.begin()));
 	if (sorted.size() < 3)
-	    return sorted;
+	{
+	    std::copy(sorted.begin(), sorted.end(), hull.begin());
+	    return sorted.size();
+	}
 	const auto turnsLeft = [](const Vector2& o, const Vector2& p, const Vector2& q) {
 	    return (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x) > 0.0f;
 	};
-	std::vector<Vector2> hull(2 * sorted.size());
 	std::size_t count = 0;
 	for (const Vector2& p : sorted)
 	{
@@ -509,7 +532,15 @@ inline std::vector<Vector2> ConvexHull(std::span<const Vector2> points)
 	        --count;
 	    hull[count++] = sorted[i];
 	}
-	hull.resize(count - 1); // the last point repeats the first
+	return count - 1; // the last point repeats the first
+}
+
+// The convex hull of `points`, as ConvexHullInto returns it.
+inline std::vector<Vector2> ConvexHull(std::span<const Vector2> points)
+{
+	std::vector<Vector2> sorted(points.begin(), points.end());
+	std::vector<Vector2> hull(2 * sorted.size());
+	hull.resize(ConvexHullInto(sorted, hull));
 	return hull;
 }
 

@@ -60,7 +60,7 @@ This page describes the cross-platform compile server used by the Editor and too
   - `0` disables idle shutdown.
 - When the idle timeout elapses with no compile requests, the server exits and deletes its PID/socket.
 - **Host ownership:** a host belongs to the process that launched it (the Editor, or a test run). Its pipe name is keyed to the workspace, so another process on the same workspace may use it while it runs, but it never outlives its launcher:
-  - **Orderly shutdown:** `ScriptManager::Shutdown` stops every host the process launched for a compile: it terminates the host, waits at most 2 seconds for it to exit, and deletes its PID file. The stop needs no reply from the host, so a hung host cannot hold up the Editor's exit. The log records each host's process ID and the outcome.
+  - **Orderly shutdown:** `ScriptManager::Shutdown` stops every host the process launched for a compile: it terminates the host, waits at most 2 seconds for it to exit, and deletes its PID file. The stop needs no reply from the host. A compile in flight still holds the exit, for the reply limit at most. The log records each host's process ID and the outcome.
   - **Forced stop or crash:** the client passes `--parent-pid <launcher pid>`, and the host exits when that process exits. The launch path also binds the host to the launcher at the OS level:
     - **Windows:** the host is created suspended, assigned to a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, then resumed. The OS kills it when the launcher exits for any reason.
     - **Linux:** the forked child sets `PR_SET_PDEATHSIG` (`SIGKILL`).
@@ -156,7 +156,7 @@ JSON object matching `BuildResponse`:
 
 Notes:
 
-- `Success` indicates whether Roslyn compilation succeeded.
+- `Success` is `true` when Roslyn emitted the assembly and there is no error. A source generator that throws is an error too (`CS8784` in its start, `CS8785` in a run), although Roslyn reports it as a warning: the assembly would have no systems and no component schemas. A generator DLL that does not load is the error `GE0053`, which names the DLL and the cause. The generated C# projects raise `CS8784`, `CS8785`, and the two warnings of the compiler for an analyzer DLL that does not load (`CS8032`, `CS8034`), so `dotnet build` and an export fail too.
 - `Warnings` / `Errors` include file/line/column and the original diagnostic message (all UTF-8, paths in UTF-8).
 - `AssemblyBytes` / `PdbBytes` are present only when `Success == true`.
 
@@ -177,7 +177,9 @@ High-level flow for `CompileServerClient::Compile`:
 5. Parse the `BuildResponse` JSON and base64-decode `AssemblyBytes` / `PdbBytes`.
 6. If `Success == false`, log a summarized diagnostic block and return `false`.
 
-The client has a budget of three attempts with backoff when no host is coming. While a host it has just launched is still warming up, the retries extend, bounded by a fixed budget, so a cold start does not fall back early. Then it gives up. `ScriptManager` then builds with the `dotnet` command line only when `GE_ALLOW_CLI_FALLBACK=1` is set. Otherwise it logs that the fallback is disabled.
+The client has a budget of three attempts with backoff when no host is coming. While a host it has just launched is still warming up, the retries extend, bounded by a fixed budget, so a cold start does not fall back early. Then it gives up. `ScriptManager` then builds with the `dotnet` command line only when `GE_ALLOW_CLI_FALLBACK` is on (for example `GE_ALLOW_CLI_FALLBACK=1`). Otherwise it logs that the fallback is disabled.
+
+A `__shutdown__` reply ends after 15 seconds with no byte (`GE_PIPE_RESPONSE_TIMEOUT_MS`), and on Windows a `__version__` reply too. A compile reply waits while the host process runs, for five minutes at most. On macOS and Linux a `__version__` reply waits in the same way, because the request can stand behind another process's compile. Only a whole line is a reply. At the five-minute limit the client logs one error and does not send the request again. It stops a host that its own process launched. It sends a host of another process nothing more while that host runs. A shutdown waits for a compile in flight, so it also waits for that limit.
 
 ## Testing and workflows
 

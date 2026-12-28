@@ -8,12 +8,15 @@
 #include "Components/Rendering/PostProcessVolume.h"
 #include "Components/Rendering/SkyEnvironment.h"
 #include "Components/SceneEntityTag.h"
+#include "Components/Rendering/WindVolume.h"
 #include "Components/TemplateGroundPlaceholder.h"
 #include "ECS/ECSTemplates.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Projects/ProjectCatalog.h"
 #include "Scene/SceneIO.h"
+#include "NewSceneLightExpectations.h"
 #include "StagedTestPaths.h"
+#include "TestTempDir.h"
 
 #include <filesystem>
 #include <fstream>
@@ -128,6 +131,7 @@ TEST_P(ShippedTemplateScene, LoadsTheAuthoredEntitySetWithoutDegradation)
         {"physics_settings", {"Physics Settings", false}},
         {"directional_light", {"Directional Light", false}},
         {"sky_environment", {"Sky Environment", false}},
+        {"wind", {"Wind", false}},
         {"main_camera", {"Main Camera", false}},
         {"post_process_volume", {"Post Process Volume", false}},
     };
@@ -148,6 +152,22 @@ TEST_P(ShippedTemplateScene, LoadsTheAuthoredEntitySetWithoutDegradation)
     });
     EXPECT_EQ(world.GetEntityCount(), expected.size());
     EXPECT_EQ(actual, expected);
+
+    int winds = 0;
+    world.Query<ECS::Read<Components::WindVolume>, ECS::Read<Components::SceneEntityTag>>().Each(
+        [&](ECS::EntityHandle, const Components::WindVolume& wind, const Components::SceneEntityTag& tag)
+        {
+            ++winds;
+            EXPECT_EQ(tag.View(), "wind");
+            EXPECT_TRUE(wind.IsGlobal);
+            EXPECT_FLOAT_EQ(wind.Speed, 8.0f);
+            EXPECT_NEAR(wind.DirectionX, -0.8011436f, 1.0e-6f);
+            EXPECT_NEAR(wind.DirectionZ, -0.5984721f, 1.0e-6f);
+            EXPECT_FLOAT_EQ(wind.GustScale, 20.0f);
+            EXPECT_FLOAT_EQ(wind.GustFrequency, 1.125f);
+            EXPECT_NEAR(wind.Turbulence, 0.212f / 0.590f, 1.0e-6f);
+        });
+    EXPECT_EQ(winds, 1);
 
     // The Basic 3D ground is the engine's grid ground, the mesh and material a new scene's ground uses,
     // and the template ground placeholder.
@@ -170,24 +190,24 @@ TEST_P(ShippedTemplateScene, LoadsTheAuthoredEntitySetWithoutDegradation)
     }
 }
 
-// Every template opens on the tuned look: the sun at 10:00 at 40 degrees north, and the horizon
-// haze on the global volume. The templates author neither; both come from the component defaults.
-TEST_P(ShippedTemplateScene, OpensOnTheMidMorningSunAndTheHorizonHaze)
+// Every template opens on the light of a new scene: the same afternoon sky, clouds, color grade, and
+// bloom, field by field.
+TEST_P(ShippedTemplateScene, OpensOnTheLightOfANewScene)
 {
     ECS::World world;
     LoadMainScene(world);
     if (HasFatalFailure())
         return;
+    GlobalVolumeTests::ExpectTheLightOfANewScene(world);
+}
 
-    int skies = 0;
-    world.Query<ECS::Read<Components::SkyEnvironment>>().Each(
-        [&](ECS::EntityHandle, const Components::SkyEnvironment& sky)
-        {
-            ++skies;
-            EXPECT_FLOAT_EQ(sky.TimeOfDayHours, 10.0f);
-            EXPECT_FLOAT_EQ(sky.Latitude, 40.0f);
-        });
-    EXPECT_EQ(skies, 1);
+// Every template has the horizon haze on the global volume, at the component defaults.
+TEST_P(ShippedTemplateScene, OpensOnTheHorizonHaze)
+{
+    ECS::World world;
+    LoadMainScene(world);
+    if (HasFatalFailure())
+        return;
 
     int fogs = 0;
     world.Query<ECS::Read<Components::PostProcessVolume>, ECS::Read<Components::HeightFogEffect>>().Each(
@@ -207,6 +227,75 @@ TEST_P(ShippedTemplateScene, OpensOnTheMidMorningSunAndTheHorizonHaze)
             EXPECT_FLOAT_EQ(fog.SkyFillEnd, 0.05f);
         });
     EXPECT_EQ(fogs, 1) << "the global post-process volume carries the height fog";
+}
+
+// Every template's global volume carries ambient occlusion at the component defaults, as a new scene's volume does, so
+// a new project and a new scene start on the same look.
+TEST_P(ShippedTemplateScene, OpensWithAmbientOcclusionOnTheGlobalVolume)
+{
+    ECS::World world;
+    LoadMainScene(world);
+    if (HasFatalFailure())
+        return;
+    GlobalVolumeTests::ExpectTheGlobalVolumeHasDefaultOcclusion(world);
+}
+
+// The light of a new scene is written into the scene, not into the components' defaults: a scene file that names no
+// hour and no clouds opens on the sun at 10:00 under a bare sky, and clouds with no values are the default clouds.
+TEST(SceneWithoutTheLightOfANewScene, OpensOnTheComponentDefaults)
+{
+    const TestUtils::ScopedTempDir project{TestUtils::MakeUniqueTempDirectory("ge_scene_component_sky")};
+    const std::filesystem::path scenePath = project.Path() / "Main.scene";
+    {
+        std::ofstream file(scenePath, std::ios::binary);
+        file << "[scene name=\"Main\" version=1]\n"
+                "[entity id=\"sky\"]\n"
+                "SkyEnvironment.Enabled = true\n"
+                "[entity id=\"sky_without_a_switch\"]\n"
+                "SkyEnvironment.DayOfYear = 100\n"
+                "[entity id=\"volume\"]\n"
+                "PostProcessVolume.isGlobal = true\n"
+                "HeightFogEffect.enabled = true\n"
+                "[entity id=\"clouds\"]\n"
+                "PostProcessVolume.isGlobal = false\n"
+                "VolumetricClouds.enabled = true\n";
+    }
+    ECS::World world;
+    const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(world, scenePath);
+    ASSERT_TRUE(readResult) << readResult.Error->message;
+
+    int skies = 0;
+    world.Query<ECS::Read<Components::SkyEnvironment>>().Each(
+        [&](ECS::EntityHandle, const Components::SkyEnvironment& sky)
+        {
+            ++skies;
+            EXPECT_FLOAT_EQ(sky.TimeOfDayHours, 10.0f);
+            EXPECT_FLOAT_EQ(sky.Latitude, 40.0f);
+            EXPECT_FLOAT_EQ(sky.IblIntensity, 1.0f);
+        });
+    EXPECT_EQ(skies, 2) << "one from its switch alone, one from another value";
+
+    int volumes = 0;
+    int cloudy = 0;
+    world.Query<ECS::Read<Components::PostProcessVolume>>().Each(
+        [&](ECS::EntityHandle entity, const Components::PostProcessVolume& volume)
+        {
+            ++volumes;
+            const auto* clouds = world.GetComponent<Components::VolumetricClouds>(entity);
+            EXPECT_EQ(clouds == nullptr, volume.IsGlobal) << "clouds only where the scene names them";
+            if (!clouds)
+                return;
+            ++cloudy;
+            EXPECT_EQ(clouds->Preset, Components::VolumetricCloudsPreset::FairWeatherCumulus);
+            EXPECT_FLOAT_EQ(clouds->Radius, 9000.0f);
+            EXPECT_FLOAT_EQ(clouds->Altitude, 900.0f);
+            EXPECT_FLOAT_EQ(clouds->CloudScale, 0.18f);
+            EXPECT_FLOAT_EQ(clouds->DensityOffset, -5.2f);
+            EXPECT_FLOAT_EQ(clouds->StepSize, 11.0f);
+            EXPECT_EQ(clouds->NumStepsLight, 8);
+        });
+    EXPECT_EQ(volumes, 2);
+    EXPECT_EQ(cloudy, 1);
 }
 
 INSTANTIATE_TEST_SUITE_P(BuiltIn, ShippedTemplateScene, testing::Values("Blank", "Basic3D"),

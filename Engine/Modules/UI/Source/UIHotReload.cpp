@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -573,14 +574,9 @@ void UIHotReload::UninstallAssetEventCallback()
     m_AssetCallbackHandle = 0;
 }
 
-void UIHotReload::ReleaseDestroyedSubtreeBindings()
+void UIHotReload::ReleaseDestroyedLayoutBindings()
 {
-    m_LayoutBindings.erase(std::remove_if(m_LayoutBindings.begin(), m_LayoutBindings.end(),
-        [](const LayoutBinding& binding) { return !binding.target.Get(); }),
-        m_LayoutBindings.end());
-    m_StyleBindings.erase(std::remove_if(m_StyleBindings.begin(), m_StyleBindings.end(),
-        [](const StyleBinding& binding)
-        { return binding.mode == StyleBindMode::Subtree && !binding.target.Get(); }), m_StyleBindings.end());
+    std::erase_if(m_LayoutBindings, [](const LayoutBinding& binding) { return !binding.target.Get(); });
 }
 
 void UIHotReload::Pump()
@@ -616,7 +612,8 @@ void UIHotReload::Pump()
     if (treeGen != m_LastSweptTreeGeneration || !layouts.empty() || !layoutsModified.empty() ||
         !stylesReady.empty() || !stylesReloaded.empty() || !stylesFailed.empty() || !stylesModified.empty())
     {
-        ReleaseDestroyedSubtreeBindings();
+        ReleaseDestroyedLayoutBindings();
+        m_StyleBindings.RemoveDestroyed();
         m_LastSweptTreeGeneration = treeGen;
     }
     dedupe(layouts);
@@ -800,7 +797,7 @@ uint64 UIHotReload::RegisterLayoutBinding(const GUID& layoutGuid, UIElement* tar
         return 0;
     }
 
-    ReleaseDestroyedSubtreeBindings();
+    ReleaseDestroyedLayoutBindings();
 
     // Replace any prior binding for this target (layout roots can be reloaded/replaced).
     // Reuse the prior binding's id so the binding identity is STABLE across a layout
@@ -850,7 +847,7 @@ void UIHotReload::PublishLayoutReload(const GUID& layoutGuid)
     if (!asset)
         return;
     m_Assets->GetEventDispatcher().DispatchEvent(
-        AssetEvents::AssetReloaded(layoutGuid, asset->GetType(), asset->GetPath().string()));
+        AssetEvents::AssetReloaded(layoutGuid, asset->GetType(), asset->GetPath()));
     std::lock_guard<std::mutex> lk(m_Mutex);
     m_PendingLayouts.erase(std::remove(m_PendingLayouts.begin(), m_PendingLayouts.end(), layoutGuid),
                            m_PendingLayouts.end());
@@ -1000,49 +997,15 @@ void UIHotReload::ApplyLayoutReload(const GUID& layoutGuid)
 
 void UIHotReload::UnregisterStyleBinding(const GUID& styleGuid, UIElement* target)
 {
-    m_StyleBindings.erase(
-        std::remove_if(m_StyleBindings.begin(), m_StyleBindings.end(),
-                       [&](const StyleBinding& b) { return b.styleGuid == styleGuid && b.target.Get() == target; }),
-        m_StyleBindings.end());
+    m_StyleBindings.Remove(target, styleGuid);
 }
 
-void UIHotReload::RegisterStyleBinding(const GUID& styleGuid, UIElement* target, StyleBindMode mode)
+void UIHotReload::RegisterStyleBinding(const GUID& styleGuid, UIElement* target, std::vector<StylesheetHandle> cascade)
 {
-    ReleaseDestroyedSubtreeBindings();
-    // Idempotent registration: keep a single entry per (guid,target,mode).
-    for (const auto& existing : m_StyleBindings)
-    {
-        if (existing.styleGuid == styleGuid && existing.target.Get() == target && existing.mode == mode)
-        {
-            return;
-        }
-    }
-
-    StyleBinding b{};
-    b.styleGuid = styleGuid;
-    b.target = UIElement::MakeWeakRef(target);
-    b.mode = mode;
-    m_StyleBindings.push_back(b);
-
-    RefreshStyleImportGraphFor(styleGuid);
-
-    // Snapshot the currently attached cascade order for this binding. This lets us
-    // rebuild the block if the importer changes its @import ordering later.
-    if (m_Assets)
-    {
-        auto asset = m_Assets->GetAsset(styleGuid);
-        if (asset && asset->GetType() == AssetType::UIStyle)
-        {
-            auto* style = static_cast<UIStyleAsset*>(asset.get());
-            if (style && style->IsLoaded() && !style->HasFailed())
-            {
-                auto cascade = style->GetCascadeHandles(*m_Assets);
-                if (cascade.empty())
-                    cascade.push_back(style->GetStylesheetHandle());
-                m_StyleBindings.back().attachedCascade = std::move(cascade);
-            }
-        }
-    }
+    // The import graph of a style is current while it has a target: each reload refreshes it.
+    const bool firstTarget = m_StyleBindings.TargetsOf(styleGuid).empty();
+    if (m_StyleBindings.Add(target, styleGuid, std::move(cascade)) && firstTarget)
+        RefreshStyleImportGraphFor(styleGuid);
 }
 
 void UIHotReload::RefreshStyleImportGraphFor(const GUID& styleGuid)
@@ -1102,166 +1065,158 @@ void UIHotReload::ApplyStyleReload(const GUID& styleGuid)
     if (!m_Owner || !m_Assets || styleGuid.IsNull())
         return;
 
-    // Find any relevant bindings for this style guid.
-    bool anyDirect = false;
-    for (const auto& b : m_StyleBindings)
-    {
-        if (b.styleGuid == styleGuid)
-        {
-            anyDirect = true;
-            break;
-        }
-    }
-
-    // Even if this style isn't directly bound, it may be imported by bound themes.
-    bool anyImporters = (m_StyleImportedBy.find(styleGuid) != m_StyleImportedBy.end());
-    if (!anyDirect && !anyImporters)
+    // A style without a target can still reach the tree as an import of one that has some.
+    if (m_StyleBindings.TargetsOf(styleGuid).empty() && !m_StyleImportedBy.contains(styleGuid))
     {
         // Defensive self-heal: dependency GUIDs may have changed (source rebind/remap)
-        // while this graph was built from older GUIDs. Refresh all bound style graphs
+        // while this graph was built from older GUIDs. Refresh all known style graphs
         // and retry importer lookup once before giving up.
-        for (const auto& b : m_StyleBindings)
-        {
-            if (b.styleGuid.IsNull())
-                continue;
-            RefreshStyleImportGraphFor(b.styleGuid);
-        }
-        anyImporters = (m_StyleImportedBy.find(styleGuid) != m_StyleImportedBy.end());
-        if (!anyImporters)
+        std::vector<GUID> importers;
+        importers.reserve(m_StyleImports.size());
+        for (const auto& [importer, imports] : m_StyleImports)
+            importers.push_back(importer);
+        for (const GUID& importer : importers)
+            RefreshStyleImportGraphFor(importer);
+        if (!m_StyleImportedBy.contains(styleGuid))
             return;
     }
 
-    // Gather transitive importers and mark all impacted bindings dirty so CSS is recomputed.
-    // With the @import segment model, we no longer need to reload importers on leaf changes.
-    std::unordered_set<GUID> visited;
-    visited.reserve(16);
-
-    std::vector<GUID> queue;
-    queue.reserve(8);
-    queue.push_back(styleGuid);
-    visited.insert(styleGuid);
-
+    // The style and its transitive importers.
+    std::unordered_set<GUID> affected{styleGuid};
+    std::vector<GUID> queue{styleGuid};
     while (!queue.empty())
     {
-        const GUID cur = queue.back();
+        const GUID current = queue.back();
         queue.pop_back();
-
-        auto itRev = m_StyleImportedBy.find(cur);
-        if (itRev == m_StyleImportedBy.end())
+        const auto importers = m_StyleImportedBy.find(current);
+        if (importers == m_StyleImportedBy.end())
             continue;
-
-        for (const GUID& importer : itRev->second)
-        {
-            if (!visited.insert(importer).second)
-                continue;
-            queue.push_back(importer);
-        }
+        for (const GUID& importer : importers->second)
+            if (affected.insert(importer).second)
+                queue.push_back(importer);
     }
 
     // The changed asset may have acquired new imports even when it is only
     // indirectly bound. Keep those edges so later nested edits reach its roots.
     RefreshStyleImportGraphFor(styleGuid);
-    // Rebuild once per attachment target. Different bindings can share an
-    // imported sheet, whose established position must survive every reload.
-    std::vector<UIElement*> targets;
-    bool includeGlobal = false;
-    for (const auto& binding : m_StyleBindings)
+
+    // Once for each target: different bindings of one can share an imported sheet, whose
+    // established position must survive every reload.
+    std::vector<uint64> targets;
+    for (const GUID& style : affected)
     {
-        if (visited.find(binding.styleGuid) == visited.end())
-            continue;
-        if (binding.mode == StyleBindMode::Global)
-        {
-            includeGlobal = true;
-            continue;
-        }
-        UIElement* target = binding.target.Get();
-        if (target && (!target->GetOwnerManager() || target->GetOwnerManager() == m_Owner) &&
-            std::find(targets.begin(), targets.end(), target) == targets.end())
-            targets.push_back(target);
+        const std::span<const uint64> users = m_StyleBindings.TargetsOf(style);
+        targets.insert(targets.end(), users.begin(), users.end());
     }
-    if (includeGlobal)
-        targets.push_back(nullptr);
+    std::ranges::sort(targets);
+    targets.erase(std::ranges::unique(targets).begin(), targets.end());
 
     bool changed = false;
-    for (UIElement* target : targets)
-    {
-        const auto& attached = target ? target->GetStylesheets() : m_Owner->GetStylesheets();
-        struct Adoption
-        {
-            StyleBinding* binding;
-            std::vector<StylesheetHandle> cascade;
-            size_t anchor;
-        };
-        std::vector<Adoption> adoptions;
-        std::vector<int> slotOwners(attached.size(), -1);
-        bool hasNewSnapshot = false;
-        for (auto& binding : m_StyleBindings)
-        {
-            if (target ? binding.mode != StyleBindMode::Subtree || binding.target.Get() != target
-                       : binding.mode != StyleBindMode::Global)
-                continue;
-            auto cascade = binding.attachedCascade;
-            auto asset = m_Assets->GetAsset(binding.styleGuid);
-            if (asset && asset->GetType() == AssetType::UIStyle && asset->IsLoaded() && !asset->HasFailed())
-            {
-                auto* style = static_cast<UIStyleAsset*>(asset.get());
-                cascade = style->GetCascadeHandles(*m_Assets);
-                if (cascade.empty())
-                    cascade.push_back(style->GetStylesheetHandle());
-            }
-            hasNewSnapshot |= cascade != binding.attachedCascade;
-            const int owner = static_cast<int>(adoptions.size());
-            size_t anchor = attached.size();
-            for (size_t i = 0; i < attached.size(); ++i)
-            {
-                if (slotOwners[i] == -1 &&
-                    std::find(binding.attachedCascade.begin(), binding.attachedCascade.end(), attached[i]) !=
-                        binding.attachedCascade.end())
-                {
-                    slotOwners[i] = owner;
-                    anchor = std::min(anchor, i);
-                }
-            }
-            adoptions.push_back({&binding, std::move(cascade), anchor});
-        }
-        if (!hasNewSnapshot)
-            continue;
-
-        std::vector<StylesheetHandle> replacement;
-        std::unordered_set<const Stylesheet*> seen;
-        const auto append = [&](const StylesheetHandle& sheet)
-        {
-            if (sheet && seen.insert(sheet.get()).second)
-                replacement.push_back(sheet);
-        };
-        for (size_t i = 0; i < attached.size(); ++i)
-        {
-            const int owner = slotOwners[i];
-            if (owner == -1)
-                append(attached[i]); // Preserve unrelated runtime overrides in place.
-            else if (adoptions[owner].anchor == i)
-                for (const auto& sheet : adoptions[owner].cascade)
-                    append(sheet);
-        }
-        for (const auto& adoption : adoptions)
-            if (adoption.anchor == attached.size())
-                for (const auto& sheet : adoption.cascade)
-                    append(sheet);
-
-        std::vector<const Stylesheet*> oldBlock;
-        oldBlock.reserve(attached.size());
-        for (const auto& sheet : attached)
-            oldBlock.push_back(sheet.get());
-        if (target)
-            target->ReplaceStylesheetBlock(oldBlock, replacement);
-        else
-            m_Owner->ReplaceGlobalStylesheetBlock(oldBlock, replacement);
-        for (auto& adoption : adoptions)
-            adoption.binding->attachedCascade = std::move(adoption.cascade);
-        changed = true;
-    }
+    for (const uint64 id : targets)
+        changed |= AdoptLoadedStylesOf(id);
     if (changed)
         m_Owner->NotifyStylesheetContentChanged();
+}
+
+void UIHotReload::AdoptLoadedStyles(UIElement* target)
+{
+    if (m_Owner && m_Assets && AdoptLoadedStylesOf(UI::StyleBindingIndex::IdOf(target)))
+        m_Owner->NotifyStylesheetContentChanged();
+}
+
+namespace
+{
+// The sheets that the loaded asset `styleGuid` gives a target now, its imports first. Empty when
+// the asset is not loaded.
+std::vector<StylesheetHandle> LoadedCascadeOf(AssetManager& assets, const GUID& styleGuid)
+{
+    const auto asset = assets.GetAsset(styleGuid);
+    if (!asset || asset->GetType() != AssetType::UIStyle || !asset->IsLoaded() || asset->HasFailed())
+        return {};
+    const auto& style = static_cast<const UIStyleAsset&>(*asset);
+    std::vector<StylesheetHandle> cascade = style.GetCascadeHandles(assets);
+    if (cascade.empty())
+        cascade.push_back(style.GetStylesheetHandle());
+    return cascade;
+}
+} // namespace
+
+bool UIHotReload::AdoptLoadedStylesOf(uint64 targetId)
+{
+    UI::StyleBindingIndex::Target* target = m_StyleBindings.Find(targetId);
+    if (!target)
+        return false;
+    // Skip an element that is destroyed, or that another manager owns now.
+    UIElement* element = target->Element.Get();
+    if (targetId != UI::StyleBindingIndex::kWholeTree &&
+        (!element || (element->GetOwnerManager() && element->GetOwnerManager() != m_Owner)))
+        return false;
+
+    const auto& attached = element ? element->GetStylesheets() : m_Owner->GetStylesheets();
+    struct Adoption
+    {
+        UI::StyleBindingIndex::Binding* Binding;
+        std::vector<StylesheetHandle> Cascade;
+        size_t Anchor;
+    };
+    std::vector<Adoption> adoptions;
+    adoptions.reserve(target->Bindings.size());
+    std::vector<int> slotOwners(attached.size(), -1);
+    bool hasNewSnapshot = false;
+    for (UI::StyleBindingIndex::Binding& binding : target->Bindings)
+    {
+        // A style that is not loaded keeps the sheets it gave.
+        std::vector<StylesheetHandle> cascade = LoadedCascadeOf(*m_Assets, binding.Style);
+        if (cascade.empty())
+            cascade = binding.Cascade;
+        hasNewSnapshot |= cascade != binding.Cascade;
+        const int owner = static_cast<int>(adoptions.size());
+        size_t anchor = attached.size();
+        for (size_t i = 0; i < attached.size(); ++i)
+        {
+            if (slotOwners[i] == -1 && std::ranges::find(binding.Cascade, attached[i]) != binding.Cascade.end())
+            {
+                slotOwners[i] = owner;
+                anchor = std::min(anchor, i);
+            }
+        }
+        adoptions.push_back({&binding, std::move(cascade), anchor});
+    }
+    if (!hasNewSnapshot)
+        return false;
+
+    std::vector<StylesheetHandle> replacement;
+    std::unordered_set<const Stylesheet*> seen;
+    const auto append = [&](const StylesheetHandle& sheet)
+    {
+        if (sheet && seen.insert(sheet.get()).second)
+            replacement.push_back(sheet);
+    };
+    for (size_t i = 0; i < attached.size(); ++i)
+    {
+        const int owner = slotOwners[i];
+        if (owner == -1)
+            append(attached[i]); // Preserve unrelated runtime overrides in place.
+        else if (adoptions[owner].Anchor == i)
+            for (const auto& sheet : adoptions[owner].Cascade)
+                append(sheet);
+    }
+    for (const auto& adoption : adoptions)
+        if (adoption.Anchor == attached.size())
+            for (const auto& sheet : adoption.Cascade)
+                append(sheet);
+
+    std::vector<const Stylesheet*> oldBlock;
+    oldBlock.reserve(attached.size());
+    for (const auto& sheet : attached)
+        oldBlock.push_back(sheet.get());
+    if (element)
+        element->ReplaceStylesheetBlock(oldBlock, replacement);
+    else
+        m_Owner->ReplaceGlobalStylesheetBlock(oldBlock, replacement);
+    for (Adoption& adoption : adoptions)
+        adoption.Binding->Cascade = std::move(adoption.Cascade);
+    return true;
 }
 
 } // namespace GameEngine

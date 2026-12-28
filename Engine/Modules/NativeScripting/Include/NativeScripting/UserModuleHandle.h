@@ -7,7 +7,7 @@
 // dlclose). Move-only. Engine-internal — NOT part of the user-facing ABI.
 //
 // C9 defines it; it is first used when C10 compiles and loads a user DLL and
-// resolves the four NativeScriptingABI exports. The native OS handle is held as an
+// resolves the NativeScriptingABI exports. The native OS handle is held as an
 // opaque void* so this header stays free of <windows.h>.
 
 #include "Types/Types.h"
@@ -49,20 +49,22 @@ public:
         return reinterpret_cast<Fn>(GetSymbol(name));
     }
 
-    // The mapped image's address range, {0, 0} when the module is not loaded (or
-    // when the platform cannot report a span). Everything the image owns —
-    // code, vtables, type_info, constant data — lies inside it, so it is the
-    // exact test for "does this pointer die when this module is unmapped".
-    //
-    // Read straight out of the mapped headers rather than through the loader:
-    // callers resolve addresses while a module is being mapped, which on Windows
-    // means running inside DLL_PROCESS_ATTACH, where taking the loader lock
-    // again is a deadlock waiting to happen.
+    // The mapped image's address range, from its first byte to the end of its last segment: the code and static data of
+    // the module lie inside. {0, 0} when the module is not loaded or, off Windows, does not export its mark.
+    // A caller can run inside DLL_PROCESS_ATTACH, so Windows reads the mapped headers and never asks the loader.
     std::uint64_t ImageBase() const;
     std::uint64_t ImageSize() const;
 
+    // True while the process holds the image of the file `path`, also after the last handle to it is gone: macOS never
+    // unmaps an image with a thread_local. A new handle to such a file gets the old image, whose static initializers do
+    // not run again.
+    static bool IsFileMapped(const std::filesystem::path& path);
+
     // Free the library now (also done by the destructor). IsValid() is false after.
     void Reset();
+
+    // Gives up the library and leaves its image in the process until the process ends. IsValid() is false after.
+    void LeaveMapped() { m_Handle = nullptr; }
 
 private:
     void* m_Handle = nullptr; // HMODULE (Windows) / dlopen handle (POSIX)

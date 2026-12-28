@@ -11,20 +11,30 @@ class World;
 namespace GameEngine::Ocean
 {
 
-// The world height of an ocean's calm surface: its entity's world placement (the WorldTransform when it
-// holds the pose, else the Transform), else the surface's authored SeaLevel for an ocean with no transform.
+// The world pose takes priority over the local pose. A surface with no transform uses its authored sea level.
+inline Mathematics::WorldPosition ResolveOceanOrigin(const Components::OceanSurface& ocean,
+                                                       const Components::Transform* transform,
+                                                       const Components::WorldTransform* worldTransform)
+{
+    if (worldTransform && worldTransform->HoldsPose(transform != nullptr))
+        return worldTransform->GetPosition();
+    if (transform)
+        return transform->GetPosition();
+    return {0.0, ocean.SeaLevel, 0.0};
+}
+
 inline float ResolveOceanSeaLevel(const Components::OceanSurface& ocean, const Components::Transform* transform,
                                   const Components::WorldTransform* worldTransform)
 {
-    if (worldTransform && worldTransform->HoldsPose(transform != nullptr))
-        return (worldTransform->GetPosition() - Mathematics::WorldPosition{}).y;
-    if (transform)
-        return (transform->GetPosition() - Mathematics::WorldPosition{}).y;
-    return ocean.SeaLevel;
+    return (ResolveOceanOrigin(ocean, transform, worldTransform) - Mathematics::WorldPosition{}).y;
 }
 
 /// True when the world has water: an OceanSurface, and no OceanRenderer or a switched-on one on an
 /// active entity. A renderer that is switched off or on an inactive entity turns the ocean off.
 bool HasOceanWater(ECS::World& world);
+
+/// The entity of the OceanSurface that is the sea of the world: of several, the one that the Hierarchy lists first.
+/// Invalid when the world has no water (HasOceanWater).
+ECS::EntityHandle FindSea(ECS::World& world);
 
 } // namespace GameEngine::Ocean

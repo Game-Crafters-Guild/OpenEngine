@@ -1,8 +1,8 @@
 #pragma once
 
 #include "AssetDatabase/IAssetStore.h"
+#include "FileSystem/FileFacts.h"
 #include "Types/FlatMap.h"
-#include "Types/FlatSet.h"
 #include "Types/Types.h"
 
 #include <chrono>
@@ -33,14 +33,27 @@ namespace GameEngine::AssetDatabase
 //     Folder ship rule clear: {"folder_rule":"Data/Dev","ship":""}
 //   A change to a folder ship rule makes the next save a snapshot.
 //
-// SaveToFile flushes the dirty-set as delta-append records when the file
+// SaveToFile flushes the unsaved changes as delta-append records when the file
 // is already v2 and the post-write append count is under the compaction
 // threshold. Otherwise it rewrites the whole file as a fresh v2 snapshot
-// (sorted by GUID, canonical key order). A save with nothing dirty leaves a v2
-// file that loaded without conflicts untouched: the file the store last read
-// or wrote or, under the cross-process lock, any file at the saved path (the
-// save re-reads it). LoadFromFile reads either v1 (pre-version-header) or v2
-// files transparently.
+// (sorted by GUID, canonical key order). A save with nothing to write leaves
+// the store's own v2 file untouched when it loaded without conflicts.
+// A row that comes back takes its removal line out of the file again, and a save
+// that only removes rows does not rewrite a v2 file that loaded without
+// conflicts. So a file that goes and comes back leaves the bytes as they were,
+// and version control sees no change.
+// LoadFromFile reads either v1 (pre-version-header) or v2 files transparently.
+// It fails for a file of a higher version, and a save of the store's own file
+// does not write over one. A store that writes its first file, or saves to
+// another path, does not look: ask IsFileOfNewerVersion before.
+//
+// The store's own file is the one that it last read or wrote. Another program
+// can change it: version control, a second editor, a tool. A save never writes
+// over rows that the store has not read: it joins the file first
+// (JoinFileChanges). A file with merge markers is read and never written. A
+// file with a line that is no row is neither read nor written until a person
+// corrects it. Only a last line without an end can come from a save that
+// stopped: a load drops it, and the next save writes the file whole.
 //
 // Record paths are canonical-relative to the store's mount root — never
 // absolute. UpsertAsset rejects absolute paths; LoadFromFile quarantines
@@ -64,12 +77,29 @@ class AssetStore_TextJsonl final : public IAssetStore
     explicit AssetStore_TextJsonl(JobSystem::WorkStealingThreadPool* parsePool);
     ~AssetStore_TextJsonl() override = default;
 
+    /// The version that a save writes into the format line, and the highest one that a load takes. An engine in use
+    /// knows a newer file by this line alone, so a later version keeps the names in it and a whole number. When it goes
+    /// up, the first save must write an older file whole, because an added row leaves the format line as it is.
+    static constexpr int kFormatVersion = 2;
+    /// True for a store file that a newer version of the engine wrote. Reads the whole file: a merge can leave the
+    /// format line of the newer version below other lines.
+    static bool IsFileOfNewerVersion(const std::filesystem::path& filePath);
+    /// Says that a newer version of the engine wrote the file, and what to do.
+    static std::string DescribeNewerVersion(const std::filesystem::path& filePath);
+
     bool LoadFromFile(const std::filesystem::path& filePath, std::string* outError) override;
     // The wait default repeats the interface's deliberately: a caller holding
     // this type concretely would not see the base declaration's, and the two
     // must never disagree.
     bool SaveToFile(const std::filesystem::path& filePath, std::string* outError,
-                    StoreSaveWait wait = StoreSaveWait::NonBlocking) const override;
+                    StoreSaveWait wait = StoreSaveWait::NonBlocking) override;
+
+    bool IsFileChanged(const std::filesystem::path& filePath) override;
+    StoreFileLook JoinFileChanges(const std::filesystem::path& filePath) override;
+    StoreFileChanges TakeFileChanges() override;
+    bool WriteUnsavedChanges(const std::filesystem::path& filePath, std::string* outError) const override;
+    bool ReadUnsavedChanges(const std::filesystem::path& filePath, std::string* outError) override;
+    uint64 GetUnsavedRevision() const override;
 
     /// Serialize every write of this store against other PROCESSES on an
     /// advisory lock at @p lockFile, for a store file more than one process can
@@ -83,12 +113,9 @@ class AssetStore_TextJsonl final : public IAssetStore
     /// peer out. Either way nothing is drained before the lock is held, so a
     /// refused save keeps its deltas.
     ///
-    /// Holding it, every write becomes a read-merge-write: SaveToFile re-reads
-    /// the file and replays this process's dirty deltas over it, so a compaction
-    /// publishes the merge rather than the view this process has held since
-    /// mount. Without that the first compaction past kCompactionMaxAge rewrites
-    /// away every row another process committed in the meantime. Rows this
-    /// process did not touch stay the file's; the ones it did are its own.
+    /// Holding it, the join and the write of a save are one step for the other
+    /// processes, so no row that a peer commits between the two is lost. A
+    /// damaged file is refused, not rewritten: a peer can still repair it.
     ///
     /// Set once at setup, before the store is handed to anything that can write
     /// it: it is read unsynchronized on every save.
@@ -96,6 +123,8 @@ class AssetStore_TextJsonl final : public IAssetStore
 
     bool UpsertAsset(const AssetRecord& record, std::string* outError) override;
     bool RemoveAsset(const GUID& guid, std::string* outError) override;
+    std::optional<GUID> RestoreRemovedAsset(const std::string& canonicalPath) override;
+    std::optional<AssetRecord> TakeAsset(const GUID& guid) override;
     bool MarkMissing(const GUID& guid, bool missing, std::string* outError) override;
     StoreMergeResult MergeObservation(const AssetObservation& observation,
                                       AssetRecord& outMerged,
@@ -121,6 +150,10 @@ class AssetStore_TextJsonl final : public IAssetStore
     void ClearFolderShipRule(const std::string& folder) override;
     std::vector<FolderShipRuleRecord> ListFolderShipRules() const override;
     std::vector<std::string> ListUnreadableFolderShipRules() const override;
+
+    std::string GetContentVersion() const override;
+    bool SetContentVersion(const std::string& version) override;
+    void RewriteFileOnNextSave() override;
 
     // Conflict / diagnostics
     std::vector<std::string> GetLoadConflicts() const override;
@@ -159,6 +192,97 @@ class AssetStore_TextJsonl final : public IAssetStore
     // slipping between the two.
     StoreMergeResult CommitRecordLocked(const AssetRecord& record, std::string* outError);
 
+    // The changes of this store that its file does not hold: the row, redirect or rule as the file has it, taken
+    // before the first change. An empty value: the file has none.
+    struct UnsavedChanges
+    {
+        FastHashMap<GUID, std::optional<AssetRecord>> Assets;
+        FastHashMap<GUID, std::optional<GUID>> Redirects; // by redirect_from guid
+        FlatMap<std::string, std::optional<FolderShipRuleRecord>> FolderShipRules; // by folded folder
+        std::optional<std::string> ContentVersion;
+
+        bool Empty() const
+        {
+            return Assets.empty() && Redirects.empty() && FolderShipRules.Empty() && !ContentVersion;
+        }
+        size_t Count() const { return Assets.size() + Redirects.size() + FolderShipRules.Size(); }
+    };
+    // The unsaved changes that one save writes (see the .cpp).
+    class DrainedChanges;
+
+    // The file that this store last read or wrote, and how it was then.
+    struct SeenFile
+    {
+        std::filesystem::path Path;                 // empty: no file read or written yet
+        std::optional<FileSystem::FileFacts> Facts; // empty: the file did not exist
+        StoreFileState State = StoreFileState::Read;
+        // 2: a save can append. 1: a file without a header. 0: no usable file, so the next save writes it whole.
+        int FormatVersion = 0;
+        // The file has a byte order mark, or lines that are no rows or that a version-1 load did not take. The next save
+        // writes it whole.
+        bool HasLoadConflicts = false;
+        // The first line that is no row, as StoreFileLook::BrokenLine. Empty: each line is right.
+        std::string BrokenLine;
+        // The file does not end with a line end, so an append writes one first.
+        bool LacksLastLineEnd = false;
+        // The file is known to be another one than the facts say.
+        bool IsReplaced = false;
+        // Set while equal facts prove nothing: the disk has a clock of whole seconds, so two files of one second have
+        // the same time. The Fnv1a64 of the text, compared at NextContentCompare and for the last time after
+        // CompareContentUntil.
+        std::optional<uint64> ContentHash;
+        std::chrono::steady_clock::time_point NextContentCompare{};
+        std::chrono::steady_clock::time_point CompareContentUntil{};
+    };
+    enum class ContentCompare : uint8
+    {
+        AtInterval,
+        Now,
+    };
+
+    // Leaves the store as it is before its first load. Requires m_Mutex.
+    void ResetLocked();
+    // Requires m_FileMutex.
+    bool LoadFromFileUnlocked(const std::filesystem::path& filePath, std::string* outError);
+    // Requires m_FileMutex.
+    StoreFileLook JoinFileChangesUnlocked(const std::filesystem::path& filePath, ContentCompare compare);
+    // Applies the unsaved changes of this store to `file`, a store that holds the rows of a file. Requires m_Mutex of
+    // this store and takes that of `file` for each change. `winner` gives a value that changed on both sides.
+    enum class Winner
+    {
+        Own,
+        File
+    };
+    void ReplayUnsavedChangesOnto(AssetStore_TextJsonl& file, Winner winner) const;
+    // Takes the rows of `file` in place of the own ones and records what changed. Requires m_Mutex.
+    void TakeRowsLocked(AssetStore_TextJsonl& file);
+    bool IsOwnFile(const std::filesystem::path& filePath) const;
+    // How the own file was when the store last read or wrote it. Requires m_Mutex.
+    StoreFileLook SeenLookLocked(bool isChanged) const;
+    // True when the own file is not the seen one.
+    bool LookForChange(const std::filesystem::path& filePath, ContentCompare compare);
+    static bool HasCoarseTime(const SeenFile& seen);
+    static void KeepContentHashOnCoarseClock(SeenFile& seen, std::string_view text);
+    // The file is the seen one after a write that left it `writtenSize` bytes long. Requires m_Mutex.
+    void SetSeenFileAfterWriteLocked(const std::filesystem::path& filePath, int64_t writtenSize);
+
+    // Removes the row and returns it. Requires m_Mutex.
+    std::optional<AssetRecord> TakeAssetLocked(const GUID& guid);
+
+    // Keep the saved form before the first change. Called before each change. Require m_Mutex.
+    void KeepSavedAssetLocked(const GUID& guid);
+    void KeepSavedRedirectLocked(const GUID& from);
+    void DropFromRedirectIndexLocked(const GUID& from);
+    void KeepSavedFolderShipRuleLocked(const std::string& key);
+    // For a file that does not say what each row is, for example with a broken line: the rows that `changes` were made
+    // against stand in for the ones of the file. A row that has an unsaved change here stays. Requires m_Mutex.
+    void TakeSavedFormsLocked(const UnsavedChanges& changes);
+    // Drops each unsaved change whose row is again as the file has it. Requires m_Mutex.
+    void ForgetUndoneChangesLocked();
+
+    // Held during a load, a join and a save, so the file and the seen facts change together. Taken before m_Mutex.
+    mutable std::mutex m_FileMutex;
+
     // Mutable for thread-safe const queries with a shared mutex would be ideal, but
     // we keep it simple for now: AssetRegistry is the high-level concurrency boundary.
     mutable std::mutex m_Mutex;
@@ -168,65 +292,55 @@ class AssetStore_TextJsonl final : public IAssetStore
     // Keyed by AssetPaths::FoldStorePathKey(record.path), not by the stored
     // spelling — see the class comment.
     FastHashMap<std::string, GUID> m_PathToGuid;
+    // What RestoreRemovedAsset puts back: the last removed row of each GUID, and the last removed GUID of each folded
+    // path. A row that was removed at another path since then is not the one of this path.
+    FastHashMap<GUID, AssetRecord> m_RemovedRows;
+    FastHashMap<std::string, GUID> m_RemovedPathToGuid;
     FastHashMap<GUID, GUID> m_Redirects;
-    // The reverse of m_Redirects (target -> the GUIDs redirected straight to it). Rebuilt on the
-    // first VisitRedirectSourcesTo after any redirect change, so a project whose redirects do not
-    // change pays the O(redirects) build once. Guarded by m_Mutex like m_Redirects.
+    // The reverse of m_Redirects (target -> the GUIDs redirected straight to it). The first VisitRedirectSourcesTo
+    // after the table was read builds it. After that AddRedirect and RemoveRedirect keep it in step: a folder that
+    // moves adds one redirect for each file and asks after each. Guarded by m_Mutex like m_Redirects.
     mutable FastHashMap<GUID, std::vector<GUID>> m_RedirectSourcesByTarget;
     mutable bool m_RedirectIndexStale = true;
+    bool m_RewritesFileOnNextSave = false; // guarded by m_Mutex
     // Keyed by AssetPaths::FoldStorePathKey of the folder.
     FlatMap<std::string, FolderShipRuleRecord> m_FolderShipRules;
-    // The folded keys of the rules changed since the last snapshot. Only a snapshot clears them.
-    mutable FlatSet<std::string> m_DirtyFolderShipRules;
     // Lines that name a folder ship rule but hold no valid one. Every snapshot writes them back and
     // keeps the list of the file it wrote. Guarded by m_Mutex.
-    mutable std::vector<std::string> m_UnreadableFolderShipRules;
+    std::vector<std::string> m_UnreadableFolderShipRules;
+    std::string m_ContentVersion; // guarded by m_Mutex
 
     std::vector<std::string> m_LoadConflicts;
     std::vector<AssetRecord> m_LoadQuarantined;
     std::vector<AssetRecord> m_DisplacedRecords;
 
-    // Dirty-set tracking for delta-append flushes (Phase 3.5).
-    //
-    // Each mutating op (UpsertAsset, RemoveAsset, MarkMissing, SetKeyValue,
-    // AddRedirect, RemoveRedirect) adds the touched GUID to one of these
-    // sets. SaveToFile drains them: for each dirty asset GUID it emits
-    // either an upsert record (if still in m_Assets) or a delete record
-    // (if absent), and likewise for redirects. Once drained, the file
-    // record count grows by len(deltas). The drain is held by a scope object
-    // (DrainedDirtySets in the .cpp) that merges the GUIDs back on every exit
-    // but a successful write, a throw included, so the next save still writes
-    // them.
-    //
-    // The sets are protected by m_Mutex; mutated under the same lock that
-    // guards the in-memory maps.
-    mutable FastHashSet<GUID> m_DirtyAssets;
-    mutable FastHashSet<GUID> m_DirtyRedirects; // by redirect_from guid
+    // Each mutating op keeps the saved form of what it changes here. SaveToFile
+    // drains it: for each asset it emits either an upsert record (if still in
+    // m_Assets) or a delete record (if absent), and likewise for redirects. The
+    // drain is held by a scope object (DrainedChanges in the .cpp) that puts the
+    // changes back on every exit but a successful write, a throw included, so the
+    // next save still writes them. Guarded by m_Mutex.
+    UnsavedChanges m_Unsaved;
+    // The rows whose removal line this store wrote, each as the file has it before that line. A save that writes a row
+    // or a redirect forgets them: a later line can depend on the removal. Guarded by m_Mutex.
+    FastHashMap<GUID, AssetRecord> m_WrittenRemovals;
+    uint64 m_UnsavedRevision = 0; // see GetUnsavedRevision; guarded by m_Mutex
+    // What the joins changed since the last TakeFileChanges. Guarded by m_Mutex.
+    StoreFileChanges m_FileChanges;
+    SeenFile m_SeenFile; // guarded by m_Mutex
+    // The last line of the file that LoadFromFile read, when it has no end and is no row.
+    std::string m_CutLastLine;
 
-    // Snapshot-or-append decision: the in-memory format version of the
-    // last file we read or wrote. v1 (pre-header) means we must compact on
-    // the next SaveToFile (to upgrade the on-disk file to v2). v2 means we
-    // can append.
-    mutable int m_LastWrittenFormatVersion = 0; // 0 = "no file written/read yet"
-    // The file that version describes. A save with nothing dirty skips only
-    // this file, the one known to hold every row the store has. Guarded by
-    // m_Mutex.
-    mutable std::filesystem::path m_LastReadOrWrittenFile;
-    // That file loaded with conflicts (m_LoadConflicts; in a v2 file, lines
-    // that do not parse, such as git conflict markers). Only a rewrite removes
-    // them, so a save with nothing dirty still writes it whole. Cleared when a
-    // snapshot is published. Guarded by m_Mutex.
-    mutable bool m_LastReadFileHasLoadConflicts = false;
-
-    // Compaction triggers — when either fires, the next SaveToFile rewrites
-    // the file as a fresh sorted snapshot instead of appending. Keeps the
-    // on-disk file from growing unbounded between compactions, and restores
-    // the canonical GUID-sorted ordering for VCS-friendly diffs.
+    // Compaction triggers — when either fires, the next SaveToFile that writes
+    // a row or a redirect rewrites the file as a fresh sorted snapshot instead
+    // of appending. Keeps the on-disk file from growing unbounded between
+    // compactions, and restores the canonical GUID-sorted ordering for
+    // VCS-friendly diffs.
     static constexpr size_t kCompactionThreshold = 1000;
     static constexpr std::chrono::seconds kCompactionMaxAge{300}; // 5 minutes
 
-    mutable size_t m_AppendsSinceCompaction = 0;
-    mutable std::chrono::steady_clock::time_point m_LastCompactionTime{};
+    size_t m_AppendsSinceCompaction = 0;
+    std::chrono::steady_clock::time_point m_LastCompactionTime{};
 
   public:
     // Test seam: lets tests reduce kCompactionThreshold to a small value so
@@ -248,9 +362,9 @@ class AssetStore_TextJsonl final : public IAssetStore
     JobSystem::WorkStealingThreadPool* m_ParsePool = nullptr;
     std::filesystem::path m_CrossProcessWriteLockFile;
     // When set, overrides kCompactionThreshold for this store instance only.
-    mutable std::optional<size_t> m_CompactionThresholdOverride;
+    std::optional<size_t> m_CompactionThresholdOverride;
     // When set, overrides kCompactionMaxAge for this store instance only.
-    mutable std::optional<std::chrono::steady_clock::duration> m_CompactionMaxAgeOverride;
+    std::optional<std::chrono::steady_clock::duration> m_CompactionMaxAgeOverride;
 };
 
 } // namespace GameEngine::AssetDatabase

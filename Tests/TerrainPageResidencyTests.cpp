@@ -59,7 +59,7 @@ PageLevelView NoteView()
     return MakePageLevelView(900, std::numbers::pi_v<float32> / 3.0f, 11.0f);
 }
 
-// The user's 60 x 15 km terrain at 0.25 m, ground between 171.6 and 304.3 m.
+// The 60 x 15 km terrain at 0.25 m, ground between 171.6 and 304.3 m.
 PageRequestTerrain UserTerrain()
 {
     PageRequestTerrain terrain;
@@ -85,7 +85,7 @@ PageLevelView SurfaceView()
     return view;
 }
 
-// The pages `area` requests for `camera` on the user's terrain at the surface's level rule.
+// The pages `area` requests for `camera` on the 60 x 15 km terrain at the surface's level rule.
 std::set<std::tuple<uint32, uint32, uint32>> SurfaceRequests(PageRequestArea area, const PageRequestCamera& camera)
 {
     PageRequester requester;
@@ -251,7 +251,7 @@ TEST(PageLevelRule, TheWedgeRefinesInTheViewAndAtTheFootOnly)
     }
 }
 
-// Random views on the user's terrain, some with two cameras, wide fields past a quarter turn, views
+// Random views on the 60 x 15 km terrain, some with two cameras, wide fields past a quarter turn, views
 // straight down and views from off the terrain: the wedge requests the bearing model's pages.
 TEST(PageLevelRule, TheWedgeRequestsTheBearingModelsPagesOnRandomViews)
 {
@@ -388,7 +388,7 @@ TEST(PageLevelRule, TheFarFieldIsRequestedByTheLevelRuleBelowThePinnedFloor)
     EXPECT_GT(checked, 10000u);
 }
 
-// The owner's card 93, option B: a small pyramid is pinned whole, the cap a quarter of the
+// A small pyramid is pinned whole, the cap a quarter of the
 // profile's height cache. A 1 km terrain at 1, 2 and 4 samples per meter has 85, 341 and 1,365 pages.
 TEST(PageLevelRule, ASmallPyramidIsPinnedWholeWithinAQuarterOfTheCache)
 {
@@ -526,7 +526,7 @@ TEST(PageLevelRule, AMoveThatKeepsThe32BitCornerIsANewPagePlacement)
 namespace
 {
 
-// The disc's wants of the user's terrain with its corner at (corner, corner), a 32-bit value, for an
+// The disc's wants of the 60 x 15 km terrain with its corner at (corner, corner), a 32-bit value, for an
 // eye (30,000.012, 289, 7,500.012) m from the corner. 300 km out the eye rounded to 32 bits is 12 mm off
 // on X and on Z.
 std::vector<PageStreaming::PageWant> DiscWantsFromCorner(float64 corner)
@@ -1062,6 +1062,7 @@ float CBT_PageCacheBilinear(float texelX, float texelZ)
     return SampleGridBilinearTexel(s_Bound.Texels, s_Bound.Dim, s_Bound.Dim, texelX, texelZ);
 }
 
+#include "PageTableEntryExtracted.h"
 #include "PageResolveExtracted.h"
 
 float32 Sample(const PagedField& field, float32 u, float32 v, float32 level)
@@ -1106,24 +1107,6 @@ static_assert(PageResolveGlsl::CBT_PAGE_BLOCK_APRON == PageStreaming::kPageBlock
 static_assert(PageResolveGlsl::CBT_PAGE_BLOCK_STRIDE ==
               PageStreaming::kPageOwnedSamples + 2u * PageStreaming::kPageBlockTexels);
 static_assert(CBTTerrain::kCBTPageMaxLevels == PageStreaming::kPageStoreMaxLevels);
-
-TEST(PagedHeightResolve, TheGlslReadsTheSlotOfAnEntryAtEachFieldsExtremes)
-{
-    // cbt_page.glsl reads an entry this way: kNoPage first, then the slot bits.
-    struct EntryFields
-    {
-        uint32 Slot;
-        uint32 Level;
-    };
-    constexpr std::array<EntryFields, 5> kEntries{
-        {{0u, 0u}, {0x00FFFFFFu, 0u}, {0u, 254u}, {0x00FFFFFFu, 254u}, {0x00ABCDEFu, 7u}}};
-    for (const EntryFields& entry : kEntries)
-    {
-        const uint32 packed = PageStreaming::PackPageEntry(entry.Slot, entry.Level);
-        EXPECT_NE(packed, PageResolveGlsl::CBT_PAGE_NO_PAGE) << "slot " << entry.Slot << ", level " << entry.Level;
-        EXPECT_EQ(packed & PageResolveGlsl::CBT_PAGE_SLOT_MASK, entry.Slot);
-    }
-}
 
 TEST(PagedHeightResolve, TheGlslResolveIsTheMirrorBitForBit)
 {
@@ -2018,4 +2001,29 @@ TEST(PageLevelRule, TheSurfaceRequestAtTheDemEyePoseIsTheNeededPagesInTheWedgeWi
     disc.Build(std::span(&camera, 1), view, discWants);
     EXPECT_LT(float64(wants.size()), 0.75 * float64(discWants.size()))
         << "the wedge requests " << wants.size() << " of the disc's " << discWants.size();
+}
+
+// Pin the shared 32-bit page-table entry GLSL include (Includes/page_table_entry.glsl)
+// bit-for-bit against PageStreaming/PageTableEntry.h.
+TEST(PagedHeightResolve, SharedGlslPageTableEntryMatchesPageStreamingHeader)
+{
+    static_assert(PageResolveGlsl::GE_PAGE_NO_PAGE == PageStreaming::kNoPage);
+    static_assert(PageResolveGlsl::GE_PAGE_SLOT_MASK == PageStreaming::kPageSlotMask);
+
+    EXPECT_FALSE(PageResolveGlsl::GE_PageEntryIsResident(PageStreaming::kNoPage));
+    EXPECT_FALSE(PageResolveGlsl::GE_PageEntryIsResident(PageResolveGlsl::GE_PAGE_NO_PAGE));
+
+    constexpr uint32 kTestSlots[] = {
+        0u, 1u, 63u, 2048u, 4095u, 0x00123456u, 0x00ABCDEFu, PageStreaming::kPageSlotMask};
+    constexpr uint32 kTestLevels[] = {0u, 1u, 5u, 7u, 15u, 31u, 254u};
+    for (uint32 slot : kTestSlots)
+    {
+        for (uint32 level : kTestLevels)
+        {
+            const uint32 packed = PageStreaming::PackPageEntry(slot, level);
+            EXPECT_TRUE(PageResolveGlsl::GE_PageEntryIsResident(packed)) << "slot=" << slot << " level=" << level;
+            EXPECT_EQ(PageResolveGlsl::GE_PageEntrySlot(packed), PageStreaming::PageEntrySlot(packed))
+                << "slot=" << slot << " level=" << level;
+        }
+    }
 }

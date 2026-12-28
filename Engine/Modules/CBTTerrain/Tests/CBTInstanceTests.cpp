@@ -58,8 +58,7 @@ uint32_t RunUpdate(IDevice& device, CBTInstance& instance, const CBTClassifyDesc
 // The sum-tree root = live-bisector occupancy popcount (heap node 0).
 uint32_t ReadSumTreeRoot(CBTInstance& instance)
 {
-    const uint32_t rootWord = CBTSumTreeHeapBase(kDefaultBisectorPoolSize);
-    const auto words = instance.DebugReadWords(CBTBinding::SumTree, 1u, rootWord);
+    const auto words = instance.DebugReadWords(CBTBinding::SumTree, 1u);
     return words.front();
 }
 
@@ -106,6 +105,35 @@ class CBTInstanceTest : public ::testing::Test
     std::unique_ptr<IDevice> m_Device;
     CBTKernelSet m_KernelSet;
 };
+
+TEST_F(CBTInstanceTest, UpdateBarriersFollowVisibleStreamGrowth)
+{
+    CBTInstance instance;
+    ASSERT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
+    CBTResources& resources = instance.GetResources();
+    const auto& barriers = resources.GetDataBarriers();
+    const auto* storage = barriers.data();
+    for (uint32_t views : {1u, 2u, 2u, kCBTMaxCullViews})
+    {
+        SCOPED_TRACE(views);
+        ASSERT_TRUE(resources.ProvisionCullViewStreams(views));
+        ASSERT_EQ(resources.GetCullViewStreams(), views);
+        ASSERT_EQ(barriers.size(), kCBTBindingCount - 1u);
+        EXPECT_EQ(barriers.data(), storage);
+        for (uint32_t i = 0; i < kCBTBindingCount; ++i)
+        {
+            const auto binding = static_cast<CBTBinding>(i);
+            const BufferHandle handle = resources.GetBuffer(binding);
+            const auto matches = std::count_if(barriers.begin(), barriers.end(), [handle](const ResourceBarrier& b) {
+                return b.type == ResourceBarrier::Buffer && b.bufferHandle == handle &&
+                       b.stateBefore == ResourceState::UnorderedAccess && b.stateAfter == ResourceState::UnorderedAccess;
+            });
+            EXPECT_EQ(matches, binding == CBTBinding::IndirectDispatch ? 0 : 1) << "binding " << i;
+        }
+    }
+    instance.Shutdown();
+    EXPECT_TRUE(barriers.empty());
+}
 
 // The same fixture on a device without descriptor buffers, so that every descriptor write is
 // vkUpdateDescriptorSets. The validation layer counts its errors instead of aborting at the first one.
@@ -957,18 +985,19 @@ TEST_F(CBTInstanceTest, GatedVertexEvalUsesCompactModifiedStream)
     EXPECT_EQ(instance.ReadVertexEvalCount(), 1) << "only the compact dirty entry should run";
 }
 
-// The three reduce kernels, recorded as CBTInstance::RecordReduce records them, over the bitfield
+// The two reduce kernels, recorded as CBTInstance::RecordReduce records them, over the bitfield
 // as it stands. The per-binding barrier between dispatches is the instance's data barrier.
 void DispatchReduce(IDevice& device, CBTKernelSet& kernels, CBTInstance& instance)
 {
     const BufferHandle sumTree = instance.GetResources().GetBuffer(CBTBinding::SumTree);
     const BufferHandle bitfield = instance.GetResources().GetBuffer(CBTBinding::Bitfield);
-    const std::array<ResourceBarrier, 2> barriers = {
+    const auto dispatch = instance.GetResources().GetBuffer(CBTBinding::IndirectDispatch);
+    const std::array<ResourceBarrier, 3> barriers = {
+        ResourceBarrier::CreateBufferBarrier(dispatch, ResourceState::UnorderedAccess, ResourceState::UnorderedAccess),
         ResourceBarrier::CreateBufferBarrier(sumTree, ResourceState::UnorderedAccess, ResourceState::UnorderedAccess),
         ResourceBarrier::CreateBufferBarrier(bitfield, ResourceState::UnorderedAccess, ResourceState::UnorderedAccess)};
     const CBTPushConstants pc = DefaultPlanarPush();
-    const std::array<std::pair<CBTKernel, uint32_t>, 3> passes = {{
-        {CBTKernel::ReducePrePass, CBTLeafPackedWords(kDefaultBisectorPoolSize) / kComputeWorkgroupSize},
+    const std::array<std::pair<CBTKernel, uint32_t>, 2> passes = {{
         {CBTKernel::ReduceFirstPass, CBTLeafNodeCount(kDefaultBisectorPoolSize) / kComputeWorkgroupSize},
         {CBTKernel::ReduceSecondPass, 1u},
     }};
@@ -989,6 +1018,37 @@ void DispatchReduce(IDevice& device, CBTKernelSet& kernels, CBTInstance& instanc
     std::vector<CommandList*> lists{cl.get()};
     device.ExecuteCommandLists(lists);
     device.WaitForIdle();
+}
+
+// The compact stream must reach a high slot even when almost the whole pool below it is empty.
+// The highest occupied bottom node in shared memory bounds the scan in blocks of 1,024 slots.
+TEST_F(CBTInstanceTest, ReductionBoundsIndexationByTheLastOccupiedBlock)
+{
+    CBTInstance instance;
+    ASSERT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
+    ASSERT_TRUE(instance.InitializeRoots());
+    const auto bits = instance.GetResources().GetBuffer(CBTBinding::Bitfield);
+    constexpr uint32_t block = kDefaultBisectorPoolSize >> kSumTreeSharedDepth;
+    auto check = [&](uint32_t slots)
+    {
+        DispatchReduce(*m_Device, m_KernelSet, instance);
+        const auto args = instance.DebugReadWords(CBTBinding::IndirectDispatch, 3u);
+        ASSERT_EQ(args.size(), 3u);
+        EXPECT_EQ(args[0], slots / kComputeWorkgroupSize);
+        EXPECT_EQ(args[1], 1u);
+        EXPECT_EQ(args[2], 1u);
+    };
+
+    check(block); // only the roots
+    PoisonWord(*m_Device, bits, block / 32u, 1u);
+    check(2u * block);
+    PoisonWord(*m_Device, bits, kDefaultBitfieldWords - 1u, 0x80000000u);
+    check(kDefaultBisectorPoolSize);
+    PoisonWord(*m_Device, bits, kDefaultBitfieldWords - 1u, 0u);
+    check(2u * block);
+    // Simulate a broken reduction reporting no occupancy while the roots still have live HeapIDs.
+    PoisonWord(*m_Device, bits, 0u, 0u, kDefaultBitfieldWords);
+    check(kDefaultBisectorPoolSize);
 }
 
 // The reduce rebuilds every node of the sum tree from the occupancy bitfield: each leaf is its
@@ -1036,8 +1096,7 @@ TEST_F(CBTInstanceTest, ReduceSumsTheBitfieldAtEveryNode)
     for (uint32_t node = CBTLeafLevelOffset(kDefaultBisectorPoolSize); node-- > 0u;)
         expected[node] = expected[2u * node + 1u] + expected[2u * node + 2u];
 
-    const auto heap = instance.DebugReadWords(CBTBinding::SumTree, CBTSumTreeNodeCount(kDefaultBisectorPoolSize),
-                                              CBTSumTreeHeapBase(kDefaultBisectorPoolSize));
+    const auto heap = instance.DebugReadWords(CBTBinding::SumTree, CBTSumTreeNodeCount(kDefaultBisectorPoolSize));
     ASSERT_EQ(heap.size(), expected.size());
     uint32_t wrong = 0u;
     for (uint32_t node = 0u; node < expected.size(); ++node)
@@ -1082,8 +1141,7 @@ TEST_F(CBTInstanceTest, ResetClampsCorruptSumTreeRootDispatch)
     ASSERT_TRUE(instance.InitializeRoots());
 
     // Corrupt the sum-tree root (heap node 0) to the worst representable live count.
-    PoisonWord(*m_Device, instance.GetResources().GetBuffer(CBTBinding::SumTree),
-               CBTSumTreeHeapBase(kDefaultBisectorPoolSize), 0xFFFFFFFFu);
+    PoisonWord(*m_Device, instance.GetResources().GetBuffer(CBTBinding::SumTree), 0u, 0xFFFFFFFFu);
 
     DispatchSingleKernel(*m_Device, m_KernelSet, instance, CBTKernel::Reset,
                          DefaultPlanarPush());

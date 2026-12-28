@@ -5,6 +5,9 @@
 #include "Terrain/TerrainBrush/TerrainBrushBar.h"
 #include "Terrain/TerrainBrush/TerrainBrushSettings.h"
 
+#include "Platform/KeyStroke.h"
+#include "SettingsPanelStub.h"
+
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Dropdown.h"
 #include "UI/Controls/FloatField.h"
@@ -25,6 +28,7 @@ namespace
 {
 using namespace GameEngine;
 using GameEngine::Editor::TerrainBrushBar;
+using GameEngine::Editor::TestStubs::ScopedKeyName;
 using GameEngine::Editor::SceneTools::TerrainBrushMode;
 using GameEngine::Editor::SceneTools::TerrainBrushSettings;
 using GameEngine::Editor::SceneTools::TerrainStrokeSurface;
@@ -109,6 +113,30 @@ std::string RowText(const UIElement& row)
 std::string TooltipOf(TerrainBrushBar& bar, std::string_view id)
 {
     return Find<Button>(bar, id).GetTooltip();
+}
+
+// The key that a US keyboard prints ] on prints + on a German one.
+TEST(TerrainBrushBar, AKeyHasTheNameThatTheKeyboardPrints)
+{
+    const ScopedKeyName german(TerrainBrushSettings::kLargerKey, "+");
+    TerrainBrushBar bar;
+    EXPECT_EQ(TooltipOf(bar, "terrain-brush-larger"), "Larger radius. Key: +");
+}
+
+// The - key of a US keyboard prints another sign on a German one.
+TEST(TerrainBrushBar, ItsKeysFollowAChangeOfTheKeyboardLayout)
+{
+    TerrainBrushBar bar;
+    TerrainBrushSettings settings;
+    bar.Bind(&settings);
+    bar.Refresh(kHandZone, {}, "", "");
+    ASSERT_EQ(TooltipOf(bar, "terrain-brush-weaker"), "Weaker. Key: -");
+
+    const ScopedKeyName german(TerrainBrushSettings::kWeakerKey, "\xC3\x9F");
+    Platform::KeyboardLayoutChanged().Invoke();
+    bar.Refresh(kHandZone, {}, "", "");
+    EXPECT_EQ(TooltipOf(bar, "terrain-brush-weaker"), "Weaker. Key: \xC3\x9F");
+    EXPECT_NE(Find<Label>(bar, "terrain-brush-state").GetTooltip().find("\xC3\x9F"), std::string::npos);
 }
 
 TEST(TerrainBrushBar, EachModeShowsItsControlsWithTheirKeys)
@@ -224,6 +252,29 @@ TEST(TerrainBrushBar, OnAPlanetTheBarNamesThePlanetDisablesPaintAndTheTargetList
     EXPECT_TRUE(material.IsEnabled());
 }
 
+TEST(TerrainBrushBar, OnASubsceneThatKeepsNoStrokeTheBarSaysThatNothingIsPaintedAndWhy)
+{
+    TerrainBrushBar bar;
+    TerrainBrushSettings settings;
+    bar.Bind(&settings);
+    bar.Refresh(kHandZone, {}, "", "");
+    ASSERT_EQ(HeaderOf(bar), "Auto: new Hand Sculpt");
+    const uint64_t version = bar.GetContentVersion();
+
+    bar.Refresh(TerrainStrokeSurface::Subscene, {}, "", "");
+    EXPECT_EQ(HeaderOf(bar), "Nothing here") << "the bar names a modifier that a press does not make";
+    EXPECT_EQ(TargetList(bar).GetTooltip(),
+              "Into: nothing. This terrain is part of another scene, and a save of the open scene does not keep a "
+              "stroke here. Press the ground to see which scene to open.");
+    // Another modifier of the subscene can take the stroke, so the list stays open to a pick.
+    EXPECT_TRUE(TargetList(bar).IsEnabled());
+    EXPECT_TRUE(Find<Button>(bar, "terrain-brush-paint").IsEnabled());
+
+    bar.Refresh(kHandZone, {}, "", "");
+    EXPECT_EQ(HeaderOf(bar), "Auto: new Hand Sculpt");
+    EXPECT_EQ(bar.GetContentVersion(), version) << "the bar fits itself again each time the ring crosses an edge";
+}
+
 TEST(TerrainBrushBar, TheTargetListOffersAutoEachModifierAndNewAndAPickPinsAModifier)
 {
     TerrainBrushBar bar;
@@ -256,13 +307,14 @@ TEST(TerrainBrushBar, TheTargetListOffersAutoEachModifierAndNewAndAPickPinsAModi
     EXPECT_TRUE(header.HasClass("terrain-brush-bar-target-pinned")) << "a pinned header carries no pin mark";
     EXPECT_EQ(TargetList(bar).GetSelectedIndex(), 2);
     EXPECT_EQ(TargetList(bar).GetTooltip(),
-              "Into: every stroke writes only Hand Paint (Dirt) (1). Where the brush is out of its reach, the brush "
+              "Into: every stroke writes only Hand Paint (Dirt) (1). Where the brush is outside its area, the brush "
               "paints nothing. Pick Auto to choose the modifier by the brush position.");
-    // The ring moves where the pin cannot reach: the brush paints nothing there, and the header says so.
+    // The ring moves outside the area of the pin: the brush paints nothing there, and the header says so.
     bar.Refresh(kHandZone, ECS::EntityHandle(11u, 1), "Hand Paint (Dirt)", "Dirt");
-    EXPECT_EQ(HeaderOf(bar), "Hand Paint (Dirt) (1): out of reach");
+    EXPECT_EQ(HeaderOf(bar), "Hand Paint (Dirt) (1) (outside its area)");
     EXPECT_EQ(TargetList(bar).GetTooltip(),
-              "Hand Paint (Dirt) (1) cannot grow to reach the brush here. Pick Auto to paint here.");
+              "The brush is outside the area of Hand Paint (Dirt) (1), so it paints nothing here. Pick Auto to paint "
+              "here.");
 
     // New: the next stroke makes one; the pin goes, so the stroke after it goes by Auto.
     PickTarget(bar, 4);
@@ -290,6 +342,24 @@ TEST(TerrainBrushBar, TheTargetListOffersAutoEachModifierAndNewAndAPickPinsAModi
     bar.SetModifiers(modifiers, ECS::EntityHandleRun{kRun.WorldId, kRun.Epoch + 1u});
     bar.Refresh(kHandZone, ECS::EntityHandle(11u, 1), "Hand Paint (Dirt)", "Dirt");
     EXPECT_EQ(HeaderOf(bar), "Auto: Hand Paint (Dirt)") << "a pin of an earlier run names a modifier of this one";
+}
+
+TEST(TerrainBrushBar, OverAnotherTerrainTheHeaderNamesThePinnedModifierWithItsTerrain)
+{
+    TerrainBrushBar bar;
+    TerrainBrushSettings settings;
+    bar.Bind(&settings);
+    settings.PinZone(ECS::EntityHandle(31u, 1), kRun);
+    // The list over the other terrain: its own modifier, then the pinned modifier of the first terrain.
+    const std::vector<TerrainBrushBar::Modifier> modifiers{{ECS::EntityHandle(32u, 1), "Hand Sculpt"},
+                                                           {ECS::EntityHandle(31u, 1), "Hand Sculpt", "Terrain 1"}};
+    bar.SetModifiers(modifiers, kRun);
+    bar.Refresh(kHandZone, ECS::EntityHandle(32u, 1), "Hand Sculpt", "");
+
+    EXPECT_EQ(HeaderOf(bar), "Hand Sculpt on Terrain 1");
+    EXPECT_TRUE(TargetList(bar).GetHeaderLabel()->HasClass("terrain-brush-bar-target-pinned"));
+    EXPECT_EQ(TargetList(bar).GetTooltip(), "Hand Sculpt belongs to Terrain 1, so the brush paints nothing here. "
+                                            "Pick Auto, or a modifier of this terrain, to paint here.");
 }
 
 TEST(TerrainBrushBar, TheTargetListKeepsItsWidthAndItsRowsWhileTheRingMovesAndRebuildsWhenAModifierComesOrGoes)

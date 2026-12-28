@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../HangGuard.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 
 #include <gtest/gtest.h>
@@ -7,25 +8,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <functional>
+#include <future>
 #include <limits>
 #include <thread>
+#include <utility>
 
 namespace GameEngine::Tests
 {
-
-// Yields until `pred` holds or `timeout` passes; false on the timeout.
-inline bool WaitUntil(const std::function<bool()>& pred, std::chrono::milliseconds timeout)
-{
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (!pred())
-    {
-        if (std::chrono::steady_clock::now() >= deadline)
-            return false;
-        std::this_thread::yield();
-    }
-    return true;
-}
 
 // Nanoseconds on the steady clock.
 inline int64_t SteadyNowNs()
@@ -58,7 +47,7 @@ class HeldWorkers
                 m_Holding.fetch_sub(1);
             });
         }
-        EXPECT_TRUE(WaitUntil([this, workers] { return m_Holding.load() == workers; }, std::chrono::seconds(10)));
+        EXPECT_TRUE(HoldsBeforeHangGuard([this, workers] { return m_Holding.load() == workers; }));
     }
     ~HeldWorkers() { Release(); }
 
@@ -68,13 +57,33 @@ class HeldWorkers
     void Release()
     {
         m_Released.store(true);
-        EXPECT_TRUE(WaitUntil([this] { return m_Holding.load() == 0; }, std::chrono::seconds(10)));
+        EXPECT_TRUE(HoldsBeforeHangGuard([this] { return m_Holding.load() == 0; }));
     }
 
   private:
     std::atomic<size_t> m_Holding{0};
     std::atomic<bool> m_Released{false};
 };
+
+// Runs `work` on this thread while every worker of the pool is held. At the hang guard the workers go, so that a
+// `work` that waits for one of them ends: the result is then a failure.
+template <typename Work>
+testing::AssertionResult EndsWithEveryWorkerHeld(JobSystem::WorkStealingThreadPool& pool, Work&& work)
+{
+    HeldWorkers workers(pool);
+    std::atomic<bool> released{false};
+    std::promise<void> ended;
+    std::thread guard([&workers, &released, end = ended.get_future()] {
+        if (end.wait_for(kHangGuard) == std::future_status::ready)
+            return;
+        released.store(true);
+        workers.Release();
+    });
+    std::forward<Work>(work)();
+    ended.set_value();
+    guard.join();
+    return released.load() ? testing::AssertionFailure() << "the work waited for a worker" : testing::AssertionSuccess();
+}
 
 #if GE_DEBUG_INSTRUMENTATION
 // Installs a wake hook for one scope. On exit it calls `onExit` (when set), then

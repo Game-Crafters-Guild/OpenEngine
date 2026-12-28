@@ -25,6 +25,7 @@ struct AllFaultVariablesSet
     ScopedEnvVar ImageViewFailure{"GE_VK_FORCE_IMAGE_VIEW_FAILURE", "FailingView"};
     ScopedEnvVar SwapchainCreateFailure{"GE_VK_FORCE_SWAPCHAIN_CREATE_FAILURE", "1"};
     ScopedEnvVar AcquireTimeout{"GE_VK_FORCE_ACQUIRE_TIMEOUT", "7"};
+    ScopedEnvVar ZeroSurfaceSize{"GE_VK_FORCE_ZERO_SURFACE_SIZE", "2"};
 };
 
 } // namespace
@@ -44,6 +45,7 @@ TEST(FaultInjectionFromEnv, DefaultDeviceDescriptionIgnoresEveryVariable)
     EXPECT_TRUE(config.imageViewFailureName.empty());
     EXPECT_FALSE(config.swapchainCreateFailure);
     EXPECT_EQ(config.acquireTimeoutAt, 0u);
+    EXPECT_FALSE(config.ShouldForceZeroSurfaceSize(1u));
 }
 
 TEST(FaultInjectionFromEnv, AllowedDeviceDescriptionReadsEveryVariable)
@@ -64,4 +66,22 @@ TEST(FaultInjectionFromEnv, AllowedDeviceDescriptionReadsEveryVariable)
     EXPECT_EQ(config.imageViewFailureName, "FailingView");
     EXPECT_TRUE(config.swapchainCreateFailure);
     EXPECT_EQ(config.acquireTimeoutAt, 7u);
+    EXPECT_TRUE(config.ShouldForceZeroSurfaceSize(2u));
+    EXPECT_FALSE(config.ShouldForceZeroSurfaceSize(3u));
+}
+
+// "idle:<N>" arms the loss at the first global idle wait at or after frame N, and at no
+// submit. A text that is not an ordinal above 0 leaves the injection off.
+TEST(FaultInjectionFromEnv, IdleFormArmsTheIdleWaitFromItsFrame)
+{
+    const VulkanFaultInjection config = ParseFaultInjection("idle:2", nullptr);
+
+    EXPECT_EQ(config.lostMode, VulkanFaultInjection::LostMode::AtIdleWait);
+    EXPECT_FALSE(config.ShouldForceLostAtIdleWait(1u));
+    EXPECT_TRUE(config.ShouldForceLostAtIdleWait(2u));
+    EXPECT_TRUE(config.ShouldForceLostAtIdleWait(3u));
+    EXPECT_FALSE(config.ShouldForceLostAtFrame(2u));
+    EXPECT_FALSE(config.ShouldForceLostAtSubmit(2u));
+    for (const char* text : {"idle:0", "idle:", "idle:x", "idle:2x"})
+        EXPECT_FALSE(ParseFaultInjection(text, nullptr).Active()) << text;
 }

@@ -447,17 +447,24 @@ AssetIgnoreFileState AssetIgnoreRules::LoadIgnoreFile(const std::filesystem::pat
     return AssetIgnoreFileState::Loaded;
 }
 
-void AssetIgnoreRules::IgnorePackageTestsFolder(const std::filesystem::path& sourceRoot,
-                                                const std::filesystem::path& packageRoot)
+std::string AssetIgnoreRules::PackageTestsFolder(const std::filesystem::path& sourceRoot,
+                                                 const std::filesystem::path& packageRoot)
 {
     if (packageRoot.empty())
-        return;
+        return {};
     const std::filesystem::path testsFolder = (packageRoot / "Tests").lexically_normal();
     const std::filesystem::path relative = testsFolder.lexically_relative(sourceRoot.lexically_normal());
     if (relative.empty() || *relative.begin() == "..")
-        return;
+        return {};
+    return CaseFoldForMatch(NormalizeCanonicalPath(PathToUtf8(relative)));
+}
 
-    std::string prefix = CaseFoldForMatch(NormalizeCanonicalPath(PathToUtf8(relative)));
+void AssetIgnoreRules::IgnorePackageTestsFolder(const std::filesystem::path& sourceRoot,
+                                                const std::filesystem::path& packageRoot)
+{
+    std::string prefix = PackageTestsFolder(sourceRoot, packageRoot);
+    if (prefix.empty())
+        return;
     prefix.push_back('/');
     ignoredPrefixesLower.push_back(std::move(prefix));
     std::sort(ignoredPrefixesLower.begin(), ignoredPrefixesLower.end());

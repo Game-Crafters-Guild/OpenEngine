@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
+#include "FileSystem/Content/ContentSources.h"
 #include "FileSystem/FileIdentity.h"
+#include "FileSystem/FileRestorePoint.h"
 #include "FileSystem/FileSystem.h"
 #include "FileSystem/NoFileIoScope.h"
 #include "FileSystem/RenameWithRetry.h"
@@ -75,6 +77,20 @@ TEST_F(NoFileIoScopeTest, AFileOpenInsideTheMarkAsserts)
         "SharedFileReader::Open opens a file inside a NoFileIoScope mark");
 }
 
+TEST_F(NoFileIoScopeTest, APositionReadOfAnOpenFileInsideTheMarkAsserts)
+{
+    GE_SKIP_WITHOUT_ASSERTS();
+    GameEngine::SharedFileReader reader;
+    ASSERT_TRUE(reader.Open(m_File));
+    EXPECT_DEATH(
+        {
+            const NoFileIoScope mark;
+            char byte = 0;
+            (void)reader.ReadAt(0, &byte, 1);
+        },
+        "SharedFileReader::ReadAt reads a file inside a NoFileIoScope mark");
+}
+
 TEST_F(NoFileIoScopeTest, AFactsReadInsideTheMarkAsserts)
 {
     GE_SKIP_WITHOUT_ASSERTS();
@@ -127,8 +143,18 @@ TEST_F(NoFileIoScopeTest, TheListingCopyWriteAndLockCallsAssertInsideTheMark)
     EXPECT_DEATH(UnderTheMark([&] { return FileSystem::ListFilesUnder(folder); }), "ListFilesUnder walks a folder");
     EXPECT_DEATH(UnderTheMark([&] { return FileSystem::RemoveOrphanedTemporaryFiles(folder, ".none"); }),
                  "RemoveOrphanedTemporaryFiles lists a folder");
+    EXPECT_DEATH(UnderTheMark([&] { return FileSystem::IsNameTaken(m_File); }), "IsNameTaken stats a path");
     EXPECT_DEATH(UnderTheMark([&] { return FileSystem::CopyFileContents(m_File, copy); }), "CopyFileContents copies a file");
     EXPECT_DEATH(UnderTheMark([&] { return FileSystem::CopyTree(m_File, copy); }), "CopyTree copies a tree");
+    EXPECT_DEATH(UnderTheMark([&] { return FileSystem::FindNotCopied(m_File, copy); }), "FindNotCopied walks a tree");
+    EXPECT_DEATH(UnderTheMark([&] { return FileSystem::RemoveCopied({}); }), "RemoveCopied removes a copy");
+    EXPECT_DEATH(UnderTheMark([&] { return FileSystem::IsLink(m_File); }), "IsLink reads the disk");
+    EXPECT_DEATH(UnderTheMark([&] { return FileSystem::IsEntryOnDisk(m_File); }), "IsEntryOnDisk reads the disk");
+    EXPECT_DEATH(UnderTheMark([&] { return FileSystem::EntryAsOnDisk(m_File); }), "EntryAsOnDisk walks the disk");
+    EXPECT_DEATH(UnderTheMark([&] { return FileSystem::RenameWouldReplace(copy, m_File); }),
+                 "RenameWouldReplace reads the disk");
+    EXPECT_DEATH(UnderTheMark([&] { return FileSystem::RenameToFreeName(copy, m_File); }),
+                 "RenameToFreeName renames an item");
     EXPECT_DEATH(UnderTheMark([&] { return FileSystem::PublishFile(copy, m_File); }), "PublishFile writes a file");
     EXPECT_DEATH(UnderTheMark([&] { return FileSystem::ReplaceFileContents(copy, "bytes"); }),
                  "ReplaceFileContents writes a file");
@@ -139,6 +165,20 @@ TEST_F(NoFileIoScopeTest, TheListingCopyWriteAndLockCallsAssertInsideTheMark)
                          return FileSystem::RenameWithRetry(copy, m_File, [] { return false; }, error);
                      }),
                  "RenameWithRetry renames a file");
+    EXPECT_DEATH(UnderTheMark(
+                     [&]
+                     {
+                         std::string reason;
+                         return FileSystem::FileRestorePoint().Capture(m_File, reason);
+                     }),
+                 "FileRestorePoint::Capture reads the disk");
+    EXPECT_DEATH(UnderTheMark(
+                     []
+                     {
+                         std::error_code error;
+                         return FileSystem::FileRestorePoint().Restore(error);
+                     }),
+                 "FileRestorePoint::Restore writes a file");
     EXPECT_DEATH(UnderTheMark([&] { return FileSystem::ScopedFileLock(m_File.string() + ".lock").IsLocked(); }),
                  "ScopedFileLock opens a lock file");
     EXPECT_DEATH(
@@ -149,6 +189,22 @@ TEST_F(NoFileIoScopeTest, TheListingCopyWriteAndLockCallsAssertInsideTheMark)
             removal.Remove(folder / "no-such-tree");
         },
         "TreeRemoval::Remove removes a tree");
+}
+
+// The content's disk probes assert inside the mark: the disk arm of each form, and Find's stat under a folder source.
+TEST_F(NoFileIoScopeTest, TheContentProbesAssertInsideTheMark)
+{
+    GE_SKIP_WITHOUT_ASSERTS();
+    namespace FileSystem = GameEngine::FileSystem;
+    FileSystem::ContentSources sources;
+    sources.AddFolder(m_File.parent_path());
+    EXPECT_DEATH(UnderTheMark([&] { return sources.Find(m_File); }), "ContentSources::Find stats a file");
+    EXPECT_DEATH(UnderTheMark([&] { return FileSystem::ContentOrDiskHasFile(m_File); }),
+                 "ContentOrDiskHasFile stats a file");
+    EXPECT_DEATH(UnderTheMark([&] { return FileSystem::ContentOrDiskHasFolder(m_File.parent_path()); }),
+                 "ContentOrDiskHasFolder stats a folder");
+    EXPECT_DEATH(UnderTheMark([&] { return FileSystem::ContentOrDiskHasEntry(m_File); }),
+                 "ContentOrDiskHasEntry stats a path");
 }
 
 } // namespace

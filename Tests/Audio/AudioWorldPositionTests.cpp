@@ -1,6 +1,7 @@
-// A sound is heard at its offset from listener 0, at the world origin and 300 km out. The tests read
-// the output capture on the Silent output (AudioOutputProbe.h). A linear falloff from kFalloffStart to
-// kFalloffEnd lowers the level by 1 percent for each millimeter, so the level gives the distance.
+// A sound is heard at its offset from listener 0, at the world origin and 300 km out, with the
+// pan and the volume of its voice. The tests read the output capture on the Silent output
+// (AudioOutputProbe.h). A linear falloff from kFalloffStart to kFalloffEnd lowers the level by
+// 1 percent for each millimeter, so the level gives the distance.
 
 #include <gtest/gtest.h>
 
@@ -12,11 +13,18 @@
 #include "Audio/AudioSystem.h"
 #include "Components/Audio/AudioEmitter.h"
 #include "Components/Audio/AudioListener.h"
+#include "Components/Hierarchy.h"
+#include "Components/Name.h"
+#include "Components/Rendering/Camera.h"
 #include "Components/Transform.h"
 #include "ECS/ECSTemplates.h"
+#include "ECS/SystemScheduling.h"
+#include "ECS/Systems.h"
 #include "ECS/World.h"
 #include "ECSModules/Audio/Systems/AudioEmitterSystem.h"
 #include "ECSModules/Audio/Systems/AudioListenerSystem.h"
+#include "ECSModules/Audio/Systems/RegisterAudioSystems.h"
+#include "ECSModules/Rendering/Systems/RegisterRenderingSystems.h"
 #include "Mathematics/Angle.h"
 #include "Mathematics/Quaternion.h"
 #include "Mathematics/Vector3.h"
@@ -24,6 +32,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -272,6 +281,47 @@ TEST_F(AudioWorldPositionTest, ASecondListenerAtTheWorldOriginDoesNotMoveASoundA
     }
 }
 
+// Two listeners with the index 0 and no camera: the one that stands first in the scene is heard. The other one stands
+// 300 km away and comes last in the storage, so it would be the last to set the pose.
+TEST_F(AudioWorldPositionTest, OfTwoListenersWithOneIndexTheFirstInTheHierarchyIsHeard)
+{
+    if (const char* unavailable = StartAudio(/*listenerCount=*/1))
+        FAIL() << unavailable;
+    const ECS::EntityHandle heardListener = CreateListener(0);
+    m_World->AddComponentImmediate(heardListener, GameEngine::Components::HierarchyOrder{0});
+    const ECS::EntityHandle other = CreateListener(0);
+    m_World->AddComponentImmediate(other, GameEngine::Components::MakeName("Other"));
+    m_World->AddComponentImmediate(other, GameEngine::Components::HierarchyOrder{10});
+    MoveTo(heardListener, ListenerPositionAt(0.0));
+    MoveTo(other, ListenerPositionAt(kFarOut));
+
+    Level level;
+    const float heard = HeardDistance(CreateEmitter(), ListenerPositionAt(0.0), kAhead, level);
+    EXPECT_NEAR(heard, kSoundDistance, kDistanceTolerance);
+}
+
+// The sound follows the picture: the listener on the camera that draws is heard, also when another one stands before it.
+TEST_F(AudioWorldPositionTest, TheListenerOnTheCameraThatDrawsGoesFirst)
+{
+    if (const char* unavailable = StartAudio(/*listenerCount=*/1))
+        FAIL() << unavailable;
+    const ECS::EntityHandle head = CreateListener(0);
+    m_World->AddComponentImmediate(head, GameEngine::Components::HierarchyOrder{0});
+    const ECS::EntityHandle camera = CreateListener(0);
+    m_World->AddComponentImmediate(camera, GameEngine::Components::HierarchyOrder{10});
+    m_World->AddComponentImmediate(camera, GameEngine::Components::Camera{});
+    MoveTo(head, ListenerPositionAt(kFarOut));
+    MoveTo(camera, ListenerPositionAt(0.0));
+    const ECS::EntityHandle emitter = CreateEmitter();
+
+    Level level;
+    EXPECT_NEAR(HeardDistance(emitter, ListenerPositionAt(0.0), kAhead, level), kSoundDistance, kDistanceTolerance);
+
+    ASSERT_TRUE(m_World->SetComponentEnabledImmediate(
+        camera, ECS::GetComponentTypeId<GameEngine::Components::Camera>(), false));
+    EXPECT_NEAR(HeardDistance(emitter, ListenerPositionAt(kFarOut), kAhead, level), kSoundDistance, kDistanceTolerance);
+}
+
 // A voice that nothing sets again after its start: when the listener goes from the world origin to
 // 300 km out, beside the voice, the mixer gets the voice's place again.
 TEST_F(AudioWorldPositionTest, AVoiceKeepsItsPlaceWhenTheListenerGoes300KilometersOut)
@@ -328,4 +378,244 @@ TEST_F(AudioWorldPositionTest, AListenerThatMovesAndTurnsInOneFrameHearsASoundOn
     ASSERT_TRUE(Measure(level));
     ASSERT_GT(level.Loudest(), 0.0f) << "the voice inside the falloff's start must reach the capture";
     EXPECT_GT(level.Left, 1.05f * level.Right) << "a sound on world +Z is on the left of a listener that faces world +X";
+}
+
+// A spatialized voice with the None falloff has no distance gain, but it keeps the other stages
+// of the mix: the pan by its direction from the listener, and its voice volume.
+TEST_F(AudioWorldPositionTest, ANoneFalloffVoiceToTheRightIsLouderInTheRightEar)
+{
+    if (const char* unavailable = StartAudio(/*listenerCount=*/1))
+        FAIL() << unavailable;
+    Audio::PlayOptions options{};
+    options.loop = true;
+    options.falloff.model = Audio::AudioAttenuationModel::None;
+    const Audio::AudioEmitterHandle voice =
+        m_Audio->Play3D(m_ClipGuid, 0, WorldPosition{} + kToTheRight * 20.0f, Vector3{}, options);
+    ASSERT_TRUE(m_Audio->IsPlaying(voice));
+
+    Level level;
+    ASSERT_TRUE(Measure(level));
+    ASSERT_GT(level.Loudest(), 0.0f) << "the voice must reach the capture";
+    EXPECT_GT(level.Right, 3.0f * level.Left) << "a sound on world +X is louder in the right ear";
+}
+
+TEST_F(AudioWorldPositionTest, SetVolumeLowersTheMixedLevelOfANoneFalloffVoiceByItsFactor)
+{
+    constexpr float kVolume = 0.25f;
+    if (const char* unavailable = StartAudio(/*listenerCount=*/1))
+        FAIL() << unavailable;
+    Audio::PlayOptions options{};
+    options.loop = true;
+    options.falloff.model = Audio::AudioAttenuationModel::None;
+    const Audio::AudioEmitterHandle voice =
+        m_Audio->Play3D(m_ClipGuid, 0, WorldPosition{} + kAhead * 2.0f, Vector3{}, options);
+    ASSERT_TRUE(m_Audio->IsPlaying(voice));
+    Level reference;
+    ASSERT_TRUE(Measure(reference));
+    ASSERT_GT(reference.Loudest(), 0.0f) << "the voice must reach the capture";
+
+    m_Audio->SetVolume(voice, kVolume);
+    Level level;
+    ASSERT_TRUE(Measure(level));
+    EXPECT_NEAR(level.Loudest(), kVolume * reference.Loudest(), 0.01f * reference.Loudest());
+}
+
+TEST_F(AudioWorldPositionTest, SetVolumeZeroSilencesANoneFalloffVoice)
+{
+    if (const char* unavailable = StartAudio(/*listenerCount=*/1))
+        FAIL() << unavailable;
+    Audio::PlayOptions options{};
+    options.loop = true;
+    options.falloff.model = Audio::AudioAttenuationModel::None;
+    const Audio::AudioEmitterHandle voice =
+        m_Audio->Play3D(m_ClipGuid, 0, WorldPosition{} + kAhead * 2.0f, Vector3{}, options);
+    ASSERT_TRUE(m_Audio->IsPlaying(voice));
+
+    m_Audio->SetVolume(voice, 0.0f);
+    Level level;
+    ASSERT_TRUE(Measure(level));
+    EXPECT_EQ(level.Loudest(), 0.0f);
+}
+
+// The None falloff has a distance gain of exactly 1: the same voice 2 m and 5000 m ahead has
+// the same level (the default maxDistance is 10000 m).
+TEST_F(AudioWorldPositionTest, ANoneFalloffVoiceHasTheSameLevelAt2MetersAnd5000Meters)
+{
+    if (const char* unavailable = StartAudio(/*listenerCount=*/1))
+        FAIL() << unavailable;
+    Audio::PlayOptions options{};
+    options.loop = true;
+    options.falloff.model = Audio::AudioAttenuationModel::None;
+    const Audio::AudioEmitterHandle voice =
+        m_Audio->Play3D(m_ClipGuid, 0, WorldPosition{} + kAhead * 2.0f, Vector3{}, options);
+    ASSERT_TRUE(m_Audio->IsPlaying(voice));
+    Level nearLevel;
+    ASSERT_TRUE(Measure(nearLevel));
+    ASSERT_GT(nearLevel.Loudest(), 0.0f) << "the voice must reach the capture";
+
+    m_Audio->SetEmitter3D(voice, 0, WorldPosition{} + kAhead * 5000.0f, Vector3{});
+    Level farLevel;
+    ASSERT_TRUE(Measure(farLevel));
+    EXPECT_NEAR(farLevel.Loudest(), nearLevel.Loudest(), 0.01f * nearLevel.Loudest());
+}
+
+// Every sound is heard from listener 0: miniaudio pins each sound to it. Only listener 0 is set,
+// 10 m from the world origin; a sound beside the unset listeners at the origin is heard from listener 0.
+TEST_F(AudioWorldPositionTest, ASoundNearTheWorldOriginIsHeardFromListenerZeroWhenNoOtherListenerIsSet)
+{
+    constexpr std::uint32_t kEngineListenerCount = 4;
+    constexpr double kListenerX = -10.0;
+    constexpr double kBehindTheOrigin = -0.5;
+    if (const char* unavailable = StartAudio(kEngineListenerCount))
+        FAIL() << unavailable;
+    Audio::ListenerState listenerState{};
+    listenerState.Position = WorldPosition{kListenerX, 0.0, 0.0};
+    m_Audio->SetListener(0, 0, listenerState);
+
+    Audio::PlayOptions options{};
+    options.loop = true;
+    options.falloff.model = Audio::AudioAttenuationModel::Linear;
+    options.falloff.minDistance = 1.0f;
+    options.falloff.maxDistance = 21.0f;
+    const Audio::AudioEmitterHandle voice =
+        m_Audio->Play3D(m_ClipGuid, 0, listenerState.Position + kToTheRight * 0.5f, Vector3{}, options);
+    ASSERT_TRUE(m_Audio->IsPlaying(voice));
+    Level reference;
+    ASSERT_TRUE(Measure(reference));
+    ASSERT_GT(reference.Right, 0.0f) << "the voice inside the falloff's start must reach the capture";
+
+    const WorldPosition nearTheOrigin{0.0, 0.0, kBehindTheOrigin};
+    m_Audio->SetEmitter3D(voice, 0, nearTheOrigin, Vector3{});
+    Level level;
+    ASSERT_TRUE(Measure(level));
+
+    // Linear falloff from listener 0, and the right ear's pan gain (dot(direction, right) + 1) / 2.
+    const float distance = static_cast<float>(std::hypot(kListenerX, kBehindTheOrigin));
+    const float falloffGain = 1.0f - (distance - options.falloff.minDistance) /
+                                         (options.falloff.maxDistance - options.falloff.minDistance);
+    const float rightEarGain = (static_cast<float>(-kListenerX) / distance + 1.0f) * 0.5f;
+    EXPECT_NEAR(level.Right / reference.Right, falloffGain * rightEarGain, 0.01f);
+    EXPECT_GT(level.Right, 3.0f * level.Left) << "the sound is on the right of listener 0";
+}
+
+namespace
+{
+
+// 1/64 s is exact in 32 bits, so a frame of N steps runs N steps.
+constexpr double kStepSeconds = 1.0 / 64.0;
+
+struct VehiclePlan
+{
+    ECS::EntityHandle Vehicle;
+    double StepMeters = 0.0;
+};
+
+// Moves the vehicle along Z in each simulation step, as a game moves one.
+class VehicleStep : public ECS::ISystem
+{
+  public:
+    static constexpr ECS::SystemCadence Cadence = ECS::SystemCadence::Simulation;
+    explicit VehicleStep(const VehiclePlan* plan) : m_Plan(plan) {}
+    const char* GetName() const override { return "VehicleStep"; }
+    void Update(ECS::World& world, float) override
+    {
+        world.GetComponentForWrite<GameEngine::Components::Transform>(m_Plan->Vehicle)->Position.Z += m_Plan->StepMeters;
+    }
+
+  private:
+    const VehiclePlan* m_Plan;
+};
+
+} // namespace
+
+// The engine's audio systems in the engine's schedule, with a vehicle whose children the late hierarchy pass places.
+class AudioOnAVehicleTest : public AudioWorldPositionTest
+{
+  protected:
+    void PlaceVehicle()
+    {
+        ASSERT_TRUE(m_World->GetSimulationClock().SetFixedDeltaSeconds(kStepSeconds));
+        m_Plan.Vehicle = m_World->CreateHandle(GameEngine::Components::Transform{}, WorldTransform{});
+        ECS::SystemScheduleBuilder builder;
+        GameEngine::Engine::Renderer::AddTransformHierarchyToSchedule(builder, {});
+        builder.Add<VehicleStep>("VehicleStep", ECS::SystemPhase::Early, 0, {"TransformHierarchy"}, &m_Plan);
+        GameEngine::Engine::Audio::AddAudioSystemsToSchedule(builder, m_Audio.get());
+        builder.BuildAndRegisterWithWaves(m_Systems);
+    }
+
+    // Puts `entity` on the vehicle, `ahead` meters along Z.
+    void Board(ECS::EntityHandle entity, double ahead)
+    {
+        GameEngine::Components::Transform local{};
+        local.Position.Z = ahead;
+        m_World->AddComponentImmediate(entity, local);
+        m_World->AddComponentImmediate(entity, GameEngine::Components::Parent{m_Plan.Vehicle});
+    }
+
+    void RunFrame(double steps)
+    {
+        m_World->ProcessCommands();
+        m_World->SwapLifecycleEvents();
+        m_Systems.Update(*m_World, static_cast<float>(steps * kStepSeconds));
+    }
+
+    // The vehicle stands, then one frame draws it `travel` meters along Z. Returns the distance that the mixer hears
+    // after that frame; `drawn` gets the distance between the drawn listener and the drawn emitter.
+    float HeardDistanceAfterAMove(ECS::EntityHandle listener, ECS::EntityHandle emitter, double travel, float& drawn)
+    {
+        for (int frame = 0; frame < 4; ++frame)
+            RunFrame(1.0);
+        Level reference;
+        if (!Measure(reference) || reference.Loudest() <= 0.0f)
+        {
+            ADD_FAILURE() << "no level reached the capture for the sound inside the falloff's start";
+            return -1.0f;
+        }
+        // One step and a half: the frame draws the vehicle half way between the poses before and after the step.
+        m_Plan.StepMeters = 2.0 * travel;
+        RunFrame(1.5);
+        drawn = (m_World->GetComponent<WorldTransform>(emitter)->Position -
+                 m_World->GetComponent<WorldTransform>(listener)->Position).Length();
+        Level level;
+        if (!Measure(level))
+        {
+            ADD_FAILURE() << "the device stopped delivering output blocks";
+            return -1.0f;
+        }
+        return DistanceFromLevel(level, reference);
+    }
+
+    VehiclePlan m_Plan;
+    ECS::SystemManager m_Systems;
+};
+
+TEST_F(AudioOnAVehicleTest, ASoundOnAMovingVehicleIsHeardWhereTheFrameDrawsIt)
+{
+    if (const char* unavailable = StartAudio(/*listenerCount=*/1))
+        FAIL() << unavailable;
+    PlaceVehicle();
+    const ECS::EntityHandle listener = CreateListener(0);
+    const ECS::EntityHandle emitter = CreateEmitter();
+    Board(emitter, kReferenceDistance);
+
+    float drawn = 0.0f;
+    const float heard = HeardDistanceAfterAMove(listener, emitter, kSoundDistance - kReferenceDistance, drawn);
+    EXPECT_NEAR(drawn, kSoundDistance, kDistanceTolerance);
+    EXPECT_NEAR(heard, drawn, kDistanceTolerance);
+}
+
+TEST_F(AudioOnAVehicleTest, AListenerOnAMovingVehicleHearsFromWhereTheFrameDrawsIt)
+{
+    if (const char* unavailable = StartAudio(/*listenerCount=*/1))
+        FAIL() << unavailable;
+    PlaceVehicle();
+    const ECS::EntityHandle listener = CreateListener(0);
+    const ECS::EntityHandle emitter = CreateEmitter();
+    Board(listener, 0.0);
+    MoveTo(emitter, WorldPosition{} + kAhead * kReferenceDistance);
+
+    float drawn = 0.0f;
+    const float heard = HeardDistanceAfterAMove(listener, emitter, kReferenceDistance - kSoundDistance, drawn);
+    EXPECT_NEAR(drawn, kSoundDistance, kDistanceTolerance);
+    EXPECT_NEAR(heard, drawn, kDistanceTolerance);
 }

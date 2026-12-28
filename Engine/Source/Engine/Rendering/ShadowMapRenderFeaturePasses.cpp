@@ -15,29 +15,44 @@
 #include "Engine/Rendering/ShadowMapRenderFeature.h"
 
 #include "Engine/Rendering/CascadeCacheLogFormat.h"
+#include "Engine/Rendering/CascadeCasterOutline.h"
+#include "Engine/Rendering/DepthDrawPlanCache.h"
 #include "Engine/Rendering/DepthDrawRecorder.h"
+#include "Engine/Rendering/MaterialDeformationMargins.h"
+#include "Engine/Rendering/MaterialSystem.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/WorldDrawBuilder.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector3.h"
 #include "Mathematics/WorldPosition.h"
 #include "Rendering/Camera/CameraTypes.h"
+#include "Rendering/Core/GPUCulling.h"
+#include "Rendering/Core/GPUDrawStreamBuilder.h"
+#include "Rendering/Core/GPUInstanceDepthClass.h"
+#include "Rendering/Core/GPUScene.h"
 #include "Rendering/Core/RecomputeElision.h"
+#include "Rendering/Core/RenderGraph/RGRealize.h"
 #include "Rendering/Core/ReverseZ.h"
 #include "Types/Fnv1a.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 
 #include "RenderServicesDetail.h"
 
@@ -49,23 +64,6 @@ using namespace ::GameEngine::Rendering;
 
 namespace
 {
-// GE_SHADOW_STATIC_CACHE=0 forces the always-render baseline (the A/B lane
-// and kill switch). Any other value (or unset) keeps static-scene cascade
-// shadow caching ON — the standard GE_ flag idiom, flipped from review-gated
-// default-OFF after the dual review's fixes landed and the runtime gates
-// (bit-exact static parity, orbit/dynamic invalidation, tint family, zero
-// validation errors) passed. Read once so the branch is stable for the
-// process lifetime.
-bool IsStaticShadowCacheEnabled()
-{
-    static const bool s_Enabled = []()
-    {
-        const char* env = std::getenv("GE_SHADOW_STATIC_CACHE");
-        return !env || std::strcmp(env, "0") != 0;
-    }();
-    return s_Enabled;
-}
-
 // Cache-key view of the caster-reduction lane. Mirrors the file-local
 // IsCasterReductionEnabled in ShadowMapRenderFeature.cpp (anonymous namespace
 // there — same env var, same ON-unless-"0" semantics): the lane changes the
@@ -79,16 +77,161 @@ bool CacheKeyCasterReductionLane()
     }();
     return s_Enabled;
 }
+
+// The view-space split distance at the near end of cascade `c`'s slice: 0 for cascade 0.
+float SliceNearSplit(const CascadeFrameData& frame, uint32_t c)
+{
+    return c == 0 ? 0.0f : frame.SplitDistances[c - 1];
+}
+
+// The pass suffixes of the sun's cascades and of their glass tint, by cascade. The node keeps one pass name for each.
+constexpr std::array<const char*, kMaxShadowCascades> kCascadePassSuffixes = {"Cascade0", "Cascade1", "Cascade2",
+                                                                              "Cascade3"};
+constexpr std::array<const char*, kMaxShadowCascades> kGlassTintPassSuffixes = {"GlassTint0", "GlassTint1",
+                                                                                "GlassTint2", "GlassTint3"};
+static_assert(kMaxShadowCascades == 4, "give each cascade a pass suffix in both tables");
+
+// True when entry c of `suffixes` is `stem` followed by the digit c.
+constexpr bool CountsFromZero(const std::array<const char*, kMaxShadowCascades>& suffixes, std::string_view stem)
+{
+    for (uint32_t c = 0; c < suffixes.size(); ++c)
+    {
+        const std::string_view suffix(suffixes[c]);
+        if (suffix.size() != stem.size() + 1 || !suffix.starts_with(stem) || suffix.back() != static_cast<char>('0' + c))
+            return false;
+    }
+    return true;
+}
+static_assert(CountsFromZero(kCascadePassSuffixes, "Cascade") && CountsFromZero(kGlassTintPassSuffixes, "GlassTint"),
+              "entry c of each suffix table names cascade c");
+
+// Holds the longest per-view shadow name, "PointShadow[View#<10-digit id>.Slot<15>.Face<5>]" (41 bytes), and its null byte.
+constexpr std::size_t kShadowViewNameCapacity = 48;
+
+// The node's kept pass name for `suffix`, or the suffix itself in a context with no view declaration.
+const char* KeptPassName(const FeatureDeclareContext& ctx, const char* suffix)
+{
+    return ctx.HasPassNames() ? ctx.PassName(suffix).c_str() : suffix;
+}
+
+// A tint draw addresses a whole material and mesh group. Prove coverage across
+// ALL meshes of each material so a far row, another parity, or an instance
+// without its own submission cannot hide behind a submitted representative.
+uint32_t ComputeEmptyTintMask(RenderServices& rs, const Rendering::RenderGraph::RGFrame& frame,
+                              Rendering::ViewId viewId, uint32_t count)
+{
+    const auto* scene = rs.GetGPUScene();
+    const auto* culling = rs.GetGPUCullingPipeline();
+    const auto* streams = rs.GetDrawStreamBuilder();
+    if (!scene || !culling || !streams || rs.GetProfile().IsCompat())
+        return 0;
+
+    const auto& draws = rs.GetWorldDrawBuilder();
+    const auto slots = draws.GetTintCandidates(viewId);
+    const auto keys = draws.GetBatchKeys(viewId, WorldDrawBuilder::KeySpan::TintCaster);
+    if (slots.empty() || keys.empty() || keys.size() > WorldDrawBuilder::kMaxTintCandidates)
+        return 0;
+
+    const auto* group = culling->PublishedShadowCascades(frame, viewId, *scene);
+    if (!group || group->cascadeCount != count)
+        return 0;
+    std::array<uint32_t, Rendering::kMaxCullingViewsPerDispatch> offsets{};
+    uint32_t mask = 0;
+    for (const auto& range : culling->GetViewVisibilityRanges())
+    {
+        if (range.viewId != viewId || range.slicePhase != 0 || range.cascadeIndex >= count)
+            continue;
+        const uint32_t bit = 1u << range.cascadeIndex;
+        if ((mask & bit) != 0 || range.visibilityCount != group->instanceCount)
+            return 0;
+        mask |= bit;
+        offsets[range.cascadeIndex] = range.visibilityOffset;
+    }
+    if (mask != (1u << count) - 1u ||
+        !streams->HasCulledShadowSlices(frame, viewId, std::span(offsets).first(count), scene->GetBatchRegistry()))
+        return 0;
+
+    // Keys are sorted by color class. Only an unmerged material-dependent
+    // class addresses this exact material in both the recorder and the table.
+    uint32_t expected = 0;
+    uint32_t lastMaterial = ~0u;
+    for (const auto& key : keys)
+    {
+        if (key.colorClassId != key.materialIndex || key.meshIndex >= scene->GetMeshes().size())
+            return 0;
+        if (key.materialIndex == lastMaterial)
+            continue;
+        lastMaterial = key.materialIndex;
+        const uint32_t capacity = streams->ShadowMaterialCapacity(lastMaterial);
+        if (capacity == 0 || capacity > slots.size() - expected ||
+            rs.Materials().GetMaterialDepthClass(lastMaterial) != Rendering::MaterialDepthClass::MaterialDependent)
+            return 0;
+        expected += capacity;
+    }
+
+    const auto margins = culling->GetMaterialDeformationMargins();
+    const auto& rows = scene->GetInstances();
+    uint32_t covered = 0;
+    uint32_t previous = ~0u;
+    for (uint32_t slot : slots)
+    {
+        if (slot >= rows.size())
+            return 0;
+        if (slot == previous)
+            continue;
+        previous = slot;
+        const auto& row = rows[slot];
+        if (row.meshIndex >= scene->GetMeshes().size() ||
+            (row.flags & Rendering::kInstanceFlagDepthMaterialDependent) == 0 ||
+            !std::ranges::binary_search(keys, row.materialIndex, {}, &WorldDrawBuilder::BatchKey::materialIndex))
+            return 0;
+        ++covered;
+        const auto center = Rendering::SectorLocalPointRelativeTo(
+            row.boundingCenter, row.sectorPacked[0], row.sectorPacked[1], group->originSector);
+        const float radius = DeformedCullRadius(row, margins) * Rendering::kCullMarginConservative;
+        if (!std::isfinite(radius) || row.boundingRadius < 0.0f ||
+            !std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z))
+            return 0;
+        for (uint32_t c = 0; c < count; ++c)
+            if ((mask & (1u << c)) != 0 && !OutsideCascadeCasterSides(center, radius, group->frustumPlanes[c]))
+                mask &= ~(1u << c);
+        if (!mask)
+            return 0;
+    }
+    return covered == expected ? mask : 0;
+}
+
+// Records that the pass named by `suffix` is not declared this frame. The name is looked up only while the frame
+// records profiling rows.
+void NoteSkippedPass(Rendering::RenderGraph::RGFrame& frame, const FeatureDeclareContext& ctx, const char* suffix,
+                     Rendering::RenderGraph::RGFrame::RGSkippedPassState state)
+{
+    if (frame.ProfilingEnabled())
+        frame.NoteSkippedPass(KeptPassName(ctx, suffix), state);
+}
 } // namespace
 
-// Each field changes the rasterized layer. Under the fit freeze the camera and the caster footprint are the cascade's
-// snapshot of its last refit; with the freeze off, the view's camera and this frame's footprint. Contributor depth
+// GE_SHADOW_STATIC_CACHE is read once and stays ON unless explicitly set to "0".
+bool ShadowMapRenderFeature::IsStaticShadowCacheEnabled()
+{
+    static const bool s_Enabled = []()
+    {
+        const char* env = std::getenv("GE_SHADOW_STATIC_CACHE");
+        return !env || std::strcmp(env, "0") != 0;
+    }();
+    return s_Enabled;
+}
+
+// Each field changes the rasterized layer. Under the fit freeze the camera, the caster footprint and the reader outline
+// are the cascade's snapshot of its last refit; with the freeze off, the view's camera and this frame's footprint and
+// outline. Contributor depth
 // commands (terrain, ocean) have no epoch, so a slot that has them renders every frame.
 CascadeRenderInputs ShadowMapRenderFeature::BuildCascadeCacheInputs(RenderServices& rs, ViewId viewId,
                                                                     const CascadeFrameData& fd, uint32_t cascadeIndex,
                                                                     uint64_t physicalId, uint32_t resolution,
                                                                     bool hasContributorCommands, bool fitFreeze,
-                                                                    CascadeShadowCache& cache, uint32_t cacheSlot)
+                                                                    bool outlineCulls, CascadeShadowCache& cache,
+                                                                    uint32_t cacheSlot)
 {
     CascadeRenderInputs in{};
     in.LightVP = fd.LightVP[cascadeIndex];
@@ -97,12 +240,27 @@ CascadeRenderInputs ShadowMapRenderFeature::BuildCascadeCacheInputs(RenderServic
         in.CameraViewProj = fd.CullCameraViewProj[cascadeIndex];
     if (fd.CasterFootprintApplies[cascadeIndex])
         in.CasterFootprint = fd.CasterFootprint[cascadeIndex];
+    in.CasterOutline = fd.CasterOutline[cascadeIndex];
+    ComposeScheduledCasterCullPlanes(fd, cascadeIndex, outlineCulls, fitFreeze, in.CasterCullPlanes.data());
     in.RenderOriginSector = fd.RenderOriginSector;
+    in.Resolution = resolution;
     if (const auto* viewDesc = rs.Views().FindViewDesc(viewId))
     {
         in.WorldId = viewDesc->worldId;
-        const CascadeShadowCache::CasterEpochs epochs = cache.TrackCasterChanges(viewId,
-            cacheSlot, in.WorldId, rs.ReadShadowCasterChanges(in.WorldId), fd.LightVP[cascadeIndex], resolution);
+        // Without a GPU scene no caster row can be read: each cascade takes every sway.
+        CascadeDeformingCasters deforming{};
+        if (const Rendering::GPUScene* scene = rs.GetGPUScene())
+        {
+            WorldDrawBuilder& builder = rs.GetWorldDrawBuilder();
+            deforming.Known = true;
+            deforming.Instances = builder.GetDeformingCasterInstances(viewId);
+            deforming.Rows = scene->GetInstances();
+            deforming.DeformationMargins = rs.Materials().MaterialDeformationMarginSpanAsLastCulled();
+            deforming.SetHash = builder.GetDeformingCasterSetHash(viewId);
+            deforming.MarginRevision = rs.Materials().MaterialDeformationMarginRevision();
+        }
+        const CascadeShadowCache::CasterEpochs epochs =
+            cache.TrackCasterChanges(viewId, cacheSlot, in, rs.ReadShadowCasterChanges(in.WorldId), deforming);
         in.CasterEpoch = epochs.Content;
         in.DeformationEpoch = epochs.Deformation;
         in.StaticCasterEpoch = epochs.Static;
@@ -114,7 +272,6 @@ CascadeRenderInputs ShadowMapRenderFeature::BuildCascadeCacheInputs(RenderServic
         }
     }
     in.PhysicalId = physicalId;
-    in.Resolution = resolution;
     in.NumCascades = fd.NumCascades;
     // EXACTLY the values the bucketer consumes (ViewLodPolicy::ShadowSlice): the
     // shadow bias, and the force level resolved with the per-view registry
@@ -161,20 +318,17 @@ void ShadowMapRenderFeature::Declare(Rendering::RenderGraph::RGFrame& frame, Ren
         // any per-slot declare commits. The plan's DeferMask gates both loops
         // below — a deferred depth layer and its tint twin stay coherent.
         PlanCascadeMotionFrame(frame, rs, ctx);
-        for (uint32_t c = 0; c < ctx.CascadeCount; ++c)
-        {
-            const std::string suffix = std::format("Cascade{}", c);
-            const std::string& name = ctx.HasPassNames() ? ctx.PassName(suffix.c_str()) : suffix;
-            DeclareCascadePass(frame, rs, ctx, c, name.c_str());
-        }
+        // The node clamps its cascade count to kMaxShadowCascades; the clamp here keeps every context inside the
+        // suffix tables.
+        const uint32_t cascadeCount = std::min(ctx.CascadeCount, kMaxShadowCascades);
+        uint32_t updatedMask = 0u;
+        for (uint32_t c = 0; c < cascadeCount; ++c)
+            if (DeclareCascadePass(frame, rs, ctx, c, kCascadePassSuffixes[c]).IsValid())
+                updatedMask |= 1u << c;
         const Mathematics::Vector3 lightDirWS(ctx.DirectionalLightDirWS[0], ctx.DirectionalLightDirWS[1],
                                               ctx.DirectionalLightDirWS[2]);
-        for (uint32_t c = 0; c < ctx.CascadeCount; ++c)
-        {
-            const std::string suffix = std::format("GlassTint{}", c);
-            const std::string& name = ctx.HasPassNames() ? ctx.PassName(suffix.c_str()) : suffix;
-            DeclareTransmittancePass(frame, rs, ctx, c, lightDirWS, name.c_str());
-        }
+        for (uint32_t c = 0; c < cascadeCount; ++c)
+            DeclareTransmittancePass(frame, rs, ctx, c, lightDirWS, kGlassTintPassSuffixes[c]);
         // Min/max pyramid over the cascade depth the loops above just wrote —
         // only PCSS reads it, so only PCSS pays for it, and it is always built
         // under PCSS: its lit proof is the only way a PCSS fragment skips the
@@ -190,12 +344,7 @@ void ShadowMapRenderFeature::Declare(Rendering::RenderGraph::RGFrame& frame, Ren
         // starves the shader's own pyramidIdx >= 0 guard automatically:
         // with no pyramid declared this frame, BuildShadowDataGPU finds nothing
         // to publish and leaves the negative sentinel in place.
-        // The shader reads the pyramid through bindless views only; the compat
-        // profile's PCSS runs unaccelerated, so it builds none.
-        const bool buildPyramid = ctx.ViewNeedsCascades && IsInitialized() &&
-                                  rs.Textures().IsBindlessEnabled() &&
-                                  ResolveEffectiveFilterQuality(rs, ctx.View) ==
-                                      ShadowFilterQuality::PCSS;
+        const bool buildPyramid = ctx.ViewNeedsCascades && BuildsPcssPyramid(rs, ctx.View);
         RenderGraph::RGTexture pyramidSrc{};
         uint32_t pyramidCascades = 0;
         float pyramidKernelTexels = 0.0f;
@@ -204,8 +353,8 @@ void ShadowMapRenderFeature::Declare(Rendering::RenderGraph::RGFrame& frame, Ren
             // The import also ADOPTS, so it stays inside this gate: never a side
             // effect of an off pyramid.
             pyramidSrc = rs.ImportShadowMapArrayRG(frame, ctx.View, ctx.Seam);
-            // The RENDERED cascade count bounds the pyramid, not the pipeline's
-            // configured maximum. A light asking for fewer cascades leaves the
+            // The RENDERED cascade count bounds the pyramid's reduction, not the
+            // pipeline's configured maximum. A light asking for fewer cascades leaves the
             // upper array layers unwritten, and reducing those costs a full
             // level chain per layer over undefined depth — waste charged
             // entirely to the arm whose cost the A/B is measuring. Same clamp
@@ -223,10 +372,13 @@ void ShadowMapRenderFeature::Declare(Rendering::RenderGraph::RGFrame& frame, Ren
         // same decision. The world arm's Read on it is the only memory
         // dependency between the reduction and the fragment fetches, which reach
         // the pyramid bindlessly.
+        if (!IsStaticShadowCacheEnabled())
+            updatedMask = ~0u;
         rs.PublishPcssPyramid(ctx.Seam, frame, ctx.View,
                               m_MinMaxPyramid.Declare(frame, rs, ctx.View, pyramidSrc,
                                                       GetConfig().Resolution, pyramidCascades,
-                                                      pyramidKernelTexels, buildPyramid));
+                                                      pyramidKernelTexels, buildPyramid,
+                                                      {updatedMask}));
     }
 
     // Punctual families are independent of the directional light: always
@@ -236,6 +388,12 @@ void ShadowMapRenderFeature::Declare(Rendering::RenderGraph::RGFrame& frame, Ren
     DeclareAreaPass(frame, rs, ctx);
     DeclareSpotPass(frame, rs, ctx);
     DeclarePointPasses(frame, rs, ctx);
+}
+
+bool ShadowMapRenderFeature::BuildsPcssPyramid(RenderServices& rs, Rendering::ViewId viewId) const
+{
+    return IsInitialized() && rs.Textures().IsBindlessEnabled() &&
+           ResolveEffectiveFilterQuality(rs, viewId) == ShadowFilterQuality::PCSS;
 }
 
 void ShadowMapRenderFeature::PlanCascadeMotionFrame(Rendering::RenderGraph::RGFrame& frame,
@@ -280,8 +438,11 @@ void ShadowMapRenderFeature::PlanCascadeMotionFrame(Rendering::RenderGraph::RGFr
         std::min({frameData->NumCascades, ctx.CascadeCount, kMaxShadowCascades});
     const uint32_t res = GetConfig().Resolution;
     const bool cascadeContrib = rs.HasDepthCommands(viewId, DepthPassType::ShadowCascade);
-    const bool tintContrib =
-        cascadeContrib || rs.HasDepthCommands(viewId, DepthPassType::TransmittanceCascade);
+    const bool tintWriter = tintDeclares && rs.HasDepthCommands(viewId, DepthPassType::TransmittanceCascade);
+    const bool tintContrib = cascadeContrib || tintWriter;
+    if (tintDeclares && !tintWriter && ctx.DrawStreamOrdering.IsValid() && !ctx.WorldAlreadyDeclared &&
+        GetMotionFramePlan(viewId, plan.FrameStamp).FrameStamp != plan.FrameStamp)
+        plan.EmptyTintMask = ComputeEmptyTintMask(rs, frame, viewId, numCascades);
     const uint64_t depthPhys = static_cast<uint64_t>(frame.PhysicalTexture(shadowArr));
     const uint64_t tintPhys =
         tintDeclares ? static_cast<uint64_t>(frame.PhysicalTexture(tintArr)) : 0;
@@ -303,12 +464,19 @@ void ShadowMapRenderFeature::PlanCascadeMotionFrame(Rendering::RenderGraph::RGFr
     std::array<CascadeUpdateClass, CascadeMotionScheduler::kMaxCascades> classes{};
     std::array<uint64_t, CascadeMotionScheduler::kMaxCascades> staleness{};
     staleness.fill(CascadeMotionScheduler::kStalenessUnknown);
+    CascadeMotionScheduler::LightTurn turn{};
+    const Rendering::CameraData& camera = rs.Views().ResolveCameraData(viewId);
+    const Mathematics::Matrix4x4 cameraViewProjRel = camera.viewProjRel;
+    const CameraReaderFrustum readers =
+        MakeCameraReaderFrustum(camera, Mathematics::Inverse(camera.viewProjRel), FindEyeReaderSquare(viewId));
     // CasterDeformation only when no Motion pair carries a camera or fit cause.
     CascadeMotionSource source = CascadeMotionSource::CasterDeformation;
+    std::array<CascadeRenderInputs, kMaxShadowCascades> depthInputs{};
+    uint32_t dirtyMask = 0;
     for (uint32_t c = 0; c < numCascades; ++c)
     {
         const CascadeRenderInputs depthIn = BuildCascadeCacheInputs(
-            rs, viewId, *frameData, c, depthPhys, res, cascadeContrib, m_FitFreezeEnabled,
+            rs, viewId, *frameData, c, depthPhys, res, cascadeContrib, m_FitFreezeEnabled, CasterOutlineCulls(),
             m_CascadeShadowCache, CascadeShadowCache::kDepthSlotBase + c);
         const DepthUnderDrawKind depthPending = rs.DepthUnderDraw().Peek(
             static_cast<uint32_t>(viewId), static_cast<uint8_t>(DepthPassType::ShadowCascade), c);
@@ -319,7 +487,7 @@ void ShadowMapRenderFeature::PlanCascadeMotionFrame(Rendering::RenderGraph::RGFr
         if (tintDeclares)
         {
             const CascadeRenderInputs tintIn = BuildCascadeCacheInputs(
-                rs, viewId, *frameData, c, tintPhys, res, tintContrib, m_FitFreezeEnabled,
+                rs, viewId, *frameData, c, tintPhys, res, tintContrib, m_FitFreezeEnabled, CasterOutlineCulls(),
                 m_CascadeShadowCache, CascadeShadowCache::kTintSlotBase + c);
             const DepthUnderDrawKind tintPending = rs.DepthUnderDraw().Peek(
                 static_cast<uint32_t>(viewId),
@@ -330,53 +498,95 @@ void ShadowMapRenderFeature::PlanCascadeMotionFrame(Rendering::RenderGraph::RGFr
                        std::memcmp((*fits)[c].LightVP.Data(), (*tintFits)[c].LightVP.Data(),
                                    16 * sizeof(float)) == 0;
         }
+        depthInputs[c] = depthIn;
+        dirtyMask |= depthCause != CascadeCacheDirtyCause::Cached ? 1u << c : 0u;
         const CascadeCacheDirtyCause* pairTintCause = tintDeclares ? &tintCause : nullptr;
         classes[c] = ClassifyCascadePair(depthCause, pairTintCause, lockstep);
         if (IsCameraMotionPair(classes[c], depthCause, pairTintCause))
             source = CascadeMotionSource::Camera;
         if (fits && (*fits)[c].Valid)
+        {
             staleness[c] = frame.FrameIndex() - (*fits)[c].FrameStamp;
+            turn.NeedTexels[c] = LightTurnNeedTexels((*fits)[c], *frameData, c, res);
+            if (ContentHoldsUnderLightTurn((*fits)[c], *frameData, c, cameraViewProjRel))
+                turn.CameraStillMask |= 1u << c;
+        }
     }
 
     plan.DeferMask = m_MotionScheduler
-                         .PlanFrame(static_cast<uint32_t>(viewId), numCascades, classes, staleness,
+                         .PlanFrame(static_cast<uint32_t>(viewId), numCascades, classes, staleness, turn,
                                     cap, m_MotionMaxAge, source)
                          .DeferMask;
+    // A planned deferral whose retained casters miss a place that this frame's readers sample is cancelled: the pair
+    // draws now, and no reader samples a layer culled for an older camera. The other pairs keep their plan.
+    for (uint32_t c = 0; c < numCascades; ++c)
+    {
+        if ((plan.DeferMask >> c & 1u) != 0u && fits &&
+            !RetainedLayersServeReaders((*fits)[c], tintDeclares && tintFits ? &(*tintFits)[c] : nullptr, *frameData,
+                                        c, readers))
+        {
+            plan.DeferMask &= ~(1u << c);
+            m_MotionScheduler.CancelDeferral(static_cast<uint32_t>(viewId));
+        }
+    }
     m_MotionPlanByView[viewId] = plan;
+    // The declares run nearest first, so the cascades that draw compete here for the view's static capture.
+    m_CascadeShadowCache.ReserveStaticCapture(viewId, plan.FrameStamp, std::span(depthInputs).first(numCascades),
+                                              dirtyMask & ~plan.DeferMask);
+
+    // Both depth and tint keep the retained layer. The world scatter was scheduled earlier
+    // and can now omit these slices without changing the other views' range offsets.
+    if (plan.DeferMask != 0)
+    {
+        if (auto* streams = rs.GetDrawStreamBuilder())
+            streams->LimitCascadeScatters(frame, static_cast<uint32_t>(viewId), plan.DeferMask,
+                                          GPUDrawStreamBuilder::CascadeScatter::Deferred);
+    }
 }
 
-bool ShadowMapRenderFeature::IsCascadeDeferredThisFrame(Rendering::ViewId viewId,
-                                                        uint64_t frameStamp,
-                                                        uint32_t cascadeIndex) const
+ShadowMapRenderFeature::MotionFramePlan ShadowMapRenderFeature::GetMotionFramePlan(
+    Rendering::ViewId viewId, uint64_t frameStamp) const
 {
     const auto it = m_MotionPlanByView.find(viewId);
-    return it != m_MotionPlanByView.end() && it->second.FrameStamp == frameStamp &&
-           cascadeIndex < 32 && ((it->second.DeferMask >> cascadeIndex) & 1u) != 0;
+    return it != m_MotionPlanByView.end() && it->second.FrameStamp == frameStamp ? it->second : MotionFramePlan{};
+}
+
+void ShadowMapRenderFeature::CommitTintLayer(Rendering::ViewId viewId, uint32_t cascadeIndex, uint64_t frameStamp,
+                                              const CascadeRenderInputs& inputs, CascadeShadowCache::LayerUpdate update)
+{
+    m_CascadeShadowCache.OnRendered(viewId, CascadeShadowCache::kTintSlotBase + cascadeIndex, inputs, update,
+                                    CullUsedDeclaredFit(viewId));
+    CascadeContentFit& fit = m_TintContentFit[viewId][cascadeIndex];
+    fit.LightVP = inputs.LightVP;
+    fit.CasterOutline = inputs.CasterOutline;
+    fit.FrameStamp = frameStamp;
+    fit.Valid = true;
 }
 
 ShadowMapRenderFeature::StaticCasterLayerRG ShadowMapRenderFeature::ImportStaticCasterLayerRG(
-    Rendering::RenderGraph::RGFrame& frame, ViewId viewId, uint32_t numCascades)
+    Rendering::RenderGraph::RGFrame& frame, ViewId viewId)
 {
     ImportedStaticCasterLayer& imported = m_StaticCasterLayerByView.GetOrInsert(viewId);
     if (imported.ImportedFor.IsFor(frame))
         return imported.Layer;
 
-    // One depth layer per cascade, of the cascade array's size. The layer copies need the transfer usage.
-    Rendering::TextureDesc desc{};
-    desc.width = GetConfig().Resolution;
-    desc.height = GetConfig().Resolution;
-    desc.depth = 1;
-    desc.mipLevels = 1;
-    desc.arrayLayers = numCascades;
-    desc.format = static_cast<uint32_t>(Rendering::TextureFormat::D32_FLOAT);
+    // One depth layer per layer of the cascade array, as SunShadowMapBytesPerView counts it. The layer copies need
+    // the transfer usage.
+    Rendering::TextureDesc desc = CascadeLayersDesc(m_Config.NumCascades);
     desc.usage = static_cast<uint32_t>(Rendering::TextureUsage::DepthStencil | Rendering::TextureUsage::TransferSrc |
                                        Rendering::TextureUsage::TransferDst);
-    desc.sampleCount = 1;
     if (imported.PoolName.empty())
         imported.PoolName = "ShadowStaticLayers.View" + std::to_string(static_cast<uint32_t>(viewId));
     desc.debugName = imported.PoolName.c_str();
     imported.Layer = {};
     imported.Layer.Texture = frame.ImportPersistentTexture(imported.PoolName.c_str(), desc, &imported.Layer.Fresh);
+    // A copy that the device refused holds no physical: the view keeps no copy and draws all its casters.
+    if (imported.Layer.Texture.IsValid() && !frame.PhysicalTexture(imported.Layer.Texture).IsValid())
+    {
+        ReportSunShadowTextureNotAllocated(viewId, SunShadowTexture::StillCasterCopy, m_Config.Resolution,
+                                           Rendering::RenderGraph::EstimateBytes(desc));
+        imported.Layer = {};
+    }
     imported.ImportedFor.Stamp(frame);
     return imported.Layer;
 }
@@ -390,7 +600,7 @@ ShadowMapRenderFeature::StaticCasterLayerRG ShadowMapRenderFeature::GetStaticCas
 
 Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareCascadePass(
     Rendering::RenderGraph::RGFrame& frame, RenderServices& rs, const FeatureDeclareContext& ctx,
-    uint32_t cascadeIndex, const char* passName)
+    uint32_t cascadeIndex, const char* passSuffix)
 {
     namespace RenderGraph = Rendering::RenderGraph;
     const ViewId viewId = ctx.View;
@@ -404,7 +614,7 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareCascadePass(
     if (ctx.WorldAlreadyDeclared)
         Logger::Log::Error(
             "[RenderGraph] AddShadowCascadePassForView(view {}, cascade {}): the world pass already "
-            "declared — a later cascade derives WAR (the world samples frame N−1 shadows); "
+            "declared — a later cascade derives WAR (the world samples frame N-1 shadows); "
             "declare producers BEFORE the world pass",
             viewId, cascadeIndex);
 
@@ -414,22 +624,28 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareCascadePass(
     const RenderGraph::RGTexture shadowArr = rs.ImportShadowMapArrayRG(frame, viewId, ctx.Seam);
     if (!shadowArr.IsValid())
     {
-        frame.NoteSkippedPass(passName, RenderGraph::RGFrame::RGSkippedPassState::MissingInput);
+        NoteSkippedPass(frame, ctx, passSuffix, RenderGraph::RGFrame::RGSkippedPassState::MissingInput);
         return {};
     }
 
     const CascadeFrameData* frameData = GetCachedFrameData(viewId);
     if (!frameData || cascadeIndex >= frameData->NumCascades)
     {
-        frame.NoteSkippedPass(passName, RenderGraph::RGFrame::RGSkippedPassState::MissingInput);
+        NoteSkippedPass(frame, ctx, passSuffix, RenderGraph::RGFrame::RGSkippedPassState::MissingInput);
         return {};
     }
 
     const uint32_t res = GetConfig().Resolution;
     const Rendering::ViewDesc* viewDesc = rs.Views().FindViewDesc(viewId);
-    const StaticCasterLayerRG staticLayer = viewDesc && KeepsStaticCasterLayer(*viewDesc, cascadeIndex)
-                                                ? ImportStaticCasterLayerRG(frame, viewId, frameData->NumCascades)
-                                                : StaticCasterLayerRG{};
+    // A cascade whose static records do not pay for the copy imports no layer. When no cascade of the view imports
+    // the view's array, the pool frees it after its age. A later turn-on allocates the array again: one array per
+    // view, only after it was idle for the pool's limit.
+    const uint32_t cacheSlot = CascadeShadowCache::kDepthSlotBase + cascadeIndex;
+    const bool layerEligible = viewDesc && KeepsStaticCasterLayer(*viewDesc, cascadeIndex);
+    const StaticCasterLayerRG staticLayer =
+        layerEligible && m_CascadeShadowCache.KeepsStaticLayer(viewId, cacheSlot)
+            ? ImportStaticCasterLayerRG(frame, viewId)
+            : StaticCasterLayerRG{};
 
     // Static-scene cascade cache (GE_SHADOW_STATIC_CACHE, default ON; =0
     // forces the always-render baseline): when
@@ -439,11 +655,10 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareCascadePass(
     // above (the point-shadow L1a contract, cascade edition). Evaluated even
     // when disabled so the periodic stats measure the achievable hit rate; a
     // miss falls through to the normal declare and commits via OnRendered.
-    const uint32_t cacheSlot = CascadeShadowCache::kDepthSlotBase + cascadeIndex;
     CascadeRenderInputs cacheIn = BuildCascadeCacheInputs(
         rs, viewId, *frameData, cascadeIndex,
         static_cast<uint64_t>(frame.PhysicalTexture(shadowArr)), res,
-        rs.HasDepthCommands(viewId, DepthPassType::ShadowCascade), m_FitFreezeEnabled,
+        rs.HasDepthCommands(viewId, DepthPassType::ShadowCascade), m_FitFreezeEnabled, CasterOutlineCulls(),
         m_CascadeShadowCache, cacheSlot);
     if (staticLayer.Texture.IsValid())
         cacheIn.StaticLayerId = static_cast<uint64_t>(frame.PhysicalTexture(staticLayer.Texture));
@@ -457,29 +672,55 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareCascadePass(
         viewId, cacheSlot,
         rs.DepthUnderDraw().Consume(static_cast<uint32_t>(viewId),
                                     static_cast<uint8_t>(DepthPassType::ShadowCascade), cascadeIndex));
-    if (m_CascadeShadowCache
-            .Evaluate(viewId, cacheSlot, frame.FrameIndex(), cacheIn, IsStaticShadowCacheEnabled(),
-                      /*includeCameraInSettle=*/m_FitFreezeEnabled)
-            .Skip)
+    const CascadeShadowCache::Decision decision = m_CascadeShadowCache.Evaluate(
+        viewId, cacheSlot, frame.FrameIndex(), cacheIn, IsStaticShadowCacheEnabled(),
+        /*includeCameraInSettle=*/m_FitFreezeEnabled);
+    if (decision.Skip)
     {
+        CountCascadeOutcome(rs, viewId, cascadeIndex, CascadeFrameOutcome::Cached, decision.Cause);
         // Cached skip: the retained content is byte-identical to the current
         // fit, so refresh its stamp — the motion scheduler's staleness input
         // measures drift, and provably-current content has none.
         if (const auto it = m_CascadeContentFit.find(viewId);
             it != m_CascadeContentFit.end() && it->second[cascadeIndex].Valid)
             it->second[cascadeIndex].FrameStamp = frame.FrameIndex();
-        frame.NoteSkippedPass(passName, RenderGraph::RGFrame::RGSkippedPassState::Cached);
+        NoteSkippedPass(frame, ctx, passSuffix, RenderGraph::RGFrame::RGSkippedPassState::Cached);
         return {};
+    }
+    // OnScheduleCulling skipped GPU culling and draw-stream scatter for this cascade;
+    // mark MissedDraws to force a full re-cull next frame and never commit a blank layer.
+    const bool cullSkippedMidFrameMiss = IsCascadeCullSkipped(viewId, cascadeIndex);
+    if (cullSkippedMidFrameMiss)
+    {
+        rs.DepthUnderDraw().Mark(static_cast<uint32_t>(viewId),
+                                 static_cast<uint8_t>(DepthPassType::ShadowCascade), cascadeIndex,
+                                 DepthUnderDrawKind::MissedDraws);
+        Logger::Log::Warning(
+            "[ShadowMap] View {} cascade {} missed static cache after cull skip (cause {}); "
+            "scheduling full re-cull next frame",
+            viewId, cascadeIndex, CascadeCacheDirtyCauseName(decision.Cause));
+        const bool retainedLayerValid = decision.Cause != CascadeCacheDirtyCause::FirstRender &&
+                                        decision.Cause != CascadeCacheDirtyCause::PhysicalChanged;
+        if (retainedLayerValid)
+        {
+            CountCascadeOutcome(rs, viewId, cascadeIndex, CascadeFrameOutcome::Held, decision.Cause);
+            NoteSkippedPass(frame, ctx, passSuffix, RenderGraph::RGFrame::RGSkippedPassState::MissingInput);
+            return {};
+        }
     }
     // Motion round-robin deferral (GE_SHADOW_MOTION_CAP): the frame plan chose
     // to keep this cascade's retained layer for one more frame. No pass, no
     // OnRendered — the cache record and content fit keep describing the
     // retained content, and BuildShadowDataGPU samples it through that fit.
-    if (IsCascadeDeferredThisFrame(viewId, frame.FrameIndex(), cascadeIndex))
+    const auto plan = GetMotionFramePlan(viewId, frame.FrameIndex());
+    if ((plan.DeferMask & (1u << cascadeIndex)) != 0)
     {
-        frame.NoteSkippedPass(passName, RenderGraph::RGFrame::RGSkippedPassState::Deferred);
+        CountCascadeOutcome(rs, viewId, cascadeIndex, CascadeFrameOutcome::Deferred, decision.Cause);
+        NoteSkippedPass(frame, ctx, passSuffix, RenderGraph::RGFrame::RGSkippedPassState::Deferred);
         return {};
     }
+    CountCascadeOutcome(rs, viewId, cascadeIndex, CascadeFrameOutcome::Drawn, decision.Cause);
+    const char* passName = KeptPassName(ctx, passSuffix);
 
     // Cascade light VP as the camera, written at declaration. An orthographic light has no
     // eye: viewProjRel is the fit's rebased light VP in the main camera's sector, so
@@ -522,34 +763,57 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareCascadePass(
     // A cascade that keeps a static layer draws in one of the StaticCasterLayerMode modes.
     StaticCasterLayerMode staticMode = StaticCasterLayerMode::Full;
     std::optional<DepthOnlyPassParamsRG> referenceParams;
-    if (staticLayer.Texture.IsValid())
+    // A cascade that keeps no layer still runs the keep rule, which turns the layer on again.
+    GPUDrawStreamBuilder* streams = rs.GetDrawStreamBuilder();
+    if (!cullSkippedMidFrameMiss && (staticLayer.Texture.IsValid() || layerEligible))
     {
         // The test seam's one branch: log the cascade's newest check, and keep this frame's params for a reference
         // pass.
-        if (m_VerifyStaticCasterLayers)
+        if (m_VerifyStaticCasterLayers && staticLayer.Texture.IsValid())
         {
             ResolveStaticLayerVerify(viewId, cascadeIndex);
             referenceParams = params;
         }
-        // A fresh physical holds no earlier capture. Like InvalidateView for a fresh array, it starts the capture
-        // delay over: the backoff measures how long one layer's key held.
+        // A fresh physical holds no earlier capture. The static content still holds, so the slot can capture at once.
         if (staticLayer.Fresh)
             m_CascadeShadowCache.DropStaticLayer(viewId, cacheSlot, CascadeCacheDirtyCause::PhysicalChanged);
+        // A capture freezes this frame's draw list, so the declaration must have reused the cull's fit.
+        const auto fit = m_ViewFits.find(viewId);
+        const bool refitAfterCull = fit != m_ViewFits.end() && fit->second.RefitAfterCull;
+        StaticCasterCount count{};
+        if (streams)
+        {
+            count.ScatterFrame = streams->FrameStamp();
+            if (const std::optional<uint64_t> since = m_CascadeShadowCache.StaticCountRequest(viewId, cacheSlot))
+                count.Records = streams->NewestShadowStaticCasters(static_cast<uint32_t>(viewId),
+                                                                   static_cast<uint8_t>(cascadeIndex), *since);
+        }
         staticMode = m_CascadeShadowCache.EvaluateStaticLayer(viewId, cacheSlot, frame.FrameIndex(), cacheIn,
-                                                              IsStaticShadowCacheEnabled());
+                                                              IsStaticShadowCacheEnabled() && !refitAfterCull, count);
     }
 
     RenderGraph::RGPass pass;
     if (staticMode == StaticCasterLayerMode::Full)
     {
+        // A slot that waits for a count keeps the class writes of the full pass's scatter.
+        if (streams && !m_CascadeShadowCache.StaticCountRequest(viewId, cacheSlot))
+            streams->LimitCascadeScatters(frame, static_cast<uint32_t>(viewId), 1u << cascadeIndex,
+                                          GPUDrawStreamBuilder::CascadeScatter::HeadsOnly);
         pass = DeclareCascadeDepthPass(frame, rs, ctx, shadowArr, cascadeIndex, cascadeIndex, passName,
                                        RenderGraph::RGLoadOp::Clear, std::move(params), cacheIn,
-                                       /*commitsRender=*/true);
+                                       /*commitsRender=*/!cullSkippedMidFrameMiss);
     }
     else
     {
         using CasterClass = Rendering::GPUDrawStreamBuilder::CasterClass;
-        const std::string name(passName);
+        // AddPass copies its name immediately. Reuse the prefix for the dynamic draw.
+        constexpr char kDynamic[] = ".Dynamic";
+        const char* copySuffix = staticMode == StaticCasterLayerMode::Capture ? ".StaticCapture" : ".StaticRestore";
+        const size_t prefixSize = std::strlen(passName);
+        const size_t copyBytes = std::strlen(copySuffix) + 1;
+        const auto name = frame.AllocateArrayForOverwrite<char>(prefixSize + std::max(copyBytes, sizeof(kDynamic)));
+        std::memcpy(name.data(), passName, prefixSize);
+        std::memcpy(name.data() + prefixSize, copySuffix, copyBytes);
         if (staticMode == StaticCasterLayerMode::Capture)
         {
             DepthOnlyPassParamsRG staticParams = params;
@@ -558,21 +822,22 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareCascadePass(
                                     RenderGraph::RGLoadOp::Clear, std::move(staticParams), cacheIn,
                                     /*commitsRender=*/false);
             // Each cascade copies to and from its own layer of the view's static layers.
-            DeclareStaticLayerCopy(frame, (name + ".StaticCapture").c_str(), shadowArr, cascadeIndex,
+            DeclareStaticLayerCopy(frame, name.data(), shadowArr, cascadeIndex,
                                    staticLayer.Texture, cascadeIndex, viewId, cacheSlot, cacheIn, /*captures=*/true);
             frame.MarkPersistentTextureInitialized(staticLayer.Texture);
         }
         else
         {
-            DeclareStaticLayerCopy(frame, (name + ".StaticRestore").c_str(), staticLayer.Texture, cascadeIndex,
+            DeclareStaticLayerCopy(frame, name.data(), staticLayer.Texture, cascadeIndex,
                                    shadowArr, cascadeIndex, viewId, cacheSlot, cacheIn, /*captures=*/false);
         }
+        std::memcpy(name.data() + prefixSize, kDynamic, sizeof(kDynamic));
         params.DrawnCasterClass = CasterClass::Dynamic;
         pass = DeclareCascadeDepthPass(frame, rs, ctx, shadowArr, cascadeIndex, cascadeIndex,
-                                       (name + ".Dynamic").c_str(), RenderGraph::RGLoadOp::Load, std::move(params),
+                                       name.data(), RenderGraph::RGLoadOp::Load, std::move(params),
                                        cacheIn, /*commitsRender=*/true);
         if (referenceParams)
-            DeclareStaticLayerVerify(frame, rs, ctx, shadowArr, cascadeIndex, name, std::move(*referenceParams),
+            DeclareStaticLayerVerify(frame, rs, ctx, shadowArr, cascadeIndex, passName, std::move(*referenceParams),
                                      staticMode);
     }
 
@@ -584,6 +849,11 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareCascadePass(
     cf.Sector = frameData->RenderOriginSector;
     cf.OrthoHalfExtent = frameData->OrthoHalfExtent[cascadeIndex];
     cf.DepthSpan = frameData->DepthSpan[cascadeIndex];
+    cf.LightDirection = frameData->LightDirection;
+    cf.CameraViewProj = rs.Views().ResolveCameraData(viewId).viewProjRel;
+    cf.SliceNearSplit = SliceNearSplit(*frameData, cascadeIndex);
+    cf.SliceFarSplit = frameData->SplitDistances[cascadeIndex];
+    cf.CasterOutline = frameData->CasterOutline[cascadeIndex];
     cf.FrameStamp = frame.FrameIndex();
     cf.Valid = true;
     ++m_DeclaredCascadePassesThisFrame;
@@ -600,14 +870,16 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareCascadeDepthPass(
     RenderServices* rsPtr = &rs;
     const ViewId viewId = ctx.View;
     const uint32_t cacheSlot = CascadeShadowCache::kDepthSlotBase + cascadeIndex;
+    params.PlanSlot = rs.DepthDrawPlans().AcquireSlot(params);
+    const uint32_t drawCount = DepthPassDrawCount(params, rs.MakeDepthDrawServices());
     return frame.AddPass(
         passName, Rendering::PassPhase::kEarlySetup,
-        [&ctx, target, targetLayer, cascadeIndex, load](RenderGraph::RGPassBuilder& p)
+        [&ctx, target, targetLayer, cascadeIndex, load, drawCount](RenderGraph::RGPassBuilder& p)
         {
-            // A2.4-P0-R: each directional depth cascade renders into its own array
-            // layer with a self-contained exec (own viewport/scissor + per-draw
-            // binds), so the 4 cascades record into workers concurrently.
-            p.RecordInSecondary();
+            // Each directional depth cascade renders into its own array layer with a
+            // self-contained exec (own viewport/scissor + per-draw binds), so the
+            // cascades record on workers at the same time.
+            p.AllowRecordOnWorker(drawCount);
             // Builder runs synchronously inside AddPass — it MAY read ctx.
             if (ctx.SkinPaletteAtlas.IsValid())
                 p.Read(ctx.SkinPaletteAtlas);
@@ -639,14 +911,15 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareCascadeDepthPass(
             // shadowed) which the static cache would then freeze.
             p.PreventCulling();
         },
-        [this, rsPtr, params = std::move(params), viewId, cacheSlot, cacheIn,
-         commitsRender](RenderGraph::RGContext& c) mutable
+        [this, rsPtr, params = std::move(params), viewId, cacheSlot, cacheIn, commitsRender,
+         cullUsedFit = CullUsedDeclaredFit(viewId)](RenderGraph::RGContext& c) mutable
         {
             RecordDepthOnlyPass(c, std::move(params), rsPtr->MakeDepthDrawServices());
             // Settle stamp only: this records that the layer was actually
             // rasterized. The fit receivers use is committed at declare.
             if (commitsRender)
-                m_CascadeShadowCache.OnRendered(viewId, cacheSlot, cacheIn);
+                m_CascadeShadowCache.OnRendered(viewId, cacheSlot, cacheIn, CascadeShadowCache::LayerUpdate::Draw,
+                                                cullUsedFit);
         });
 }
 
@@ -789,7 +1062,7 @@ ShadowMapRenderFeature::ResolveStaticLayerVerify(ViewId viewId, uint32_t cascade
 
 Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareTransmittancePass(
     Rendering::RenderGraph::RGFrame& frame, RenderServices& rs, const FeatureDeclareContext& ctx,
-    uint32_t cascadeIndex, const Mathematics::Vector3& lightDirWS, const char* passName)
+    uint32_t cascadeIndex, const Mathematics::Vector3& lightDirWS, const char* passSuffix)
 {
     namespace RenderGraph = Rendering::RenderGraph;
     const ViewId viewId = ctx.View;
@@ -821,43 +1094,37 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareTransmittancePass(
     const RenderGraph::RGTexture tintArr = rs.ImportTransmittanceShadowArrayRG(frame, viewId, ctx.Seam);
     if (!shadowArr.IsValid() || !tintArr.IsValid())
     {
-        frame.NoteSkippedPass(passName, RenderGraph::RGFrame::RGSkippedPassState::MissingInput);
+        NoteSkippedPass(frame, ctx, passSuffix, RenderGraph::RGFrame::RGSkippedPassState::MissingInput);
         return {};
     }
 
     const CascadeFrameData* frameData = GetCachedFrameData(viewId);
     if (!frameData || cascadeIndex >= frameData->NumCascades)
     {
-        frame.NoteSkippedPass(passName, RenderGraph::RGFrame::RGSkippedPassState::MissingInput);
+        NoteSkippedPass(frame, ctx, passSuffix, RenderGraph::RGFrame::RGSkippedPassState::MissingInput);
         return {};
     }
 
     const uint32_t res = GetConfig().Resolution;
 
-    // Static-scene cache, tint family: the tint layer's content is a function
-    // of the SAME inputs as the depth cascade (fit + camera + caster epoch)
-    // plus its own pooled physical. Contributor pin: the tint depth-tests
-    // read-only against the OPAQUE cascade layer, and contributor emitters
-    // (terrain/ocean) only queue ShadowCascade commands — a tint-only
-    // HasDepthCommands probe would be constant-false. Pin the tint whenever
-    // EITHER family carries contributor commands, so cached tint can never
-    // pair with fresher contributor-written opaque depth.
+    // Tint tests the opaque depth, so contributors to either family prevent an
+    // ordinary cache hit. A proven empty tint is independent of opaque depth,
+    // but a contributor writing tint still rules out retaining the clear.
     const uint32_t cacheSlot = CascadeShadowCache::kTintSlotBase + cascadeIndex;
     const CascadeRenderInputs cacheIn = BuildCascadeCacheInputs(
         rs, viewId, *frameData, cascadeIndex,
         static_cast<uint64_t>(frame.PhysicalTexture(tintArr)), res,
         rs.HasDepthCommands(viewId, DepthPassType::ShadowCascade) ||
             rs.HasDepthCommands(viewId, DepthPassType::TransmittanceCascade),
-        m_FitFreezeEnabled, m_CascadeShadowCache, cacheSlot);
+        m_FitFreezeEnabled, CasterOutlineCulls(), m_CascadeShadowCache, cacheSlot);
     m_CascadeShadowCache.MarkUnderDrew(
         viewId, cacheSlot,
         rs.DepthUnderDraw().Consume(static_cast<uint32_t>(viewId),
                                     static_cast<uint8_t>(DepthPassType::TransmittanceCascade),
                                     cascadeIndex));
-    if (m_CascadeShadowCache
-            .Evaluate(viewId, cacheSlot, frame.FrameIndex(), cacheIn, IsStaticShadowCacheEnabled(),
-                      /*includeCameraInSettle=*/m_FitFreezeEnabled)
-            .Skip)
+    const auto decision = m_CascadeShadowCache.Evaluate(viewId, cacheSlot, frame.FrameIndex(), cacheIn,
+                                                        IsStaticShadowCacheEnabled(), m_FitFreezeEnabled);
+    if (decision.Skip)
     {
         // Cached skip: the retained tint content is byte-identical to the
         // current fit — refresh its stamp so the pair-lockstep gate keeps
@@ -865,7 +1132,7 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareTransmittancePass(
         if (const auto it = m_TintContentFit.find(viewId);
             it != m_TintContentFit.end() && it->second[cascadeIndex].Valid)
             it->second[cascadeIndex].FrameStamp = frame.FrameIndex();
-        frame.NoteSkippedPass(passName, RenderGraph::RGFrame::RGSkippedPassState::Cached);
+        NoteSkippedPass(frame, ctx, passSuffix, RenderGraph::RGFrame::RGSkippedPassState::Cached);
         return {};
     }
     // Motion round-robin deferral: the tint twin follows its depth cascade's
@@ -874,9 +1141,21 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareTransmittancePass(
     // plan phase already canceled the deferral if EITHER family carried a
     // correctness-class cause or the families' content fits desynced
     // (transmission-visibility gap).
-    if (IsCascadeDeferredThisFrame(viewId, frame.FrameIndex(), cascadeIndex))
+    const auto plan = GetMotionFramePlan(viewId, frame.FrameIndex());
+    if ((plan.DeferMask & (1u << cascadeIndex)) != 0)
     {
-        frame.NoteSkippedPass(passName, RenderGraph::RGFrame::RGSkippedPassState::Deferred);
+        NoteSkippedPass(frame, ctx, passSuffix, RenderGraph::RGFrame::RGSkippedPassState::Deferred);
+        return {};
+    }
+
+    // A clear has no fit dependence. After the paired motion decision, a known
+    // neutral physical layer is already the exact output of another empty pass.
+    const bool empty = (plan.EmptyTintMask & (1u << cascadeIndex)) != 0;
+    if (empty && decision.HasNeutralTint)
+    {
+        CommitTintLayer(viewId, cascadeIndex, frame.FrameIndex(), cacheIn,
+                        CascadeShadowCache::LayerUpdate::RetainClearTint);
+        NoteSkippedPass(frame, ctx, passSuffix, RenderGraph::RGFrame::RGSkippedPassState::Cached);
         return {};
     }
 
@@ -926,13 +1205,11 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareTransmittancePass(
 
     RenderServices* rsPtr = &rs;
     const RenderGraph::RGPass pass = frame.AddPass(
-        passName, Rendering::PassPhase::kEarlySetup,
+        KeptPassName(ctx, passSuffix), Rendering::PassPhase::kEarlySetup,
         [&ctx, shadowArr, tintArr, cascadeIndex](RenderGraph::RGPassBuilder& p)
         {
-            // A2.4-P0-R: same self-contained RecordDepthOnlyPass exec as the depth
-            // cascades (own viewport/scissor + per-draw binds), per-layer attach
-            // isolation on both the tint color and the read-only depth.
-            p.RecordInSecondary();
+            // Records inline, not on a worker: the exec writes m_TintContentFit, a map
+            // without a lock, and two tint cascades would write it at the same time.
             if (ctx.SkinPaletteAtlas.IsValid())
                 p.Read(ctx.SkinPaletteAtlas);
             else if (ctx.HasPendingSkinnedInstances)
@@ -966,16 +1243,13 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareTransmittancePass(
             p.AttachDepth(shadowArr, dops, RenderGraph::RGDepthAccess::ReadOnly,
                           RenderGraph::RGRange{.BaseLayer = cascadeIndex, .LayerCount = 1});
         },
-        [this, rsPtr, params = std::move(params), viewId, cacheSlot, cacheIn, cascadeIndex,
-         lightVP = frameData->LightVP[cascadeIndex],
+        [this, rsPtr, params = std::move(params), viewId, cacheIn, cascadeIndex, empty,
          frameStamp = frame.FrameIndex()](RenderGraph::RGContext& c) mutable
         {
-            RecordDepthOnlyPass(c, std::move(params), rsPtr->MakeDepthDrawServices());
-            m_CascadeShadowCache.OnRendered(viewId, cacheSlot, cacheIn);
-            CascadeContentFit& cf = m_TintContentFit[viewId][cascadeIndex];
-            cf.LightVP = lightVP;
-            cf.FrameStamp = frameStamp;
-            cf.Valid = true;
+            if (!empty)
+                RecordDepthOnlyPass(c, std::move(params), rsPtr->MakeDepthDrawServices());
+            CommitTintLayer(viewId, cascadeIndex, frameStamp, cacheIn,
+                            empty ? CascadeShadowCache::LayerUpdate::ClearTint : CascadeShadowCache::LayerUpdate::Draw);
         });
     return pass;
 }
@@ -997,7 +1271,7 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareAreaPass(
     if (ctx.WorldAlreadyDeclared)
         Logger::Log::Error(
             "[RenderGraph] AddAreaShadowPassForView(view {}): the world pass already declared — a "
-            "later area pass derives WAR (the world samples frame N−1 shadows); declare "
+            "later area pass derives WAR (the world samples frame N-1 shadows); declare "
             "producers BEFORE the world pass",
             viewId);
 
@@ -1016,10 +1290,9 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareAreaPass(
     td.usage = static_cast<uint32_t>(Rendering::TextureUsage::DepthStencil)
              | static_cast<uint32_t>(Rendering::TextureUsage::ShaderResource);
     td.sampleCount = 1;
-    const std::string mapName =
-        "AreaShadowMap.View" + std::to_string(static_cast<uint32_t>(viewId));
-    td.debugName = mapName.c_str();
-    const RenderGraph::RGTexture areaMap = frame.ImportPersistentTexture(mapName.c_str(), td);
+    const auto mapName = FormatFixedName<kShadowViewNameCapacity>("AreaShadowMap.View", static_cast<uint32_t>(viewId));
+    td.debugName = mapName.data();
+    const RenderGraph::RGTexture areaMap = frame.ImportPersistentTexture(mapName.data(), td);
     if (!areaMap.IsValid())
         return {};
     // The world pass binds ge_areaShadowMap with these samplers; ensure they
@@ -1072,18 +1345,20 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareAreaPass(
     params.ViewportWidth = res;
     params.ViewportHeight = res;
     params.Resources = rs.BuildShadowPassResources(ctx.Seam, frame, viewId, cam.Buffer, cam.Offset);
+    params.PlanSlot = rs.DepthDrawPlans().AcquireSlot(params);
 
-    const std::string passName =
-        "AreaShadow[View#" + std::to_string(static_cast<uint32_t>(viewId)) + "]";
+    const auto passName =
+        FormatFixedName<kShadowViewNameCapacity>("AreaShadow[View#", static_cast<uint32_t>(viewId), "]");
 
     RenderServices* rsPtr = &rs;
+    const uint32_t drawCount = DepthPassDrawCount(params, rs.MakeDepthDrawServices());
     return frame.AddPass(
-        passName.c_str(), Rendering::PassPhase::kEarlySetup,
-        [&ctx, areaMap](RenderGraph::RGPassBuilder& p)
+        passName.data(), Rendering::PassPhase::kEarlySetup,
+        [&ctx, areaMap, drawCount](RenderGraph::RGPassBuilder& p)
         {
-            // A2.4-P0-R: self-contained RecordDepthOnlyPass exec over a dedicated
-            // depth target — worker-recordable like the cascades.
-            p.RecordInSecondary();
+            // Self-contained RecordDepthOnlyPass exec over a dedicated depth
+            // target — worker-recordable like the cascades.
+            p.AllowRecordOnWorker(drawCount);
             if (ctx.SkinPaletteAtlas.IsValid())
                 p.Read(ctx.SkinPaletteAtlas);
             else if (ctx.HasPendingSkinnedInstances)
@@ -1127,7 +1402,7 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareSpotPass(
     if (ctx.WorldAlreadyDeclared)
         Logger::Log::Error(
             "[RenderGraph] AddSpotShadowPassForView(view {}): the world pass already declared — a "
-            "later spot pass derives WAR (the world samples frame N−1 shadows); declare "
+            "later spot pass derives WAR (the world samples frame N-1 shadows); declare "
             "producers BEFORE the world pass",
             viewId);
 
@@ -1141,10 +1416,9 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareSpotPass(
     td.usage = static_cast<uint32_t>(Rendering::TextureUsage::DepthStencil)
              | static_cast<uint32_t>(Rendering::TextureUsage::ShaderResource);
     td.sampleCount = 1;
-    const std::string mapName =
-        "SpotShadowMap.View" + std::to_string(static_cast<uint32_t>(viewId));
-    td.debugName = mapName.c_str();
-    const RenderGraph::RGTexture spotMap = frame.ImportPersistentTexture(mapName.c_str(), td);
+    const auto mapName = FormatFixedName<kShadowViewNameCapacity>("SpotShadowMap.View", static_cast<uint32_t>(viewId));
+    td.debugName = mapName.data();
+    const RenderGraph::RGTexture spotMap = frame.ImportPersistentTexture(mapName.data(), td);
     if (!spotMap.IsValid())
         return {};
 
@@ -1192,18 +1466,20 @@ Rendering::RenderGraph::RGPass ShadowMapRenderFeature::DeclareSpotPass(
     params.ViewportWidth = res;
     params.ViewportHeight = res;
     params.Resources = rs.BuildShadowPassResources(ctx.Seam, frame, viewId, cam.Buffer, cam.Offset);
+    params.PlanSlot = rs.DepthDrawPlans().AcquireSlot(params);
 
-    const std::string passName =
-        "SpotShadow[View#" + std::to_string(static_cast<uint32_t>(viewId)) + "]";
+    const auto passName =
+        FormatFixedName<kShadowViewNameCapacity>("SpotShadow[View#", static_cast<uint32_t>(viewId), "]");
 
     RenderServices* rsPtr = &rs;
+    const uint32_t drawCount = DepthPassDrawCount(params, rs.MakeDepthDrawServices());
     return frame.AddPass(
-        passName.c_str(), Rendering::PassPhase::kEarlySetup,
-        [&ctx, spotMap](RenderGraph::RGPassBuilder& p)
+        passName.data(), Rendering::PassPhase::kEarlySetup,
+        [&ctx, spotMap, drawCount](RenderGraph::RGPassBuilder& p)
         {
-            // A2.4-P0-R: self-contained RecordDepthOnlyPass exec over a dedicated
-            // depth target — worker-recordable like the cascades.
-            p.RecordInSecondary();
+            // Self-contained RecordDepthOnlyPass exec over a dedicated depth
+            // target — worker-recordable like the cascades.
+            p.AllowRecordOnWorker(drawCount);
             if (ctx.SkinPaletteAtlas.IsValid())
                 p.Read(ctx.SkinPaletteAtlas);
             else if (ctx.HasPendingSkinnedInstances)
@@ -1295,7 +1571,7 @@ void ShadowMapRenderFeature::DeclarePointPasses(Rendering::RenderGraph::RGFrame&
     if (ctx.WorldAlreadyDeclared)
         Logger::Log::Error(
             "[RenderGraph] AddPointShadowPassesForView(view {}): the world pass already declared — "
-            "later point passes derive WAR (the world samples frame N−1 shadows); declare "
+            "later point passes derive WAR (the world samples frame N-1 shadows); declare "
             "producers BEFORE the world pass",
             viewId);
 
@@ -1310,10 +1586,10 @@ void ShadowMapRenderFeature::DeclarePointPasses(Rendering::RenderGraph::RGFrame&
              | static_cast<uint32_t>(Rendering::TextureUsage::ShaderResource);
     td.sampleCount = 1;
     td.flags = Rendering::TextureCreateFlags::ForceArrayView;
-    const std::string mapName =
-        "PointShadowAtlas.View" + std::to_string(static_cast<uint32_t>(viewId));
-    td.debugName = mapName.c_str();
-    const RenderGraph::RGTexture atlas = frame.ImportPersistentTexture(mapName.c_str(), td);
+    const auto mapName =
+        FormatFixedName<kShadowViewNameCapacity>("PointShadowAtlas.View", static_cast<uint32_t>(viewId));
+    td.debugName = mapName.data();
+    const RenderGraph::RGTexture atlas = frame.ImportPersistentTexture(mapName.data(), td);
     if (!atlas.IsValid())
         return;
 
@@ -1414,20 +1690,20 @@ void ShadowMapRenderFeature::DeclarePointPasses(Rendering::RenderGraph::RGFrame&
             params.ViewportHeight = tileRes;
             params.Resources =
                 rs.BuildShadowPassResources(ctx.Seam, frame, viewId, cam.Buffer, cam.Offset);
+            params.PlanSlot = rs.DepthDrawPlans().AcquireSlot(params);
 
-            const std::string passName = "PointShadow[View#" +
-                                         std::to_string(static_cast<uint32_t>(viewId)) + ".Slot" +
-                                         std::to_string(slot) + ".Face" + std::to_string(face) + "]";
+            const auto passName = FormatFixedName<kShadowViewNameCapacity>(
+                "PointShadow[View#", static_cast<uint32_t>(viewId), ".Slot", slot, ".Face", face, "]");
 
             RenderServices* rsPtr = &rs;
+            const uint32_t drawCount = DepthPassDrawCount(params, rs.MakeDepthDrawServices());
             frame.AddPass(
-                passName.c_str(), Rendering::PassPhase::kEarlySetup,
-                [&ctx, atlas, slot, face, globalSlice](RenderGraph::RGPassBuilder& p)
+                passName.data(), Rendering::PassPhase::kEarlySetup,
+                [&ctx, atlas, slot, face, globalSlice, drawCount](RenderGraph::RGPassBuilder& p)
                 {
-                    // A2.4-P0-R: each point face renders into its own atlas layer
-                    // with a self-contained exec (tile-local viewport + per-draw
-                    // binds) — the point-shadow arc's M2 fork-join slice.
-                    p.RecordInSecondary();
+                    // Each point face renders into its own atlas layer with a
+                    // self-contained exec (tile-local viewport + per-draw binds).
+                    p.AllowRecordOnWorker(drawCount);
                     if (ctx.SkinPaletteAtlas.IsValid())
                         p.Read(ctx.SkinPaletteAtlas);
                     else if (ctx.HasPendingSkinnedInstances)
@@ -1458,6 +1734,43 @@ void ShadowMapRenderFeature::DeclarePointPasses(Rendering::RenderGraph::RGFrame&
                 { RecordDepthOnlyPass(c, std::move(params), rsPtr->MakeDepthDrawServices()); });
         }
     }
+}
+
+float ShadowMapRenderFeature::LightTurnNeedTexels(const CascadeContentFit& content, const CascadeFrameData& frame,
+                                                 uint32_t c, uint32_t resolution)
+{
+    const float texel = 2.0f * frame.OrthoHalfExtent[c] / static_cast<float>(resolution);
+    // The same bits are no turn: a fused multiply-add leaves a residue in the cross product of a vector with itself.
+    if (texel <= 0.0f ||
+        std::memcmp(&content.LightDirection, &frame.LightDirection, sizeof(Mathematics::Vector3)) == 0)
+        return 0.0f;
+    // atan2 of the cross product keeps a step of a few thousandths of a degree that 1 - dot loses in fp32.
+    const Mathematics::Vector3& a = content.LightDirection;
+    const Mathematics::Vector3& b = frame.LightDirection;
+    const float angle = std::atan2(Mathematics::Vector3::Cross(a, b).Length(), Mathematics::Vector3::Dot(a, b));
+    return angle * frame.DepthSpan[c] / texel;
+}
+
+bool ShadowMapRenderFeature::ContentHoldsUnderLightTurn(const CascadeContentFit& content,
+                                                        const CascadeFrameData& frame, uint32_t c,
+                                                        const Mathematics::Matrix4x4& cameraViewProjRel)
+{
+    const float nearSplit = SliceNearSplit(frame, c);
+    return content.Valid && content.Sector == frame.RenderOriginSector &&
+           std::memcmp(&content.SliceNearSplit, &nearSplit, sizeof(float)) == 0 &&
+           std::memcmp(&content.SliceFarSplit, &frame.SplitDistances[c], sizeof(float)) == 0 &&
+           std::memcmp(&content.OrthoHalfExtent, &frame.OrthoHalfExtent[c], sizeof(float)) == 0 &&
+           std::memcmp(content.CameraViewProj.Data(), cameraViewProjRel.Data(), sizeof(Mathematics::Matrix4x4)) == 0;
+}
+
+void ShadowMapRenderFeature::CountCascadeOutcome(RenderServices& rs, Rendering::ViewId viewId,
+                                                 uint32_t cascadeIndex, CascadeFrameOutcome outcome,
+                                                 CascadeCacheDirtyCause cause)
+{
+    const Rendering::GPUDrawStreamBuilder* streams = rs.GetDrawStreamBuilder();
+    if (streams == nullptr || !streams->IsScatterStatsActive())
+        return;
+    m_CascadeShadowCache.CountOutcome(static_cast<uint32_t>(viewId), cascadeIndex, outcome, cause);
 }
 
 void ShadowMapRenderFeature::LogCascadeCacheStatsPeriodic(Rendering::ViewId viewId, bool enabled,

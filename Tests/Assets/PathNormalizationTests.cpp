@@ -540,6 +540,24 @@ TEST(PathNormalization, NonAsciiPathSurvivesFilesystemRoundTrip)
         << "Non-ASCII byte sequence was dropped or mojibake'd during filesystem round-trip.";
 }
 
+TEST(PathNormalization, ARowKeepsItsPathUnlessItIsAnotherFileOrOnlyTheKey)
+{
+    const bool hasLetterCase = GameEngine::kDefaultVolumeLetterCase == GameEngine::PathLetterCase::Kept;
+    EXPECT_TRUE(RowKeepsItsPath("Sounds/Bell.txt", "Sounds/Bell.txt"));
+    EXPECT_TRUE(RowKeepsItsPath("sounds/bell.txt", "sounds/bell.txt")) << "a file that has no capital letters";
+    EXPECT_EQ(RowKeepsItsPath("sounds/Bell.txt", "Sounds/Bell.txt"), !hasLetterCase);
+    EXPECT_EQ(RowKeepsItsPath("Sounds/Bell.txt", "sounds/bell.txt"), !hasLetterCase);
+    EXPECT_FALSE(RowKeepsItsPath("sounds/bell.txt", "Sounds/Bell.txt")) << "only the key";
+    EXPECT_FALSE(RowKeepsItsPath("Sounds/Horn.txt", "Sounds/Bell.txt"));
+    EXPECT_FALSE(RowKeepsItsPath("", "Sounds/Bell.txt"));
+    EXPECT_EQ(RowKeepsItsPath("\xC3\x89tage/Bell.txt", "\xC3\xA9tage/Bell.txt"), !hasLetterCase);
+#ifdef _WIN32
+    EXPECT_FALSE(RowKeepsItsPath("Strasse.txt", "Stra\xC3\x9F" "e.txt")) << "two files with one key";
+    EXPECT_FALSE(RowKeepsItsPath("STRA\xE1\xBA\x9E" "E.txt", "Stra\xC3\x9F" "e.txt")) << "the two sharp s";
+    EXPECT_FALSE(RowKeepsItsPath("E\xCC\x81tage.txt", "\xC3\x89tage.txt")) << "the accent as a sign of its own";
+#endif
+}
+
 // ----------------------------------------------------------------------------
 // StorePathParentDir — the dir-gate key for the warm reconcile pass.
 //

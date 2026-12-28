@@ -30,8 +30,11 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 // and per-cascade depth render passes; optionally a debug overlay pass showing
 // shadow map thumbnails.
 // Configurable via .rendergraph JSON:
-//   { "type": "ShadowMap", "cascades": 4, "resolution": 2048,
-//     "splitLambda": 0.5, "maxShadowDistance": 100.0, "buffer": "ShadowData" }
+//   { "type": "ShadowMap", "cascades": 4, "punctualResolution": 2048,
+//     "splitLambda": 0.5, "maxShadowDistance": 200.0, "buffer": "ShadowData" }
+// The size of the sun's cascades is the project's setting
+// (DirectionalShadowProjectSettings), not a key of this node. A "resolution"
+// key sizes nothing; the first Declare names it in a warning.
 // "fitShadowDistanceToScene": true replaces maxShadowDistance with a range fitted
 // per view to the bounds of every GPUScene mesh instance, in every world and
 // render layer (ShadowMapRenderFeature::FitShadowDistanceToScene). Terrain and
@@ -50,15 +53,10 @@ class ShadowMapNode final : public IRenderPipelineNode
     bool Initialize(std::string nodeId, std::string nodeJson, std::string* outError) override;
     void Declare(RenderPipelineInstance& instance, const PipelineDeclareContext& ctx) override;
     void DeclareForView(ViewDeclare& d) override;
+    // Asks for the compute pipelines that read the sun's cascades: the receiver reduction and the PCSS pyramid.
+    void RequestPipelinesAhead(const ViewPipelinesAhead& ahead) override;
 
   private:
-    // Resolved punctual shadow resolution: the explicit "punctualResolution"
-    // when set, else the cascade resolution (pre-decouple default → byte-identical).
-    uint32_t PunctualResolution() const
-    {
-        return m_PunctualResolution != 0 ? m_PunctualResolution : m_Resolution;
-    }
-
     std::string m_Id;
     std::string m_Json;
 
@@ -69,14 +67,13 @@ class ShadowMapNode final : public IRenderPipelineNode
 
     // Parsed from JSON.
     uint32_t m_NumCascades = 4;
-    uint32_t m_Resolution = 2048;
-    // Punctual (area/spot/point) shadow-map resolution, DECOUPLED from the
-    // directional cascade resolution above (arc slice S0). Sentinel 0 means
-    // "unset" — Initialize resolves it to m_Resolution so a .rendergraph that
-    // only specifies "resolution" keeps the pre-decouple behaviour (punctual ==
-    // cascade res) byte-for-byte. Set the "punctualResolution" JSON key to
-    // override, or a per-light shadowResolutionTier to shrink an individual light.
-    uint32_t m_PunctualResolution = 0;
+    // Area, spot and point shadow-map size in texels ("punctualResolution").
+    // A light's shadowResolutionTier can shrink its own map.
+    uint32_t m_PunctualResolution = 2048;
+    // The JSON text of a "resolution" key, empty without one. The key sizes no
+    // map; the first Declare names it in its warning.
+    std::string m_UnusedResolutionKey;
+    bool m_LoggedSunShadowMap = false;
     // Max simultaneously-shadowed point lights per view (arc slice M1). The atlas
     // is budget * 6 array layers at the High tier; lower-importance point lights
     // beyond the budget stay lit but unshadowed. The default is 4; choosing the
@@ -89,7 +86,7 @@ class ShadowMapNode final : public IRenderPipelineNode
     // at 32 MiB per view. Allowed values: {512, 1024, 2048}.
     uint32_t m_MomentsResolution = 1024;
     float m_SplitLambda = 0.5f;
-    float m_MaxShadowDistance = 100.0f;
+    float m_MaxShadowDistance = 200.0f;
     bool m_FitShadowDistanceToScene = false;
     // NDC-space anti-acne bias added to the receiver's reference depth before
     // the shadow comparison. Multiplied at sample time by per-cascade

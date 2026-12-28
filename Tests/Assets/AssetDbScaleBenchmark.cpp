@@ -214,7 +214,7 @@ void RunScaleBench(const fs::path& root, const fs::path& stateDir, size_t count,
                 {
                     AssetMetadata metadata;
                     if (reg.TryGetAssetMetadata(path, metadata))
-                        indexChecksum += metadata.Path.native().size();
+                        indexChecksum += metadata.Path.OnDisk().native().size();
                 }
             }
             const auto it1 = bclock::now();
@@ -227,7 +227,7 @@ void RunScaleBench(const fs::path& root, const fs::path& stateDir, size_t count,
             {
                 const Vector<AssetIndexRecord> snapshot = reg.GetAssetIndexSnapshot();
                 for (const AssetIndexRecord& record : snapshot)
-                    indexChecksum += record.Path.native().size();
+                    indexChecksum += record.Path.OnDisk().native().size();
             }
             const auto it1 = bclock::now();
             n.bulkIndexSnapshotMs =

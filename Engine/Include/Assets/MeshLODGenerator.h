@@ -54,6 +54,8 @@ enum class MeshLODBorderRule : uint8 {
  */
 struct MeshLODConfig {
     // Number of levels to produce, including LOD0. Clamped to [1, kMaxLODs].
+    // A chain of kMaxLODs levels that ends in a quality level continues below
+    // them, up to kMaxChainLODs (MeshLODs::ContinuationLevelCount).
     uint32 LodCount = 4;
 
     // Target triangle fraction relative to LOD0, per level. Index 0 is LOD0
@@ -107,7 +109,10 @@ struct MeshLODConfig {
     // this value (sloppy ignores topology, so reserve it for distant LODs).
     float SloppyRatioThreshold = 0.10f;
 
+    // Configured levels, LOD0 included; also the most levels an authored chain may hold.
     static constexpr uint32 kMaxLODs = 4;
+    // Levels a mesh's chain may hold on the GPU, LOD0 included (GPUScene.h, kMaxMeshLODs).
+    static constexpr uint32 kMaxChainLODs = 8;
 };
 
 /**
@@ -121,7 +126,9 @@ struct MeshLODConfig {
  * (LodVertices) with reconstructed attributes: position-only sloppy collapse
  * over original indices interpolated UVs across atlas islands (rainbow smears)
  * and inherited arbitrary normals (black facets), so honest shells rebuild
- * per-face flat normals and island-snapped UVs into a dedicated block.
+ * per-face flat normals and island-snapped UVs into a dedicated block. A
+ * continuation level that scales its parts also carries its own block: LOD0's
+ * attributes, vertex color included, at the scaled positions.
  */
 struct MeshLODs {
     // [lod][index]. LodIndices[0] is LOD0 (the source indices). Always has at
@@ -131,7 +138,9 @@ struct MeshLODs {
     Vector<Vector<uint32>> LodIndices;
 
     // Achieved relative geometric error per LOD (0 for LOD0). Same units as
-    // MeshLODConfig::TargetError.
+    // MeshLODConfig::TargetError. At every level of a skinned mesh and at every
+    // continuation level it is at least twice the width of the widest patch of
+    // LOD0's visible surface that the level does not draw.
     Vector<float> LodErrors;
 
     // 1 when the matching level was produced by the sloppy simplifier fallback
@@ -141,9 +150,14 @@ struct MeshLODs {
     Vector<uint8> LodSloppy;
 
     // Per-level own vertex blocks, parallel to LodIndices. Empty for LOD0 and
-    // every non-sloppy level (they share the source Vertices); non-empty for
-    // attribute-honest sloppy shells, whose LodIndices entry is LOD-local.
+    // the configured non-sloppy levels (they share the source Vertices);
+    // non-empty for attribute-honest sloppy shells and for continuation levels
+    // that scale their parts, whose LodIndices entry is LOD-local.
     Vector<Vector<Vertex>> LodVertices;
+
+    // RGBA per vertex of the matching LodVertices block, parallel to LodIndices. Empty where the level has no block
+    // or the source mesh has no vertex color.
+    Vector<Vector<float>> LodColor0;
 
     // Sloppy levels whose rebuilt shell had no non-degenerate face and was
     // refused. A refused shell falls back to the topology-limited non-sloppy
@@ -152,7 +166,8 @@ struct MeshLODs {
     uint32 SloppyShellsRejected = 0;
 
     // Sloppy levels skipped because the mesh carries optional parallel vertex
-    // streams (color0/uv1/extra-uv) this generator emits no per-level copy of.
+    // streams (uv1/extra-uv/skin) or blend shapes a shell carries no copy of, or
+    // vertex color, which it cannot blend across parts.
     // Such meshes keep their non-sloppy levels and
     // simply have no far shell — surfaced in the cook log so the forfeited
     // far savings stay visible (gate corpus: 63 levels across ~47 meshes, incl. the 20k-vert
@@ -165,6 +180,16 @@ struct MeshLODs {
     // pins the chain, which is invisible in triangle counts alone.
     uint32 LevelsSkippedWithLocks = 0;
 
+    // Levels after the configured ones, 0 unless those all emit. Each covers as much as the last configured level and
+    // records at least its distance to LOD0. Its mean vertex color is at most 10 % of LOD0's largest channel farther
+    // from each of those two levels than they are from each other.
+    uint32 ContinuationLevelCount = 0;
+
+    // Levels at the end of the chain that the triangle density need does not start: only their error does. The
+    // continuation levels are the last of them. At the first one, that need would show a missing patch wider than half
+    // of the error budget; the budgets are the defaults of a project.
+    uint32 ErrorOnlyLevelCount = 0;
+
     uint32 LodCount() const { return static_cast<uint32>(LodIndices.size()); }
     uint32 TriangleCount(uint32 lod) const {
         return lod < LodIndices.size() ? static_cast<uint32>(LodIndices[lod].size() / 3) : 0u;
@@ -176,7 +201,8 @@ struct MeshLODs {
  *
  * LOD0 is the source index buffer, unchanged. LOD1..N come from meshopt_simplify,
  * or meshopt_simplifySloppy for aggressive levels when enabled, in the order the
- * simplifier gives (OrderShippedLevelsForVertexCache orders what ships).
+ * simplifier gives (OrderShippedLevelsForVertexCache orders what ships). The
+ * continuation levels follow the configured levels (MeshLODs::ContinuationLevelCount).
  *
  * Returns only LOD0 if the mesh is non-triangle topology, has no indices,
  * meshoptimizer support was not compiled in (GE_HAVE_MESHOPTIMIZER), or the
@@ -201,8 +227,8 @@ struct MeshLODGenStats {
  * @brief Generate LODs and store the simplified levels into mesh.ExtraLODs.
  *
  * LOD0 (mesh.Indices) is left untouched. Clears any existing ExtraLODs first.
- * Also fills mesh.ExtraLODErrors / mesh.ExtraLODSloppy / mesh.ExtraLODVertices
- * (parallel to ExtraLODs) so the GPU mesh row can derive per-mesh coverage
+ * Also fills mesh.ExtraLODErrors / mesh.ExtraLODSloppy / mesh.ExtraLODVertices /
+ * mesh.ExtraLODColor0 (parallel to ExtraLODs) so the GPU mesh row can derive per-mesh coverage
  * thresholds and resolve own-vertex sloppy shells. Returns the resulting total
  * LOD count — 1 if nothing could be simplified, and also 1 when the decode was
  * cancelled before the first level completed (see GenerateMeshLODs: a cancelled
@@ -242,6 +268,14 @@ bool BuildSloppyShellForTest(const Mesh& mesh, const Vector<uint32>& sloppyIndic
 void RepointCornersForTest(const Mesh& mesh, Vector<uint32>& indices);
 
 /**
+ * @brief Test seam for the per-level cancel poll.
+ *
+ * GenerateMeshLODs on THIS thread calls `hook` with the level index as each
+ * level after LOD0 starts, after the poll. Null (the default) clears it.
+ */
+void SetLevelStartHookForTest(void (*hook)(uint32 lod));
+
+/**
  * @brief Test seam for the chart-amalgamation tripwire.
  *
  * Returns the area-weighted cross-island UV-spread of `levelIndices` over the
@@ -265,15 +299,6 @@ float ComputeChartAmalgamationErrorForTest(const Mesh& mesh,
  */
 float ComputeSilhouetteLossForTest(const Mesh& mesh, const Vector<uint32>& levelIndices);
 
-/**
- * @brief Whether LOD generation should run for a mesh given the skinned policy.
- *
- * Skinned meshes are skipped by default: position-only simplification ignores
- * joint-assignment seams (weight swim) and the attribute simplifier is both
- * costlier and only a partial mitigation. Opt in per asset via generateSkinned.
- */
-bool ShouldGenerateLODsForMesh(const Mesh& mesh, bool generateSkinned);
-
 // True if mesh simplification (meshoptimizer) was compiled in. When false,
 // GenerateMeshLODs only ever returns LOD0.
 bool IsMeshLODGenerationAvailable();
@@ -285,7 +310,7 @@ bool IsMeshLODGenerationAvailable();
  * are pushed down through this global: the Editor sets it from its saved
  * preferences (at startup and when the user toggles the setting), and the model
  * import path (ModelAsset::PostLoad) reads it. The Editor and packaged Player
- * default this ON for static meshes (via project settings / game config); this
+ * default this ON (via project settings / game config); this
  * engine-level default stays disabled so headless / non-editor / test hosts
  * never pay for generation unless a host explicitly opts in.
  */

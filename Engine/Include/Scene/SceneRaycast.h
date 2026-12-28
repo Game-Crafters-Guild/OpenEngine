@@ -25,6 +25,18 @@ enum class PickableKind : uint8
     Bounds,
 };
 
+/// The terrain heights that a pick lands on.
+enum class TerrainPickHeights : uint8
+{
+    /// Loads the finest height page under the hit when that page is not loaded, on the calling
+    /// thread, and casts again, and loads the pages that the hit's normal reads. For a click or a placement.
+    Finest,
+    /// Uses only the loaded height pages and never loads one. Far from the camera the hit can stand on a
+    /// coarser page (PickHit::CoarseHeight). Where no page is loaded, it misses. For a display that casts
+    /// rays every frame, or a query that must never wait on a page.
+    Loaded,
+};
+
 /// Options for RaycastScene and RaycastSceneAll. The defaults test every category, so a caller
 /// sets only what it wants to change.
 struct PickOptions
@@ -33,10 +45,15 @@ struct PickOptions
     bool                          IncludeTerrain       = true;
     bool                          IncludePrimitives    = true;
     /// A renderer with no CPU mesh, or a mesh still preparing its picking data, answers where the ray
-    /// enters its world box; a ray that starts inside the box answers at its own origin. Off by
+    /// enters its world box; a ray that starts inside the box answers at its own origin. A model that still
+    /// loads answers by its recorded box, but not to a ray that starts inside it. Off by
     /// default: a box is not a surface. A click that selects sets it.
     bool                          IncludeBoundsFallback = false;
     bool                          IncludeDisabled      = false;   ///< Include ECS::Disabled entities.
+    /// Include the renderers marked Components::RuntimeOnlyEntity, which no scene file holds: the pieces of a spline
+    /// recipe, the HLOD proxies, and what a game's own generator marks. Off, the ray passes through them, also
+    /// through the RestrictToEntity one. A terrain is always tested.
+    bool                          IncludeGenerated     = true;
     Rendering::RenderLayerMask    LayerMask            = Rendering::RenderLayerMask::All();
     /// The farthest hit, in units of the ray direction's length: meters for a unit direction.
     float32                       MaxDistance          = std::numeric_limits<float32>::infinity();
@@ -55,6 +72,9 @@ struct PickOptions
     /// (MeshBvhCache::GetOrBuild): one build or one disk-cache load on the calling thread, so the
     /// answer is exact and never MeshBvhPending. False: the ray starts a job and the mesh gives no hit.
     bool WaitForMeshBvh = false;
+
+    /// The terrain heights that a hit lands on: Finest loads the page under the hit, Loaded never loads one.
+    TerrainPickHeights TerrainHeights = TerrainPickHeights::Finest;
 };
 
 /// One hit. The world position and normal are filled for every kind; the triangle index and
@@ -72,11 +92,11 @@ struct PickHit
     Mathematics::Vector3          WorldNormal{};
     /// The distance along the ray, in units of the direction's length, from the ray's exact origin.
     float32                       Distance      = 0.0f;
-    /// A Bounds hit standing in for a mesh still preparing its picking data. A caller that would
-    /// write the hit into the scene refuses it and asks again once the data is published.
+    /// A Bounds hit standing in for a mesh still preparing its picking data, or for a model that still loads. A
+    /// caller that would write the hit into the scene refuses it and asks again later.
     bool                          MeshBvhPending = false;
-    /// A terrain hit whose height came from a page coarser than the finest: the finest page there
-    /// was not on the CPU, so a later read can move the hit.
+    /// A terrain hit whose height or normal came from a page coarser than the finest: a finest page there was
+    /// not loaded (TerrainPickHeights::Loaded) or could not load, so a later pick can move or tilt the hit.
     bool                          CoarseHeight   = false;
 };
 
@@ -96,7 +116,7 @@ struct PickResult
 /// author put on top of it. A ray whose origin is more than about 2.2e12 m from the world origin on an axis
 /// (outside WorldPosition::IsInSectorRange) gives no hit.
 ///
-/// Each mesh is tested, and each planar terrain marched, in the frame of the ray's exact origin. The
+/// Each mesh and each planar terrain is tested in the frame of the ray's exact origin. The
 /// scene TLAS holds each box in its sector's frame: within about 16 km of the ray's origin it finds a
 /// mesh the ray passes 1 mm inside of. A planet's ground reads its height in a 32-bit direction from
 /// the planet's center: on a slope of a large planet, the ground can answer in front of a flush mesh.

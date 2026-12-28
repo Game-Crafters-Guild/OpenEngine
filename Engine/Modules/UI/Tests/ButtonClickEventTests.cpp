@@ -246,15 +246,12 @@ TEST(ButtonClickEventTests, SetOnClickNeverDisplacesADirectSubscriber)
 // DrainInactiveHandlers running ONLY from the outermost frame — the dispatch tail and the
 // last ExecutingHandlerScope to unwind (UIElement.h).
 //
-// That rule is younger than the idiom. Under the previous end-of-dispatch compaction a
-// nested SAME-id dispatch erased the outer frame's executing-but-deactivated entry and
-// freed its closure under the live frame — a heap-UAF reproduced under ASan two ways,
-// filed as an escape against main in the 2026-08-18 review row of this branch and closed
-// by fix/dispatch-compaction-uaf (ledger row 2026-08-19). §6's old nested-dispatch safety
-// argument scoped to DIFFERING ids only, which is why Arm 11 below did not cover it.
+// Without that rule a nested SAME-id dispatch erases the outer frame's
+// executing-but-deactivated entry and frees its closure under the live frame, a
+// heap use-after-free. Arm 11 below covers DIFFERING ids only.
 //
 // So: if the outermost-frame rule is ever weakened, this is the test that says the idiom
-// was sanctioned. Read it together with that escape before changing the drain.
+// was sanctioned.
 TEST(ButtonClickEventTests, SetOnClickCanReplaceItselfFromInsideItsOwnDispatch)
 {
     Button btn;

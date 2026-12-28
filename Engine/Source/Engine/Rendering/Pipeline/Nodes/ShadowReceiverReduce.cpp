@@ -81,7 +81,7 @@ void ShadowReceiverReduce::LoadPipeline(IDevice* device, const char* package, co
         [&out](uint32_t setIndex, DescriptorSetLayoutDesc& dsl)
         {
             if (setIndex == 0)
-                out.Set0Layout = dsl;
+                out.Set0.layout = dsl;
         },
         &err);
     out.Id = device->InternComputePipeline(std::move(cd));
@@ -97,6 +97,12 @@ void ShadowReceiverReduce::EnsureResources(IDevice* device)
     LoadPipeline(device, "Shaders/depth_reduce_ms.shaderpkg", "SDSM_DepthReduceMS", m_Multisampled);
     // The kernel reads single texels (texelFetch): no filtering applies.
     m_Sampler = device->CreateSampler(SamplerDesc::PointClamp("SDSM_DepthSampler"));
+}
+
+ComputePipelineId ShadowReceiverReduce::EnsurePipelineId(IDevice& device, uint32_t depthSampleCount)
+{
+    EnsureResources(&device);
+    return (depthSampleCount > 1 ? m_Multisampled : m_SingleSample).Id;
 }
 
 void ShadowReceiverReduce::ReleaseView(ViewId view)
@@ -228,9 +234,8 @@ void ShadowReceiverReduce::DeclareForView(ViewDeclare& d, ShadowMapRenderFeature
     if (!m_ViewReleased)
         m_ViewReleased = d.Services.Views().RegisterViewReleased([this](ViewId view) { ReleaseView(view); });
 
-    // The view's depth attachment: the world pass, the ocean and the occlusion
-    // recover pass write it after this node, and the late declaration reads it
-    // after all of them.
+    // The view's depth attachment: the world pass and the ocean write it after
+    // this node, and the late declaration reads it after both.
     const RenderGraph::RGTexture depth = d.ViewDepth;
     if (!depth.IsValid())
         return;
@@ -243,25 +248,33 @@ void ShadowReceiverReduce::DeclareForView(ViewDeclare& d, ShadowMapRenderFeature
     if (IsElided(d, feature, camera, dd.Width, dd.Height))
         return;
 
-    Request request{};
-    request.ViewId = d.View.id;
-    request.Depth = depth;
-    request.Width = dd.Width;
-    request.Height = dd.Height;
-    request.Multisampled = multisampled;
-    request.PassName = d.PassName("DepthReduce");
-    request.Dispatch = MakeSetup(camera, nearPlane, farPlane, orthographic, lightDirection,
-                                 maxShadowDistance, dd.Width, dd.Height);
-
-    ShadowMapRenderFeature* featurePtr = &feature;
-    d.DeferDeclare([this, featurePtr, request = std::move(request)](
-                       RenderGraph::RGFrame& frame, RenderPipelineInstance& /*instance*/)
-                   { DeclareLate(frame, *featurePtr, request); });
+    // Both the deferred declaration and the record callback run in this graph frame.
+    // Each view gets its own request, and the deferred function only captures two pointers.
+    Request* request = d.Frame.AllocateArrayForOverwrite<Request>(1).data();
+    request->ViewId = d.View.id;
+    request->Depth = depth;
+    request->Width = dd.Width;
+    request->Height = dd.Height;
+    request->Multisampled = multisampled;
+    request->Feature = &feature;
+    // Releasing the view during declaration erases its cached names before the deferred pass is added.
+    const std::string& name = d.PassName("DepthReduce");
+    const auto savedName = d.Frame.AllocateArrayForOverwrite<char>(name.size() + 1);
+    std::memcpy(savedName.data(), name.c_str(), savedName.size());
+    request->PassName = savedName.data();
+    request->Dispatch = MakeSetup(camera, nearPlane, farPlane, orthographic, lightDirection,
+                                  maxShadowDistance, dd.Width, dd.Height);
+    d.DeferDeclare([this, request](RenderGraph::RGFrame& frame, RenderPipelineInstance& /*instance*/)
+                   { DeclareLate(frame, *request); });
 }
 
-void ShadowReceiverReduce::DeclareLate(RenderGraph::RGFrame& frame, ShadowMapRenderFeature& feature,
-                                       const Request& request) const
+void ShadowReceiverReduce::DeclareLate(RenderGraph::RGFrame& frame, const Request& request) const
 {
+    // IsElided creates a gate for every queued view. ReleaseView erases it even if the
+    // request is still pending. Do not recreate the released view's readback ring.
+    if (!m_Elision.contains(static_cast<uint32_t>(request.ViewId)))
+        return;
+
     const auto params = frame.AllocUpload<ParamsGPU>();
     if (!params.Valid())
         return;
@@ -269,15 +282,14 @@ void ShadowReceiverReduce::DeclareLate(RenderGraph::RGFrame& frame, ShadowMapRen
     // Acquired last: the pending is queued here, and the pass's first commands
     // reset the slot to the "nothing measured" sentinels, so a bail inside the
     // pass reads back as a degenerate frame rather than as stale results.
-    const BufferHandle slot = feature.AcquireSdsmSlotRG(frame, request.ViewId, request.Dispatch.Measured);
+    const BufferHandle slot = request.Feature->AcquireSdsmSlotRG(frame, request.ViewId, request.Dispatch.Measured);
     if (!slot.IsValid())
         return;
 
-    ShadowMapRenderFeature* featurePtr = &feature;
     const BufferHandle paramsBuffer = params.Buffer;
     const uint64_t paramsOffset = params.Offset;
     frame.AddPass(
-        request.PassName.c_str(), PassPhase::kDefault,
+        request.PassName, PassPhase::kDefault,
         [&request](RenderGraph::RGPassBuilder& p)
         {
             // Stage-qualified: the dispatch samples the depth, so the barrier out
@@ -286,13 +298,12 @@ void ShadowReceiverReduce::DeclareLate(RenderGraph::RGFrame& frame, ShadowMapRen
             // CPU-consumed output (the readback slot is not a graph resource).
             p.PreventCulling();
         },
-        [this, featurePtr, request, slot, paramsBuffer, paramsOffset](RenderGraph::RGContext& ctx)
-        { Record(ctx, *featurePtr, request, slot, paramsBuffer, paramsOffset); });
+        [this, input = &request, slot, paramsBuffer, paramsOffset](RenderGraph::RGContext& ctx)
+        { Record(ctx, *input, slot, paramsBuffer, paramsOffset); });
 }
 
-void ShadowReceiverReduce::Record(RenderGraph::RGContext& ctx, ShadowMapRenderFeature& feature,
-                                  const Request& request, BufferHandle slot, BufferHandle params,
-                                  uint64_t paramsOffset) const
+void ShadowReceiverReduce::Record(RenderGraph::RGContext& ctx, const Request& request, BufferHandle slot,
+                                  BufferHandle params, uint64_t paramsOffset) const
 {
     auto* dev = ctx.GetDevice();
     auto* cl = ctx.Cmd;
@@ -313,40 +324,17 @@ void ShadowReceiverReduce::Record(RenderGraph::RGContext& ctx, ShadowMapRenderFe
         return;
     const ReducePipeline& pipeline = request.Multisampled ? m_Multisampled : m_SingleSample;
     const PipelineHandle pipe = ctx.GetOrCreatePipelineVariant(pipeline.Id);
-    if (!pipe.IsValid() || !pipeline.Meta || pipeline.Set0Layout.bindings.empty())
+    if (!pipe.IsValid() || !pipeline.Meta || pipeline.Set0.layout.bindings.empty())
         return;
     cl->SetPipeline(pipe);
 
-    DescriptorSetDesc ds0{};
-    ds0.layout = pipeline.Set0Layout;
-    ds0.transient = true;
-    ds0.debugName = "SDSM_DepthReduce.Set0";
-    auto set0 = dev->CreateDescriptorSet(ds0);
+    const auto set0 = dev->CreateDescriptorSet(pipeline.Set0);
     NamedDescriptorWriter writer(dev, set0, *pipeline.Meta, 0);
-    if (writer.Has("DepthTex") && m_Sampler.IsValid())
+    if (m_Sampler.IsValid())
         writer.AddCombinedImageSampler("DepthTex", depthPhysical, m_Sampler);
+    writer.AddStorageBuffer("ReceiverBoundsBuffer", slot, 0, 0);
+    writer.AddUniformBuffer("ReceiverReduceParams", params, static_cast<size_t>(paramsOffset), sizeof(ParamsGPU));
     writer.Flush();
-
-    uint32_t binding = 0;
-    DescriptorType type{};
-    if (Rendering::TryGetSet0BindingByName(*pipeline.Meta, "ReceiverBoundsBuffer", binding, type))
-    {
-        DescriptorSetUpdate u{};
-        u.binding = binding;
-        u.type = DescriptorType::StorageBuffer;
-        u.buffers = {slot};
-        dev->UpdateDescriptorSet(set0, u);
-    }
-    if (Rendering::TryGetSet0BindingByName(*pipeline.Meta, "ReceiverReduceParams", binding, type))
-    {
-        DescriptorSetUpdate u{};
-        u.binding = binding;
-        u.type = DescriptorType::UniformBuffer;
-        u.buffers = {params};
-        u.bufferOffsets = {static_cast<size_t>(paramsOffset)};
-        u.bufferRanges = {sizeof(ParamsGPU)};
-        dev->UpdateDescriptorSet(set0, u);
-    }
     cl->BindDescriptorSet(0, set0, pipe);
 
     uint32_t groupsX = 0;
@@ -357,7 +345,7 @@ void ShadowReceiverReduce::Record(RenderGraph::RGContext& ctx, ShadowMapRenderFe
     // Where a storage buffer cannot also be mapped, the ring handed out a
     // device-local buffer and keeps the mappable slot beside it; this copies one
     // into the other. A no-op on the backends that map the buffer the dispatch wrote.
-    feature.ResolveSdsmSlotRG(request.ViewId, cl, slot);
+    request.Feature->ResolveSdsmSlotRG(request.ViewId, cl, slot);
 }
 
 } // namespace GameEngine::Engine::Renderer::Pipeline::Nodes

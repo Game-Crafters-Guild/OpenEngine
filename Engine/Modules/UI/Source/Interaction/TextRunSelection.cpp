@@ -88,7 +88,8 @@ Mathematics::Rect DrawnLineBoxOf(const Label& label, const ITextMeasurable::Text
     const float lineBox = DrawnLineBoxPx(shape, style.Visual, scale);
     DrawnRunAnchor anchor;
     anchor.LeftAnchored = shape.LastRunEllipsized.load(std::memory_order_relaxed);
-    return {content.X + DrawnLineLeftPx(shape, index, style.Visual.TextAlign, content.Width * scale, anchor) / scale,
+    const TextAlign align = EffectiveTextAlign(style.Visual, shape.IsRightToLeft);
+    return {content.X + DrawnLineLeftPx(shape, index, align, content.Width * scale, anchor) / scale,
             content.Y + DrawnLineTopPx(shape, index, content.Height * scale, lineBox) / scale,
             shape.Lines[index].Width / scale, lineBox / scale};
 }

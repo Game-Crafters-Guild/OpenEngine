@@ -7,6 +7,7 @@
 #include "ECS/SystemScheduling.h"
 #include "Engine/Rendering/SceneResolveService.h"
 #include "Engine/Rendering/SkeletonResolveState.h"
+#include "Events/Event.h"
 
 #include <chrono>
 
@@ -91,6 +92,8 @@ private:
     // RegisterAndPrewarmMaterial asserts the owner thread.
     ECS::ChangeGate m_MeshBindGate{};
     SceneResolveService m_SceneResolves;
+    // Hands the changed files of the asset manager to m_SceneResolves.
+    EventSubscription m_FilesChanged;
     std::chrono::microseconds m_ResolveSlice = kResolveFrameSlice;
     std::chrono::microseconds m_LastResolveStepTime{0};
     SkeletonResolveState m_SkeletonResolveState{};

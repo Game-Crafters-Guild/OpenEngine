@@ -4,10 +4,10 @@
 // @sgnode Fresnel
 // @display "Fresnel"
 // @param normal "Normal" hint=normal
-// @param view "View" hint=normal
+// @param view "View" hint=view
 // @param power "Power" default=5
 // @out out Out
-// @stage fragment
+// @stage any
 float SG_Fresnel(vec3 normal, vec3 view, float power)
 {
     return pow(1.0 - max(dot(normalize(normal), normalize(view)), 0.0), power);
@@ -52,8 +52,8 @@ const float SG_COMPARE_EPSILON = 1e-5;
 float SG_Compare(float a, float b, float function)
 {
     // `function` is a literal constant at every generated call site, so this
-    // chain folds away at compile time. Code 0 is Greater, which is also what an
-    // unset parameter resolves to (the compiler substitutes 0.0).
+    // chain folds away at compile time. Code 0 (SG_COMPARE_GREATER) is the
+    // default stated in the @param tag and the fall-through return.
     float equal = 1.0 - step(SG_COMPARE_EPSILON, abs(a - b));
     if (function == SG_COMPARE_LESS)
         return float(a < b);
@@ -85,7 +85,7 @@ float SG_If(float condition, float trueVal, float falseVal)
 // @param start "Start" default=0
 // @param end "End" default=100
 // @out out Out
-// @stage fragment
+// @stage any
 float SG_DistanceFade(float start, float end, float linearDepth)
 {
     return smoothstep(start, end, linearDepth);
@@ -95,7 +95,7 @@ float SG_DistanceFade(float start, float end, float linearDepth)
 // @display "Proximity Fade"
 // @param distance "Distance" default=1
 // @out out Out
-// @stage fragment
+// @stage any
 float SG_ProximityFade(float distance, float linearDepth)
 {
     return clamp(linearDepth / max(distance, 0.0001), 0.0, 1.0);
@@ -116,7 +116,7 @@ float SG_RandomRange(float seed, float minVal, float maxVal)
 
 // @sgnode Reroute
 // @display "Reroute"
-// @param in "In" default=0
+// @param valueIn "In" default=0
 // @out out Out
 // @pure
 float SG_Reroute(float valueIn) { return valueIn; }

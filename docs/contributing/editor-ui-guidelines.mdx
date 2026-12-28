@@ -122,6 +122,9 @@ Modals:
 
 - Use modal-specific root classes and attach the modal's own stylesheet under `UI/controls/` (e.g. `UI/controls/ProjectPicker/ProjectPicker.css`), with every rule scoped to that root class.
 - Keep initial focus predictable and provide clear cancel/confirm actions.
+- Give the accent (class `primary`) to the button that Enter presses, and to no other button. In a question that loses data that button is Cancel. `SaveSceneChangesModal` does both when the caller sets `SaveLosesData`.
+- When a dialog opens, call `UIElement::RequestFocus()` on its text field. Without a text field, call it on the element that handles the keys of the dialog. The keys then work without a click.
+- Give the root of a dialog the layer `OverlayLayer::BlockingDialog`. Tab then goes round its controls and does not leave it. A background inside the root that takes the focus needs `SetTabIndex(-1)`, so that Tab does not stop at it.
 - Modal body content can be richer, but header/footer control positions should stay stable.
 
 ## Asset and theme loading

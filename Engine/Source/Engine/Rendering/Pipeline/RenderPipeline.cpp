@@ -1,6 +1,9 @@
 #include "Core/CpuProfiler.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
+#include "Types/PathUtils.h"
 
+#include "Engine/Rendering/DepthDrawRecorder.h"
+#include "Engine/Rendering/ParallaxReliefDepth.h"
 #include "Engine/Rendering/Pipeline/ExpressionEvaluator.h"
 #include "Engine/Rendering/Pipeline/Nodes/DepthResolveNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/WorldRenderNode.h"
@@ -9,7 +12,9 @@
 #include "Engine/Rendering/PostProcessSettings.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ScreenSpaceShadows/ScreenSpaceShadowWorldPass.h"
+#include "Engine/Rendering/ShadowMapRenderFeature.h"
 #include "Logger/Logger.h"
+#include "Memory/ProcessLifetimeName.h"
 #include "Rendering/Core/CullingStrategy.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/GPUScene.h"
@@ -148,7 +153,8 @@ bool BuildsRequestedPipelinesOffThread(const Engine::Renderer::RenderServices& r
 } // namespace
 
 bool RenderPipelineNodeRegistry::Register(const std::string& type, RenderPipelineNodeFactory factory, bool perView,
-                                          RenderPipelineNodeResourceFields resourceFields, bool feedsDepthPrepass)
+                                          RenderPipelineNodeResourceFields resourceFields, bool feedsDepthPrepass,
+                                          RenderPipelineProgramKind programKind)
 {
     if (type.empty() || !factory)
         return false;
@@ -164,6 +170,7 @@ bool RenderPipelineNodeRegistry::Register(const std::string& type, RenderPipelin
         existing->perView = perView;
         existing->ResourceFields = std::move(resourceFields);
         existing->FeedsDepthPrepass = feedsDepthPrepass;
+        existing->ProgramKind = programKind;
         existing->Module = active;
         Logger::Log::Info("[RenderPipeline] Node type '{}' re-registered by module '{}' generation {} "
                           "(reload) — factory replaced in place",
@@ -176,6 +183,7 @@ bool RenderPipelineNodeRegistry::Register(const std::string& type, RenderPipelin
     info.perView = perView;
     info.ResourceFields = std::move(resourceFields);
     info.FeedsDepthPrepass = feedsDepthPrepass;
+    info.ProgramKind = programKind;
     info.Module = active;
     m_Types.InsertOrAssign(type, std::move(info));
     return true;
@@ -192,9 +200,9 @@ std::size_t RenderPipelineNodeRegistry::RetireSupersededModuleNodes(std::string_
             const ECS::ModuleRegistrationStamp& stamp = info.Module;
             if (stamp.ModuleId != moduleId || stamp.Generation >= currentGeneration)
                 return false;
-            Logger::Log::Info("[RenderPipeline] Node type '{}' no longer registered by module '{}' "
-                              "(generation {} -> {}) — retired",
-                              type, stamp.ModuleId, stamp.Generation, currentGeneration);
+            Logger::Log::Info("[RenderPipeline] Node type '{}' retired: no load of its module '{}' after generation {} "
+                              "registers it",
+                              type, stamp.ModuleId, stamp.Generation);
             return true;
         });
 }
@@ -208,9 +216,9 @@ std::size_t RenderPipelineNodeRegistry::PurgeModuleNodes(std::string_view module
         {
             if (!info.Module.Matches(moduleId, generation))
                 return false;
-            Logger::Log::Warning("[RenderPipeline] Node type '{}' purged: its module '{}' (generation {}) "
-                                 "failed to load and is being unmapped",
-                                 type, moduleId, generation);
+            Logger::Log::Info("[RenderPipeline] Node type '{}' purged: its module '{}' (generation {}) is not "
+                              "loaded now",
+                              type, moduleId, generation);
             return true;
         });
 }
@@ -308,10 +316,83 @@ void DeclareDepthPrepassFeedersFirst(RenderPipelineBlueprint& bp, const RenderPi
     }
 }
 
-bool RequiresShaderPkg(const std::string& type)
+// The kind of program a pass of `type` names in its "shaderPkg"; None for a type the compiler checks no program for.
+RenderPipelineProgramKind ProgramKindForType(const RenderPipelineNodeRegistry& registry, const std::string& type)
 {
-    return type == "FullscreenShader" || type == "TemporalFullscreenShader" ||
-           type == "ComputeShader";
+    const RenderPipelineNodeTypeInfo* info = registry.Find(type);
+    return info ? info->ProgramKind : RenderPipelineProgramKind::None;
+}
+
+// What a program with these stages is, for a message: "a compute program", "a vertex and fragment
+// program", or its stage keys.
+std::string DescribeProgram(const FlatSet<std::string>& stages)
+{
+    const bool compute = stages.Contains("cs");
+    const bool draw = stages.Contains("vs") && stages.Contains("fs");
+    if (compute && stages.Size() == 1)
+        return "a compute program";
+    if (draw && stages.Size() == 2)
+        return "a vertex and fragment program";
+    std::string list;
+    for (const std::string& key : stages)
+        list += (list.empty() ? "" : ", ") + key;
+    return "a program with the stages " + list;
+}
+
+// The refusal of a program that does not have the stages a pass of `kind` needs; `fallback` is true for
+// a package of the pass's "shaderPkgFallbacks". Empty when it has them, or when its reflection lists no
+// stages (a package written without them says nothing of its kind).
+std::string ProgramKindIssue(const RenderPipelineBlueprint::Pass& pass, RenderPipelineProgramKind kind,
+                             const std::string& pkg, bool fallback, const ShaderMeta& meta)
+{
+    if (kind == RenderPipelineProgramKind::None)
+        return {};
+    FlatSet<std::string> stages;
+    for (const auto& stage : meta.Stages)
+        stages.Insert(stage.first);
+    for (const auto& entry : meta.EntryPoints)
+        stages.Insert(entry.first);
+    if (stages.Empty())
+        return {};
+    const bool compute = kind == RenderPipelineProgramKind::Compute;
+    if (compute ? stages.Contains("cs") : stages.Contains("vs") && stages.Contains("fs"))
+        return {};
+    const std::string is = DescribeProgram(stages);
+    const std::string needs = compute ? "a compute program (\"cs\" stage)"
+                                      : "a vertex and fragment program (\"vs\" and \"fs\" stages)";
+    if (fallback)
+        return "pass '" + pass.id + "' (" + pass.type + ") names the fallback '" + pkg +
+               "' in \"shaderPkgFallbacks\", which is " + is + "; a " + pass.type + " pass needs " + needs +
+               ", so the pass would do nothing on a device that runs the fallback. To repair it, point that "
+               "fallback at " +
+               needs + ", or remove it from \"shaderPkgFallbacks\"";
+    std::string repair;
+    if (!compute && stages.Contains("cs"))
+        repair = "change the pass's \"type\" to \"ComputeShader\" and give it a \"dispatch\", or";
+    else if (compute && stages.Contains("vs") && stages.Contains("fs"))
+        repair = "change the pass's \"type\" to \"FullscreenShader\" and give it an \"output\", or";
+    if (!repair.empty())
+        repair += " point its \"shaderPkg\" at " + needs;
+    else
+        repair = "point the pass's \"shaderPkg\" at " + needs;
+    return "pass '" + pass.id + "' (" + pass.type + ") names shaderPkg '" + pkg + "', which is " + is + "; a " +
+           pass.type + " pass needs " + needs + ", so the pass would do nothing. To repair it, " + repair;
+}
+
+// The refusal of a package that cannot be loaded, `error` saying why; `fallback` is true for a package of the
+// pass's "shaderPkgFallbacks".
+std::string MissingProgramIssue(const RenderPipelineBlueprint::Pass& pass, const std::string& pkg, bool fallback,
+                                const std::string& error)
+{
+    const std::string why = error.empty() ? std::string("not found") : error;
+    if (fallback)
+        return "pass '" + pass.id + "' (" + pass.type + ") names the fallback '" + pkg +
+               "' in \"shaderPkgFallbacks\", which could not be loaded: " + why +
+               ". The pass would do nothing on a device that runs the fallback. To repair it, point that "
+               "fallback at a package that exists, or remove it from \"shaderPkgFallbacks\"";
+    return "shaderPkg '" + pkg + "' could not be loaded: " + why +
+           ". Point the pass's \"shaderPkg\" at a package that exists, or delete the pass and point the passes "
+           "that read its output at the input it read.";
 }
 
 const RenderPipelineNodeResourceFields& ResourceFieldsForType(const RenderPipelineNodeRegistry& registry,
@@ -620,6 +701,19 @@ const ShaderMeta* FindShaderMeta(const std::string& pkg, const ShaderMetaLookup&
     return &metaByPackage.InsertOrAssign(pkg, std::move(meta));
 }
 
+// The reflection of package `pkg` that pass `pass` names, or null with `issue` set when the pass is refused for
+// it: the package cannot be loaded, or it is not a program of `kind`. `fallback` is true for a package of the
+// pass's "shaderPkgFallbacks". The pointer is valid until the next insert into `metaByPackage`.
+const ShaderMeta* FindPassProgram(const RenderPipelineBlueprint::Pass& pass, RenderPipelineProgramKind kind,
+                                  const std::string& pkg, bool fallback, const ShaderMetaLookup& preloadedMeta,
+                                  FlatMap<std::string, ShaderMeta>& metaByPackage, std::string& issue)
+{
+    std::string error;
+    const ShaderMeta* meta = FindShaderMeta(pkg, preloadedMeta, metaByPackage, error);
+    issue = meta ? ProgramKindIssue(pass, kind, pkg, fallback, *meta) : MissingProgramIssue(pass, pkg, fallback, error);
+    return issue.empty() ? meta : nullptr;
+}
+
 enum class ShaderSourceOverride : uint8_t
 {
     Kept,
@@ -729,6 +823,39 @@ void WarnUnreadOcclusionHzbBuilds(RenderPipelineBlueprint& bp, const std::vector
     }
 }
 
+// ScatterB completes the view depth: its recover pass draws what phase A of the occlusion cull left out into the depth
+// of the prepass. The passes that read that depth, and the world pass that tests against it, must follow. Another
+// order loses the recovered draws, so it is an error that names the move.
+void CheckDepthRecoverOrder(RenderPipelineBlueprint& bp)
+{
+    const auto addError = [&bp](const std::string& nodeId, std::string message)
+    {
+        PipelineIssue issue{};
+        issue.severity = PipelineIssueSeverity::Error;
+        issue.nodeId = nodeId;
+        issue.message = std::move(message);
+        bp.issues.push_back(std::move(issue));
+    };
+    const auto recover = std::find_if(bp.passes.begin(), bp.passes.end(),
+                                      [](const auto& p) { return p.enabled && p.type == "ScatterB"; });
+    if (recover == bp.passes.end())
+        return;
+    bool followsPrepass = false;
+    for (auto it = bp.passes.begin(); it != recover; ++it)
+    {
+        if (!it->enabled)
+            continue;
+        followsPrepass = followsPrepass || it->type == "DepthPrepass";
+        if (it->type == "DepthResolve" || it->type == "WorldRender")
+            addError(it->id, "pass '" + it->id + "' reads the view depth before '" + recover->id +
+                                 "' completes it, so it misses what the occlusion cull recovers; move the HZBBuild, "
+                                 "OcclusionCullP2 and ScatterB passes directly below the DepthPrepass pass");
+    }
+    if (!followsPrepass)
+        addError(recover->id, "pass '" + recover->id + "' adds to the depth of a DepthPrepass pass, and no enabled "
+                                  "one is above it; add a DepthPrepass pass above the HZBBuild pass");
+}
+
 void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegistry& registry,
                        const ShaderMetaLookup& preloadedMeta)
 {
@@ -798,6 +925,8 @@ void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegi
                          it->id);
     }
 
+    CheckDepthRecoverOrder(bp);
+
     // ── Resource-ref resolution (Error) ──
     auto checkRef = [&](const std::string& value, const std::string& field, const std::string& nodeId)
     {
@@ -807,6 +936,7 @@ void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegi
                  "unresolvable resource reference '" + value + "' in field '" + field + "'" +
                      NearestNameSuffix(value, validList),
                  nodeId);
+        bp.issues.back().code = PipelineIssueCode::UnresolvedResource;
     };
 
     for (size_t i = 0; i < bp.passes.size(); ++i)
@@ -880,6 +1010,7 @@ void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegi
                                           "its declaration"
                                         : ""),
                          bp.passes[i].id);
+                bp.issues.back().code = PipelineIssueCode::UnwrittenResource;
             }
     }
 
@@ -1042,7 +1173,8 @@ void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegi
 
         std::string pkg;
         const bool hasPkg = JsonTryGetString(pj, "shaderPkg", pkg) && !pkg.empty();
-        if (RequiresShaderPkg(pass.type) && !hasPkg)
+        const RenderPipelineProgramKind programKind = ProgramKindForType(registry, pass.type);
+        if (programKind != RenderPipelineProgramKind::None && !hasPkg)
         {
             addIssue(PipelineIssueSeverity::Error,
                      "pass type '" + pass.type + "' requires a non-empty 'shaderPkg'.", pass.id);
@@ -1051,16 +1183,27 @@ void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegi
         if (!hasPkg || (resolverUnconfigured && !std::filesystem::path(pkg).is_absolute()))
             continue;
 
-        std::string err;
-        const ShaderMeta* meta = FindShaderMeta(pkg, preloadedMeta, metaByPackage, err);
+        // The packages a device may run instead ("shaderPkgFallbacks", read only by a compute node) are checked
+        // as the pass's own package is, since a device that cannot run that package runs a fallback. Checked
+        // before the pass's own package, whose meta pointer the next lookup would make stale.
+        if (const auto fallbacks = pj.find("shaderPkgFallbacks");
+            programKind == RenderPipelineProgramKind::Compute && fallbacks != pj.end() && fallbacks->is_array())
+            for (const auto& entry : *fallbacks)
+            {
+                const std::string fallback = entry.is_string() ? entry.get<std::string>() : std::string();
+                if (fallback.empty() || (resolverUnconfigured && !std::filesystem::path(fallback).is_absolute()))
+                    continue;
+                if (std::string fallbackIssue; !FindPassProgram(pass, programKind, fallback, /*fallback*/ true,
+                                                                preloadedMeta, metaByPackage, fallbackIssue))
+                    addIssue(PipelineIssueSeverity::Error, std::move(fallbackIssue), pass.id);
+            }
+
+        std::string programIssue;
+        const ShaderMeta* meta =
+            FindPassProgram(pass, programKind, pkg, /*fallback*/ false, preloadedMeta, metaByPackage, programIssue);
         if (!meta)
         {
-            addIssue(PipelineIssueSeverity::Error,
-                     "shaderPkg '" + pkg + "' could not be loaded: " +
-                         (err.empty() ? std::string("not found") : err) +
-                         ". Point the pass's \"shaderPkg\" at a package that exists, or delete the pass and "
-                         "point the passes that read its output at the input it read.",
-                     pass.id);
+            addIssue(PipelineIssueSeverity::Error, std::move(programIssue), pass.id);
             continue;
         }
 
@@ -1221,7 +1364,7 @@ RenderPipelineBlueprint RenderPipelineCompiler::Compile(const GameEngine::Render
     RenderPipelineBlueprint bp{};
     bp.schemaVersion = asset.GetDocument().schemaVersion;
     bp.pipelineName = asset.GetDocument().pipelineName;
-    bp.sourcePath = asset.GetPath().string();
+    bp.sourcePath = PathToNativeUtf8(asset.GetPath());
     const char* sourceKey = ShaderSourceKey(sourceKind);
     bp.contentHash = Hashing::Fnv1a64(asset.GetDocument().jsonText + sourceKey);
 
@@ -1284,7 +1427,7 @@ RenderPipelineBlueprint RenderPipelineCompiler::Compile(const GameEngine::Render
         if (JsonTryGetString(root, "pipelineName", n) || JsonTryGetString(root, "name", n))
             bp.pipelineName = n;
         if (bp.pipelineName.empty())
-            bp.pipelineName = asset.GetPath().stem().string();
+            bp.pipelineName = PathToNativeUtf8(asset.GetPath().OnDisk().stem());
     }
 
     // Outputs (optional)
@@ -1766,6 +1909,8 @@ void RenderPipelineInstance::SetBlueprint(RenderPipelineBlueprint blueprint)
 {
     m_Blueprint = std::move(blueprint);
     m_BlueprintDirty = true;
+    if (auto* shadowFeature = m_Rs.GetFeature<ShadowMapRenderFeature>())
+        shadowFeature->RequireCascadeCullNextFrame();
     m_BufferDescriptions.clear();
     m_TexturePoolNames.Clear();
     m_ViewNames.Clear();
@@ -1794,6 +1939,9 @@ void RenderPipelineInstance::EnsureNodeInstances()
         m_Outputs.InsertOrAssign(o.name, o.resourceRef);
 
     m_Nodes.Clear();
+    m_NodeDeclareScopes.clear();
+    for (const auto& nb : m_Blueprint.passes)
+        m_NodeDeclareScopes.push_back(Memory::ProcessLifetimeName("Declare." + nb.id));
     for (const auto& nb : m_Blueprint.passes)
     {
         const auto* typeInfo = m_Registry.Find(nb.type);
@@ -1831,28 +1979,43 @@ void RenderPipelineInstance::EnsureNodeInstances()
     }
 
     m_WorldRenderPassKeywords.reset();
-    bool heightFogParamsWritten = false;
+    m_HeightFogParamsBeforeWorldRender = false;
+    m_GtaoBeforeWorldRender = false;
+    m_DepthPrepassBeforeWorldRender = false;
+    m_FirstWriters.Clear();
     bool depthPrepassSeen = false;
-    for (const auto& nb : m_Blueprint.passes)
+    bool worldRenderSeen = false;
+    for (size_t pass = 0; pass < m_Blueprint.passes.size(); ++pass)
     {
+        const auto& nb = m_Blueprint.passes[pass];
         if (!nb.enabled || !m_Nodes.Contains(nb.id))
             continue;
-        if (nb.type == "WorldRender")
+        if (nb.type == "WorldRender" && !worldRenderSeen)
         {
+            worldRenderSeen = true;
             m_WorldRenderPassKeywords = Nodes::ParseWorldPassKeywords(nb.passJson);
-            m_HeightFogParamsBeforeWorldRender = heightFogParamsWritten;
+            m_HeightFogParamsBeforeWorldRender = IsWrittenBefore(Names::Res::HeightFogParams, pass);
+            m_GtaoBeforeWorldRender = IsWrittenBefore(Names::View::GTAO, pass);
             m_DepthPrepassBeforeWorldRender = depthPrepassSeen;
-            break;
         }
         depthPrepassSeen = depthPrepassSeen || nb.type == "DepthPrepass";
         ForEachWrite(ResourceFieldsForType(m_Registry, nb.type), nlohmann::json::parse(nb.passJson, nullptr, false),
-                     [&heightFogParamsWritten](const std::string& name)
-                     { heightFogParamsWritten = heightFogParamsWritten || name == Names::Res::HeightFogParams; });
+                     [this, pass](const std::string& name)
+                     {
+                         if (!m_FirstWriters.Contains(name))
+                             m_FirstWriters.InsertOrAssign(name, pass);
+                     });
     }
 
     m_PassNames.Clear(); // names rebuilt lazily by DeclarePassName
     m_RequestedPassSets.Clear(); // the new nodes ask for their pipelines again
     m_BlueprintDirty = false;
+}
+
+bool RenderPipelineInstance::IsWrittenBefore(const std::string& name, size_t pass) const
+{
+    const size_t* writer = m_FirstWriters.Find(name);
+    return writer && *writer < pass;
 }
 
 Rendering::RenderGraph::RGTexture RenderPipelineInstance::TableTexture(Rendering::ViewId viewId,
@@ -1968,6 +2131,11 @@ void RenderPipelineInstance::Declare(Rendering::RenderGraph::RGFrame& frame,
                                      std::span<const Rendering::ViewDesc> views,
                                      float deltaTimeSeconds)
 {
+    // A node can add or release a view, which moves the view registry's list that `views` can span. From here
+    // on `views` spans this copy, so PipelineDeclareContext::Views and every view read below stay valid.
+    m_DeclareViews.assign(views.begin(), views.end());
+    views = m_DeclareViews;
+
     const uint64_t rebuildGeneration = frame.Device() ? frame.Device()->GetDeviceRebuildGeneration() : 0;
     if (rebuildGeneration != m_DeviceRebuildGeneration)
     {
@@ -2039,13 +2207,13 @@ void RenderPipelineInstance::Declare(Rendering::RenderGraph::RGFrame& frame,
         }
         if (extent.SplitWidth != width || extent.SplitHeight != height)
         {
-            // The RG desc carries no usage: the caller's depth is DepthStencil|ShaderResource
-            // everywhere the pipeline runs, and a multisampled color is resolved by a shader.
+            // The depth is drawn, sampled and copied (HZBBuildNode); a multisampled color is resolved by a shader.
             splitInternalDepth = ImportRenderScaleSplitTarget(
                 frame, KeptViewName(v->id, "Pipeline.RenderScaleSplit.View", ".Depth"),
                 frame.Graph().ResourceDesc(vt.Depth.Id),
                 static_cast<uint32_t>(Rendering::TextureUsage::DepthStencil) |
-                    static_cast<uint32_t>(Rendering::TextureUsage::ShaderResource),
+                    static_cast<uint32_t>(Rendering::TextureUsage::ShaderResource) |
+                    static_cast<uint32_t>(Rendering::TextureUsage::TransferSrc),
                 samples, extent.SplitWidth, extent.SplitHeight);
             if (multisampled && splitInternalDepth.IsValid())
                 splitInternalColor = ImportRenderScaleSplitTarget(
@@ -2156,9 +2324,9 @@ void RenderPipelineInstance::Declare(Rendering::RenderGraph::RGFrame& frame,
             break;
         }
 
-    // The last node of the opaque colour pass (the world pass and its phase-B recover), and the DepthResolve
-    // declared before it that publishes View.DepthResolved. That node retakes the copy after the colour pass
-    // when the colour pass wrote depth of its own, so every later node reads the depth the colour shows.
+    // The last node of the opaque colour pass, and the DepthResolve declared before it that publishes
+    // View.DepthResolved. That node retakes the copy after the colour pass when the colour pass wrote depth of
+    // its own, so every later node reads the depth the colour shows.
     uint32_t lastColourPassNode = UINT32_MAX;
     Nodes::DepthResolveNode* sceneDepthResolve = nullptr;
     for (uint32_t nodeIdx = 0; nodeIdx < static_cast<uint32_t>(m_Blueprint.passes.size()); ++nodeIdx)
@@ -2168,7 +2336,7 @@ void RenderPipelineInstance::Declare(Rendering::RenderGraph::RGFrame& frame,
         if (!nb.enabled || !nb.perView || !node || !*node)
             continue;
         const char* type = (*node)->GetTypeName();
-        if (std::strcmp(type, "WorldRender") == 0 || std::strcmp(type, "ScatterB") == 0)
+        if (std::strcmp(type, "WorldRender") == 0)
             lastColourPassNode = nodeIdx;
         else if (!sceneDepthResolve && lastColourPassNode == UINT32_MAX && std::strcmp(type, "DepthResolve") == 0 &&
                  static_cast<Nodes::DepthResolveNode*>(node->get())->PublishesSceneDepth())
@@ -2188,6 +2356,8 @@ void RenderPipelineInstance::Declare(Rendering::RenderGraph::RGFrame& frame,
         const auto* node = m_Nodes.Find(nb.id);
         if (!node || !*node)
             continue;
+        // The node's declare for the frame and for each view, as one row of the CPU profiler.
+        Profiling::ScopedCpuProfile declareScope(m_NodeDeclareScopes[nodeIdx]);
 
         (*node)->Declare(*this, declareContext);
 
@@ -2303,7 +2473,7 @@ void RenderPipelineInstance::DeclareBloomSampleDelta(Rendering::RenderGraph::RGF
     td.format = resolveDesc.Format;
     td.usage = static_cast<uint32_t>(Rendering::TextureUsage::RenderTarget) |
                static_cast<uint32_t>(Rendering::TextureUsage::ShaderResource);
-    const std::string name = "Pipeline.View" + std::to_string(static_cast<uint32_t>(viewId)) + ".BloomSampleDelta";
+    const std::string& name = KeptViewName(viewId, "Pipeline.View", ".BloomSampleDelta");
     td.debugName = name.c_str();
     // Pool-persistent: a FullscreenShader input binds its physical at declaration, before a transient exists.
     const Rendering::RenderGraph::RGTexture delta = frame.ImportPersistentTexture(name.c_str(), td);
@@ -2750,11 +2920,13 @@ void RenderPipelineInstance::RequestPipelinesAhead(const Rendering::RenderGraph:
 {
     // The live frame renders at the split extent when the split's target imports succeed.
     const ViewRasterExtent extent = FindViewRasterExtent(frame, view, vt, FindRenderScaleSplitNodes());
-    const ViewPipelinesAhead ahead(m_Rs, view, extent.SplitWidth, extent.SplitHeight, frame, vt, *this);
-    for (const auto& nb : m_Blueprint.passes)
+    ViewPipelinesAhead ahead(m_Rs, view, extent.SplitWidth, extent.SplitHeight, frame, vt, *this);
+    for (size_t pass = 0; pass < m_Blueprint.passes.size(); ++pass)
     {
+        const auto& nb = m_Blueprint.passes[pass];
         if (!nb.enabled || !nb.perView)
             continue;
+        ahead.m_Pass = pass;
         const auto* node = m_Nodes.Find(nb.id);
         if (node && *node)
             (*node)->RequestPipelinesAhead(ahead);
@@ -2914,14 +3086,40 @@ uint32_t ViewPipelinesAhead::DepthSampleCount() const
                                      : 1u;
 }
 
+namespace
+{
+Rendering::PipelineBuildPriority RequestPriority(PipelineNeed need)
+{
+    return need == PipelineNeed::Needed ? Rendering::PipelineBuildPriority::Load
+                                        : Rendering::PipelineBuildPriority::Background;
+}
+} // namespace
+
+void ViewPipelinesAhead::RequestGraphics(GraphicsPipelineId id, const Rendering::PipelineFormatKey& key,
+                                         PipelineNeed need) const
+{
+    IDevice* device = Services.GetDevice();
+    if (device && id.IsValid() && need != PipelineNeed::NotNeeded)
+        device->RequestGraphicsPipeline(id, key, RequestPriority(need));
+}
+
+void ViewPipelinesAhead::RequestCompute(Rendering::ComputePipelineId id, PipelineNeed need) const
+{
+    IDevice* device = Services.GetDevice();
+    if (device && id.IsValid() && need != PipelineNeed::NotNeeded)
+        device->RequestComputePipeline(id, RequestPriority(need));
+}
+
 bool ViewPipelinesAhead::PublishesBuffer(std::string_view name) const
 {
-    return m_Instance.TableBuffer(View.id, name).IsValid();
+    return View.worldPaused ? m_Instance.IsWrittenBefore(std::string(name), m_Pass)
+                            : m_Instance.TableBuffer(View.id, name).IsValid();
 }
 
 bool ViewPipelinesAhead::PublishesTexture(std::string_view name) const
 {
-    return m_Instance.TableTexture(View.id, name).IsValid();
+    return View.worldPaused ? m_Instance.IsWrittenBefore(std::string(name), m_Pass)
+                            : m_Instance.TableTexture(View.id, name).IsValid();
 }
 
 void ViewPipelinesAhead::RequestMsaaColorResolvePipeline() const
@@ -2989,7 +3187,8 @@ void RenderPipelineInstance::RecordPausedViewWarmKeys(Rendering::RenderGraph::RG
     if (!m_WorldRenderPassKeywords || !vt.Color.IsValid())
         return;
     // A view that drew keeps its format key, its reflection slices and the shadow keywords that its world
-    // pass added (ray-traced and screen-space). The other keywords of the view's state follow its settings.
+    // pass added (ray-traced and screen-space). DDGI stays only if that pass had it (no resolve, no DDGI).
+    // The other keywords of the view's state follow its settings.
     if (m_Rs.Views().GetViewWorldColorSampleCount(view.id) != 0)
     {
         auto* drawn = m_Rs.Views().FindPerView(view.id);
@@ -2997,9 +3196,12 @@ void RenderPipelineInstance::RecordPausedViewWarmKeys(Rendering::RenderGraph::RG
         {
             const Rendering::MaterialKeyword declared = *drawn->DeclaredWorldPassKeywords;
             const Rendering::MaterialKeyword pass = declared & ~Rendering::kWorldPassViewStateKeywords;
-            Rendering::WorldPassViewState state =
-                Nodes::ReadWorldPassViewState(m_Rs, view, pass, m_HeightFogParamsBeforeWorldRender);
+            Rendering::WorldPassViewState state = Nodes::ReadWorldPassViewState(
+                m_Rs, view, pass,
+                {.HeightFogParams = m_HeightFogParamsBeforeWorldRender, .Gtao = m_GtaoBeforeWorldRender});
             state.Reflections = HasKeyword(declared, Rendering::MaterialKeyword::SSSRNormalRoughness);
+            state.NormalRoughness = HasKeyword(declared, Rendering::MaterialKeyword::NormalRoughness);
+            state.DDGI = state.DDGI && HasKeyword(declared, Rendering::MaterialKeyword::DDGI);
             drawn->DeclaredWorldPassKeywords = Rendering::ComposeWorldPassViewKeywords(pass, state);
         }
         return;
@@ -3007,14 +3209,28 @@ void RenderPipelineInstance::RecordPausedViewWarmKeys(Rendering::RenderGraph::RG
     const std::optional<Rendering::PipelineFormatKey> formats = WorldColorTargetsFormatKey(frame, vt);
     if (!formats)
         return;
-    // The keys leave out what other passes add: the reflection slices and their keywords, the
-    // ray-traced shadow keyword and the relief depth source. The screen-space shadow mask needs the
-    // prepass depth, so it follows the shadow settings when a DepthPrepass runs ahead of the world pass.
+    // The keys leave out what other passes add: the reflection slices and their keywords and the
+    // ray-traced shadow keyword. The screen-space shadow mask needs the prepass depth, so it follows the
+    // shadow settings when a DepthPrepass runs ahead of the world pass.
     auto& perView = m_Rs.Views().PerView(view.id);
     perView.WorldColorFormatKey = *formats;
+    // The relief depth source and the prepass formats follow the live prepass and world pass on the view's
+    // depth: the prepass draws the Mask heads, and their colour draws test its depth.
+    perView.WorldReliefDepthSource = ReliefDepthSource::NoPrepass;
+    if (m_DepthPrepassBeforeWorldRender && vt.Depth.IsValid())
+    {
+        const Rendering::RenderGraph::RGResourceDesc& depth = frame.Graph().ResourceDesc(vt.Depth.Id);
+        perView.WorldReliefDepthSource = WorldPassReliefDepthSource(
+            true, WorldPassDepthReadOnly(true, perView.ForwardDrawsWritingDepth), depth.SampleCount);
+        if (const std::optional<Rendering::PipelineFormatKey> prepassFormats = CameraPrepassFormatKey(
+                static_cast<Rendering::TextureFormat>(depth.Format), depth.SampleCount))
+            perView.PrepassFormatKey = *prepassFormats;
+    }
     Rendering::MaterialKeyword keywords = Rendering::ComposeWorldPassViewKeywords(
-        *m_WorldRenderPassKeywords, Nodes::ReadWorldPassViewState(m_Rs, view, *m_WorldRenderPassKeywords,
-                                                                   m_HeightFogParamsBeforeWorldRender));
+        *m_WorldRenderPassKeywords,
+        Nodes::ReadWorldPassViewState(
+            m_Rs, view, *m_WorldRenderPassKeywords,
+            {.HeightFogParams = m_HeightFogParamsBeforeWorldRender, .Gtao = m_GtaoBeforeWorldRender}));
     if (m_DepthPrepassBeforeWorldRender &&
         TakesScreenSpaceShadowMask(m_Rs, view.worldId, m_Rs.GetWorldShadowSettings(view.worldId), false, keywords))
         keywords = keywords | Rendering::MaterialKeyword::ScreenSpaceShadows;

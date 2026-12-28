@@ -133,6 +133,7 @@ node --version && python3 --version    # optional tools
 | **Node.js 20 or newer** *(optional)* | Same use as on Windows. | your distribution's `nodejs` package, or [nodejs.org](https://nodejs.org/) |
 | **Python 3.10 or newer** *(optional)* | Same use as on Windows. | your distribution's `python3` package |
 | **WebKitGTK 4.1** *(optional)* | The editor's Web panel. Without it the configure prints that the web view is not built, and the panel shows "Web view not available". A game build never needs it. | `sudo apt install libwebkit2gtk-4.1-dev`, or `sudo dnf install webkit2gtk4.1-devel` |
+| **libsecret** *(optional)* | Saves the API key of the AI Assistant in the desktop's keyring. Without it the configure prints that the secret store reports `NoStore`, the editor cannot save a key, and the assistant reads the key only from `ANTHROPIC_API_KEY`. | `sudo apt install libsecret-1-dev`, or `sudo dnf install libsecret-devel` |
 
 On Fedora (checked on Fedora 44), these two commands install everything above, including the system packages the vcpkg ports build with (Perl modules for OpenSSL, `nasm`, `autoconf-archive`):
 
@@ -143,7 +144,7 @@ sudo dnf install cmake ninja-build git pkgconf-pkg-config \
   libX11-devel libxcb-devel libXinerama-devel libXcursor-devel libXrandr-devel libXi-devel \
   libxkbcommon-devel wayland-devel mesa-libGLU-devel \
   mesa-vulkan-drivers vulkan-tools vulkan-validation-layers \
-  dotnet-sdk-10.0 nodejs python3 webkit2gtk4.1-devel
+  dotnet-sdk-10.0 nodejs python3 webkit2gtk4.1-devel libsecret-devel
 ```
 
 If a port needs another system package, the vcpkg configure error prints the install command. `vcpkg.json` builds the Vulkan loader and GLFW with X11 and Wayland support, so the Wayland packages in the table (`libwayland-dev`, `libxkbcommon-dev`) are required to configure on Linux. In a Wayland session GLFW uses Wayland, and the Web panel reports "Web view not available", because the web view is a child window of the editor's X11 window. To use the Web panel, log in to an X11 session (on the login screen, pick the session type that names X11 or Xorg) and start the editor there.
@@ -153,7 +154,7 @@ If a port needs another system package, the vcpkg configure error prints the ins
 On every platform (`cmake --list-presets` lists every configuration):
 
 - After a `git pull` that touched `mcp/`, build `McpServer` again.
-- Skip a heavy optional dependency through a [manifest feature](#vcpkg-manifest-features), for example FFmpeg: `-DVCPKG_MANIFEST_FEATURES="physics;nav;ui-extras;tests"`.
+- Skip a heavy optional dependency through a [manifest feature](#vcpkg-manifest-features), for example FFmpeg: `-DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON "-DVCPKG_MANIFEST_FEATURES=physics;nav;ui-extras;tests"`.
 - On an offline machine, prime the binary cache by hand with `./Tools/Scripts/fetch-vcpkg-cache.ps1` (`.sh` on macOS and Linux). Online, the configure fetches the prebuilt archives itself when GitHub CLI is logged in; `GE_NO_CACHE_FETCH=1` turns that off.
 
 ### Windows
@@ -167,6 +168,7 @@ On every platform (`cmake --list-presets` lists every configuration):
 - To open a project directly: `build/macos-arm64-local/bin/Debug/Apps/Editor/Editor.app/Contents/MacOS/Editor --project ~/GameProjects/MyGame`.
 - IDE: `open build/macos-arm64-local/*.xcodeproj`, select the **Editor** scheme, press **⌘R**.
 - The Ninja presets (`macos-arm64-ninja`, `macos-x64-ninja`) are faster for command-line iteration and emit `compile_commands.json`. If you delete the `.app` in a Ninja tree, configure again to regenerate its `Info.plist`.
+- macOS links a call to a template function also when the file does not include its definition, and Windows does not. After a Ninja build, `python3 Tools/Scripts/find_missing_template_includes.py` names such files. It compiles nothing and takes less than a minute.
 - Every macOS build targets macOS 15.0, whichever SDK compiles it: the Editor and the Player run on macOS 15 or later. The engine sets it in the root `CMakeLists.txt` (`CMAKE_OSX_DEPLOYMENT_TARGET`; an existing build tree picks it up on its next configure) and the vcpkg ports in `cmake/triplets/arm64-osx.cmake` and `x64-osx.cmake`. A call to an API newer than macOS 15 needs an `@available` (Objective-C) or `__builtin_available` (C++) check and a fallback.
 - The Editor and Player builds stage MoltenVK by searching Homebrew first, then `VULKAN_SDK`, `~/VulkanSDK`, and vcpkg, and require the `MoltenVK_icd.json` manifest from the same install. To stage your own build, configure with `-DGE_MOLTENVK_SOURCE_LIB=<path>/libMoltenVK.dylib -DGE_MOLTENVK_SOURCE_ICD=<path>/MoltenVK_icd.json`.
 
@@ -238,10 +240,19 @@ Plan for about 20 GB free before a first Editor build on Windows or macOS, and a
 | `build/macos-arm64-local` after a Debug Editor build, no tests | ~13 GB |
 | A Ninja Debug unity tree after the Editor, the Player and every test target | ~28 GB |
 
+| Linux x64 (Fedora 44, GCC 16) | Size |
+|---|---|
+| `dependencies/vcpkg` after configure | ~0.2 GB |
+| `build/linux-x64-local/vcpkg_installed` | ~2.5 GB |
+| Per-user downloads and binary cache (`~/.cache/vcpkg`) | ~1.7 GB |
+| `build/linux-x64-local` after a Debug build of the Editor and the Player with `-g0` | ~8 GB |
+
+The Linux preset compiles with debug information, which takes more than the last row. To leave it out, add `-DCMAKE_C_FLAGS_DEBUG=-g0 -DCMAKE_CXX_FLAGS_DEBUG=-g0` to the configure.
+
 - Each additional configuration adds its own objects and staged runtime, about 6-9 GB on Windows. Build only the one you use.
 - Test targets add the most: build only the suites you run.
 - `git clone --filter=blob:none <url>` halves the clone; history is fetched on demand.
-- Safe to delete at any time: `build/<preset>/` (third-party libraries come back from the binary cache), the per-user vcpkg downloads folder (`%LOCALAPPDATA%\vcpkg\downloads`), and `dependencies/vcpkg/downloads/`.
+- Safe to delete at any time: `build/<preset>/` (third-party libraries come back from the binary cache), the per-user vcpkg downloads folder (`%LOCALAPPDATA%\vcpkg\downloads`, or `~/.cache/vcpkg/downloads` on Linux), and `dependencies/vcpkg/downloads/`.
 
 ## Tests
 
@@ -253,13 +264,12 @@ Windows:
 cmake --preset vs2026-x64-local -DBUILD_TESTING=ON
 cmake --build --preset vs2026-x64-local --config DebugFast --target ECSCoreTests -j 12
 build\vs2026-x64-local\bin\DebugFast\Tests\ECSCoreTests.exe
-build\vs2026-x64-local\bin\DebugFast\Tests\ECSCoreTests.exe --gtest_filter="ECSCoreTest.*"
 ```
 
-macOS (the Xcode presets need `PRE_TEST` discovery: Xcode signs a test executable only after its post-build steps, and macOS kills an unsigned one, which fails the build with `Subprocess killed`; the Ninja presets do not need it):
+macOS:
 
 ```bash
-cmake --preset macos-arm64-local -DBUILD_TESTING=ON -DCMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE=PRE_TEST
+cmake --preset macos-arm64-local -DBUILD_TESTING=ON
 cmake --build --preset macos-arm64-local --config Debug --target ECSCoreTests
 build/macos-arm64-local/bin/Debug/Tests/ECSCoreTests
 ```
@@ -276,7 +286,9 @@ On a machine with OBS Studio installed, set `DISABLE_VULKAN_OBS_CAPTURE=1` befor
 
 On Windows, a test process that ends on a fault that no handler takes writes `[CRASH]` lines to stderr: the fault, the thread, and the frames as module and offset, then again with symbol names. It also writes a minidump, `<executable>-<process id>.dmp`, to the folder that `GE_TEST_CRASH_DUMP_DIR` names, or else to TEMP. A dump holds the thread stacks and the memory they point to, in every configuration; it is some tens of megabytes (about 10 to 60 MB), and nothing removes it. A thread whose stack is used up gets its frames and no dump. The test framework reports a fault inside a test body on the main thread as a failed test instead. Every test executable that links Logger, directly or through a module, gets the report; one that does not link the Logger library (some data and math suites, child programs of tests, and `LoggerModuleLifetimeTests`, which builds its own copy of Logger) does not.
 
-Through ctest: `ctest --test-dir build/<preset> -C <Config> -R "^ECSCoreTest\." --output-on-failure`. Some suites register under their executable's name and others register each test case (`ECSCoreTest.SomeCase`), so `ctest --test-dir build/<preset> -C <Config> -N -R <pattern>` first lists what a filter matches; a filter that lists nothing runs nothing.
+Run the whole executable in one process before you open a pull request. To narrow down a failure, filter with `--gtest_filter` or a CTest selection. A CTest filter example is `ctest --test-dir build/<preset> -C <Config> -R "^ECSCoreTest\." --output-on-failure`. Some suites register under their executable's name and others register each test case (`ECSCoreTest.SomeCase`), so `ctest --test-dir build/<preset> -C <Config> -N -R <pattern>` first lists what a filter matches; a filter that lists nothing runs nothing. The build does not start these executables. ctest asks each one for its test cases when ctest starts, and asks again after a new build, so the first `ctest` after a build takes longer. A program that does not start ends the whole `ctest` run: build its target again. Let it finish before you start a second `ctest` in the same tree. A tree with more than one configuration (Visual Studio, Xcode, Ninja Multi-Config) needs `-C <Config>` for that list.
+
+`ShaderCookPassTests` needs `glslc`, `spirv-opt`, `spirv-val` and `naga` on PATH, at the configure and at the run, and `ShaderCookGoldenTests` needs the same four and `tint`. When `naga` is there and `spirv-opt`, `spirv-val` or `tint` is missing, `ShaderCookGoldenTests` fails and names the tool. Without `naga` the configure prints a warning and both tests report a skip, which is fine unless you change the shader cook (`Tools/ShaderCook`). The Vulkan SDK has the first three tools; on Fedora and Ubuntu the packages `glslc` and `spirv-tools` have them too. On Windows x64 and Apple Silicon, `python3 Tools/ShaderCook/toolchain/setup.py` downloads `naga` and `tint`. There is no download for Linux: build `naga` with `cargo install naga-cli --version '^29' --locked`, put `~/.cargo/bin` on PATH, and configure again. `ShaderCookPassTests` then runs. `ShaderCookGoldenTests` fails with `tint not found` until you build `tint` too; its recipe is in `Tools/ShaderCook/toolchain/manifest.json`.
 
 With `BUILD_TESTING=ON` and `ENABLE_SCRIPTING=ON`, the managed ABI suite is available on Windows, macOS, and Linux:
 
@@ -322,7 +334,7 @@ cmake --build --preset macos-arm64-local-tsan --target <Target>
 
 On macOS a ThreadSanitizer tree builds without the WebGPU backend (`RENDERING_BUILD_WEBGPU` OFF). With ThreadSanitizer, wgpu-native adds a fourth personality routine to libEngine, and the Apple linker cannot encode more than three in the compact unwind table. So a macOS ThreadSanitizer tree does not check the WebGPU backend's code for races.
 
-Run the test executables from `build/<preset>/bin/Debug/Tests/` as usual; a sanitizer report goes to stderr and fails the run. In a sanitizer tree, ctest lists the tests of each executable when ctest starts, not when the build links the executable. A Visual Studio sanitizer tree needs `ctest -C Debug` to read that list. In an AddressSanitizer tree built with clang or gcc, such as `macos-arm64-local-asan`, test executables start with `detect_container_overflow=0:allocator_may_return_null=1`. GoogleTest and the other vcpkg libraries are built without the sanitizer, so the container check reports false overflows in `std::vector`. The MSVC build turns the container marks off at compile time instead. A test that asks for more memory than the process holds expects `std::bad_alloc`. A value in `ASAN_OPTIONS` overrides both options.
+Run the test executables from `build/<preset>/bin/Debug/Tests/` as usual; a sanitizer report goes to stderr and fails the run. In an AddressSanitizer tree built with clang or gcc, such as `macos-arm64-local-asan`, test executables start with `detect_container_overflow=0:allocator_may_return_null=1`. GoogleTest and the other vcpkg libraries are built without the sanitizer, so the container check reports false overflows in `std::vector`. The MSVC build turns the container marks off at compile time instead. A test that asks for more memory than the process holds expects `std::bad_alloc`. A value in `ASAN_OPTIONS` overrides both options.
 
 ## Build options
 
@@ -337,7 +349,6 @@ Run the test executables from `build/<preset>/bin/Debug/Tests/` as usual; a sani
 | `PLAYER_MOVIE_RECORDER` | OFF | `--write-movie` capture and encode in the Player |
 | `ENABLE_ASAN` | OFF | AddressSanitizer (Debug configuration) |
 | `ENABLE_TSAN` | OFF | ThreadSanitizer (Debug configuration; clang or gcc, not with `ENABLE_ASAN`; on macOS it sets `RENDERING_BUILD_WEBGPU` OFF) |
-| `RENDERING_ENABLE_GPU_CULLING` | OFF | GPU culling examples and tests |
 
 Example: `cmake --preset vs2026-x64-local -DBUILD_TESTING=ON -DBUILD_EXAMPLES=ON`. `cmake --fresh` resets cached variables, so pass your `-D` options again.
 
@@ -354,11 +365,11 @@ The heavier optional dependencies are manifest features, all on by default excep
 | `video` | `ffmpeg` | `VideoPlayerNull`; FFmpeg is the heaviest port (~8 min cold) |
 | `physics` | `joltphysics` | Physics compiles as a stub backend |
 | `nav` | `recastnavigation` | Pathfinding compiles as a stub backend |
-| `ui-extras` | `lexbor`, `thorvg` | No HTML parsing or SVG rasterization; degrades gracefully |
+| `ui-extras` | `thorvg` | No SVG rasterization |
 | `tests` | `gtest`, `benchmark` | Pair with `BUILD_TESTING` / `BUILD_BENCHMARKS` |
 | `docs` | `graphviz` | Off by default |
 
-Select a subset with `-DVCPKG_MANIFEST_FEATURES="physics;nav;ui-extras;tests"` (skips FFmpeg), or `""` for the minimum.
+Select a subset with `-DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON "-DVCPKG_MANIFEST_FEATURES=physics;nav;ui-extras;tests"` (skips FFmpeg), or without the second option for the minimum.
 
 ## Troubleshooting
 

@@ -15,16 +15,25 @@ the feature overview, see
 The retargeter runs once per character per frame:
 
 ```text title="The four stages, per character per frame"
-0. Sample          source clip -> source skeleton local pose; during an
-                   AnimatorRef crossfade the clip it blends from is sampled
-                   too and the two poses are blended by the crossfade weight
-                   (rotations slerped, hip translation interpolated)
+0. Sample          source clip -> local pose of its source model's skeleton;
+                   during an AnimatorRef crossfade the clip it blends from
+                   is sampled too, on its own source skeleton. Two clips of
+                   one source skeleton blend here by the crossfade weight
+                   (rotations slerped, hip translation interpolated); clips
+                   of two source skeletons each run stages 1 and 2 through
+                   their own rig, and the two target poses blend
 1. FK transport    target bones mapped to a profile bone that the source
                    also maps: tgtWorld = srcWorld * BindCorrection, where
                    BindCorrection = inverse(srcBindWorld) * tgtBindWorld is
                    precomputed when the character is built; every other
                    target bone keeps its rest rotation
-2. Translation     hips: source hip translation * tgtHipHeight / srcHipHeight;
+2. Translation     hips: inverse(tgtParentsRest) * (tgtHipHeight / srcHipHeight)
+                   * srcParentsClip * source hip translation, where
+                   tgtParentsRest is the model-space rotation and scale of
+                   the target hips' ancestors at rest (built once per
+                   binding) and srcParentsClip turns by the source
+                   ancestors' clip rotations at this frame, with their
+                   rest scale;
                    every other bone keeps its rest position
 3. Palette emit    skin = meshRootInverse * world * inverseBind, written
                    into SkinPaletteAtlas
@@ -48,7 +57,11 @@ runs all four stages: it samples the source clip, walks the source and
 target FK chains, applies the hip translation, and writes each character's
 skin palette into `SkinPaletteAtlas`. `RetargetGPUDataStore` holds the
 uploaded rig pairs, clips, and per-character parameters, and releases a rig
-pair or clip when its asset unloads.
+pair or clip when its asset unloads. A rig pair is uploaded once for each
+map, source skeleton and target skeleton; a clip once for each source
+skeleton, with each channel on the source bone of its name, as on the CPU.
+A write of a skeleton uploads its pairs and clips again. The kernel writes
+no more palette rows than the character's atlas slot holds.
 
 Skinned playback without retargeting samples on the GPU in
 `animation_skinning.comp`, which holds a skeleton of up to 256 bones,
@@ -58,6 +71,8 @@ its model.
 
 A character whose rig pair or clip cannot be uploaded, or which gets no
 atlas slot, is evaluated on the CPU by `RetargetNode` with the same math.
+So is a character in a crossfade between clips of two source skeletons,
+for the frames of the fade: the kernel blends in one source space only.
 Setting `GE_RETARGET_CPU=1` (or `r.RetargetCPU=1`; both are read as
 environment variables) before the process starts turns the GPU dispatch
 off. `RetargetGPUParityTests` compares the kernel's palettes against the
@@ -100,8 +115,8 @@ target HumanoidRig: the rig that the target model publishes (the model loads if 
 source HumanoidRig: the rig that the source model publishes (the model loads if needed)
    |
    v
-RetargetMap: load <source>_to_<target>.retargetmap.json next to the
-             target model; when it is absent or refused, build it in memory
+RetargetMap: the map file that names the two models (AuthoredRetargetMaps);
+             when no file names them, build it in memory
    |
    v
 AddComponent(HumanoidRetargeterComponent)   -- no dialog
@@ -109,6 +124,14 @@ AddComponent(HumanoidRetargeterComponent)   -- no dialog
    v
 HumanoidRetargetSystem picks up the entity on its next Update
 ```
+
+The first pair lists the project's map files and starts their loads.
+Until the loads end, a character of a new pair waits for its first pose.
+A clip that fits the bones of a body of another size plays directly in
+this time, and then changes to the retarget once.
+The list is made again only when a map file is created, changed or
+deleted, when an asset is renamed, when the mounted sources change, or
+when the asset scan at the start of the project ends.
 
 Each skeleton-and-clip pair is attempted once until its assets or the
 world change. Same-skeleton clips add no component and play through
@@ -122,8 +145,12 @@ world change. Same-skeleton clips add no component and play through
 - When the entity also has an `AnimatorRef`, `HumanoidRetargetSystem`
   copies its `Speed`, `Loop`, and `Paused` flags, advances its time, and
   writes the time back, so the Animator inspector drives retarget playback.
-  During its crossfade, both clips are sampled and blended before
-  retargeting, on the GPU and the CPU path alike.
+  During its crossfade, both clips are sampled; clips of one source
+  skeleton blend before retargeting, on the GPU and the CPU path alike,
+  and clips of two source skeletons blend after it, on the CPU.
+- A clip of another source model than the one the component's map names
+  is retargeted through the map of that model and the target, found or
+  built as auto-bootstrap does. The component keeps its map.
 - `SkinningUploadSystem` uploads the CPU palettes
   (`SkeletonRuntimeState::CompactSkinMatrices`) of characters the GPU
   kernel does not handle.
@@ -137,7 +164,7 @@ world change. Same-skeleton clips add no component and play through
 | `Full` | default | retargets the character |
 | `FKOnly` | `IKEnabled = false` | same as `Full`: no IK runs on any level |
 | `NoOps` | only through `LODOverride` | same as `Full`: no op stack runs on any level |
-| `PoseHold` | only through `LODOverride` | skips retargeting for the character this frame |
+| `PoseHold` | only through `LODOverride` | evaluates no new pose; the character keeps its last pose. On the GPU path the last pose is retargeted again each frame, so the level saves CPU work only. |
 
 `LODOverrideEnabled = true` forces `LODOverride`. There is no automatic
 distance or visibility selection.

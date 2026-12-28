@@ -2,6 +2,8 @@
 
 #include "Lexical.h"
 
+#include "Types/StringUtils.h"
+
 #include <algorithm>
 #include <fstream>
 #include <sstream>
@@ -29,7 +31,7 @@ bool LessBySortKey(const fs::path& a, const fs::path& b)
 } // namespace
 
 // A path from UTF-8 text: the command line's encoding on every platform (main converts the
-// Windows wide arguments), never the Windows ANSI code page a std::string path would mean.
+// Windows wide arguments), never the code page of the system.
 fs::path PathFromUtf8(std::string_view text)
 {
     return fs::path(std::u8string(text.begin(), text.end()));
@@ -59,13 +61,19 @@ fs::path FullPath(const fs::path& path)
     return PathFromUtf8(text);
 }
 
-// Every file under `dir` whose extension passes `accept`, sorted case-insensitively by path.
-std::vector<fs::path> ListFiles(const fs::path& dir, bool (*accept)(const std::string&))
+std::vector<fs::path> ListFiles(const fs::path& dir, bool (*accept)(const std::string&), std::string_view skippedFolder)
 {
     std::vector<fs::path> files;
     std::error_code ec;
     for (fs::recursive_directory_iterator it(dir, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
     {
+        if (it->is_directory(ec))
+        {
+            if (Utf8(it->path().filename()).starts_with('.') ||
+                EqualsIgnoreCase(Utf8(it->path().lexically_relative(dir)), skippedFolder))
+                it.disable_recursion_pending();
+            continue;
+        }
         if (!it->is_regular_file(ec))
             continue;
         if (accept(Utf8(it->path().extension())))

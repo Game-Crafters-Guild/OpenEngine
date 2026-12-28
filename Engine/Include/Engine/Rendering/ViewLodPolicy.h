@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Engine/Rendering/LodProjectSettings.h"
+#include "Engine/Rendering/MeshLODThresholds.h"
 #include "Rendering/Core/GPUDrawStreamBuilder.h"
 
 #include <cstdint>
@@ -71,6 +72,11 @@ class ViewLodPolicy
     /// the density budget off too.
     float EffectiveDensityBudget(float budgetPx) const;
 
+    /// The scales of a view `viewportHeightPx` tall that spends `budgetPx`, and `skinnedBudgetScale` times it on the
+    /// tight class. The density budget is 0 under the selection mode Off, which draws LOD0 everywhere.
+    ViewSseScales SseScales(Rendering::LodSelectionMode mode, uint32_t viewportHeightPx, float budgetPx,
+                            float skinnedBudgetScale) const;
+
     /// How strictly an impostor must match its mesh: the preset sets the largest size at which a far model may draw
     /// its impostor (FarFormTable). It changes no bake and never moves the size above the density budget's.
     void SetFarMatchPreset(FarMatchPreset preset) { m_FarMatchPreset = preset; }
@@ -124,6 +130,12 @@ class ViewLodPolicy
     /// of radius, at a bias of 0.
     static uint32_t LevelAtRadius(const Rendering::GPUMesh& row, float radiusPx, uint32_t viewportHeightPx,
                                   ViewSseScales sse);
+
+    /// The size at which `level` (1 or more) of `row` starts in a camera slice `viewportHeightPx` (above 0) tall, at
+    /// the global bias: the diameter in pixels of LOD0's bounding sphere under which LevelAtRadius picks that level
+    /// or a coarser one. 0 for a level that no size selects.
+    float LevelStartDiameterPx(const Rendering::GPUMesh& row, uint32_t level, uint32_t viewportHeightPx,
+                               ViewSseScales sse) const;
 
     /// Moves a cascade slice to the eye and the projection its cascade froze at its last refit, so a
     /// retained cascade and a fresh render select the same levels. The frozen eye is relative to the

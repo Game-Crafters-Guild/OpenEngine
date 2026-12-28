@@ -86,6 +86,8 @@ struct SpeechInput::Impl : std::enable_shared_from_this<SpeechInput::Impl>
     std::atomic<bool> running{false};
     // False once the owner cancels: the main-thread wrappers drop anything still queued.
     std::shared_ptr<std::atomic<bool>> delivery;
+    // A serial dispatch queue, not a job channel: the audio tap and the recognizer call back on system
+    // threads, and this queue orders the session's state between them. A channel's cap is not a lock.
     dispatch_queue_t queue = dispatch_queue_create("com.openengine.speech-input", DISPATCH_QUEUE_SERIAL);
 
     void StopAudio()
@@ -133,6 +135,8 @@ struct SpeechInput::Impl : std::enable_shared_from_this<SpeechInput::Impl>
                 End("Speech recognition is not available for the system language");
                 return;
             }
+            // The recognizer delivers its results on an operation queue, not on a job.
+            // One operation at a time keeps the results in order.
             recognizer.queue = [[NSOperationQueue alloc] init];
             recognizer.queue.maxConcurrentOperationCount = 1;
             request = [[SFSpeechAudioBufferRecognitionRequest alloc] init];

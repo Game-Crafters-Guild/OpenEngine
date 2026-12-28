@@ -11,6 +11,9 @@ tests, launch the editor), reachable two ways: as a [Model Context
 Protocol](https://modelcontextprotocol.io) (MCP) server for an AI client (Claude Code,
 Cursor, Claude Desktop, …), and as a CLI for a terminal or a script.
 
+Give an AI client that builds a scene the page [Engine systems](engine-systems.mdx). It says which
+component, call, or tool to use for each need, and what not to build by hand.
+
 ## Architecture
 
 ```text title="How the MCP server and the CLI reach the editor"
@@ -62,8 +65,9 @@ dependency stamp, TypeScript configuration, or source files change. An unchanged
 second build does no work. After editing `mcp/src`, run the same target and reload
 the MCP client. The CLI launcher also rebuilds stale output automatically.
 
-`node mcp/ge.mjs` does not need the target: on its first run it installs the dependencies
-and builds `mcp/dist` itself (build output on stderr). Building `McpServer` also stages the
+`node mcp/ge.mjs` does not need the target: the first command installs the dependencies
+and builds `mcp/dist` itself (build output on stderr). `--help` installs nothing: before the
+first install it names the commands to run. Building `McpServer` also stages the
 server with the editor (beside the executable, or in `Editor.app/Contents/Resources/mcp`
 on macOS), which is the copy the editor's
 [AI Assistant](../editor/ai-assistant.mdx) runs.
@@ -87,11 +91,10 @@ on macOS), which is the copy the editor's
 }
 ```
 
-Project-scoped servers require a one-time trust approval. This repo pre-approves it in
-the committed `.claude/settings.json` so it connects without a
-prompt:
+Project-scoped servers require a one-time trust approval: Claude Code asks for it at the first
+start. To connect without the prompt, approve the server in a settings file of your own:
 
-```json title=".claude/settings.json"
+```json title=".claude/settings.local.json"
 { "enabledMcpjsonServers": ["gameengine"] }
 ```
 
@@ -166,7 +169,7 @@ logged with its source:
 `MCP debug server started on port 9987 (from --debug-port)`. Read that line rather than
 assuming: it is the cheapest way to catch an editor that did not take the port you meant.
 
-Prefer the flag for lane isolation. An exported `GE_EDITOR_DEBUG_PORT` applies to every
+Prefer the flag to keep several editors apart. An exported `GE_EDITOR_DEBUG_PORT` applies to every
 editor started from that shell and follows child processes around, so it is easy to
 apply to one editor by accident and to another on purpose. `--debug-port` binds to the one
 launch you typed it on. A malformed `--debug-port` value is never silently dropped to the
@@ -276,7 +279,19 @@ The summary is the record of the run. Read it, and do not read the log to find a
 | `run_tests` | one registered test, run with the arguments, working directory and environment its CTest registration gives it. A gtest suite runs in one process: declared = ran + disabled, each failing test with its first message line, each skipped test with its reason, the path of the gtest XML and the path of the console log. `filter` is for a red-first run of one test only; a run in which no test ran is void and fails. Any other registration (`dotnet test`, a node, python or cmake script) reports its exit code, the last lines of its output and the path of the log, and takes no filter. |
 | `get_build_status` | the game build: running or stopped, succeeded, the error count with the first ten unique error lines, the warning count, and the output directory. |
 | `take_screenshot`, `trigger_capture`, `get_capture_status` | one record line: the file path, its size, its SHA-256, the scene view camera pose and the validation counts. The image stays on disk; open the file to look at it. Pass `includeImage` to `take_screenshot` when the client cannot read files. |
-| `start_frame_recording`, `stop_frame_recording` | the start returns the folder the frames go to. `format` is `png` (default) or `raw` (RGBA8 bytes with no header); `frameRate` (default 30) takes one frame per tick of a fixed clock, and 0 takes every presented frame; a higher rate gives a smoother sequence and costs one encode and one file write per added frame; `maxFrames` counts the frames taken, so a recording lasts `maxFrames / frameRate` seconds. The stop returns the folder, the path of `frames.csv` (one row per written frame: index, render-graph frame index, ms since the start, ms since the previous row, width, height, file name), the width and height of the last frame, the presented, written, skipped, dropped and failed counts, the frame rates and the encode time. A recording costs one readback and one encode per frame it takes while it runs, and nothing when it is off. While it takes frames at a positive `frameRate`, the editor presents at twice that rate, so each tick of the clock has a frame. |
+| `start_frame_recording`, `stop_frame_recording` | Record the Scene View or the window as PNG or raw RGBA8. By default, the recorder samples by elapsed time at `frameRate` (30 by default, 0 for every presented frame). Use `fixedStep` to compare motion. Start returns a folder. Stop waits for pending writes and returns counts, rates, encode times and the path to `frames.csv`. |
+
+### Compare motion at a fixed step
+
+For matching wind and shader animation, start a fresh Editor for each take with `GE_HOLD_CAPTURE_CLOCK=1`. This holds the animation clock at zero during loading. Outside fixed-step takes, the hold also sets the animation delta to zero. Game UI animation pauses, and wall-clock recordings and movie captures in that Editor show no motion driven by this clock.
+
+Use the same scene and camera pose and wait for assets to finish loading. A fixed step does not reset particles, physics or scripts. Start those from the same state in each take.
+
+Call `start_frame_recording` with `{"target":"viewport","format":"raw","fixedStep":true,"frameRate":30,"maxFrames":60}`. The next application tick advances by 1/30 second and records the first frame. The rate can be 1 through 240. The application supplies this delta to its usual simulation schedule. The animation clock takes the delta times the time scale of the world, so a paused world shows no wind or shader animation. The physics tick rate stays as configured. Use a separate session from UI replay or movie capture.
+
+Call `stop_frame_recording` to finish early or collect the result after the cap. The application resumes its previous cadence. With the launch flag the animation clock holds its last value between takes. Without it, animation starts at the current phase and continues after recording.
+
+Each written frame has a CSV row with its index, render frame, elapsed milliseconds, interval, width, height and file name. Fixed-step rows append `simulationStep` (starting at 1) and `animationSeconds` (the sampled engine animation clock). Compare matching steps and check the clocks. When readbacks or file writes fall behind, the next step waits for a free slot, and the editor does not respond until then. After 20 s the recording ends. `stop_frame_recording` then fails with the reason, and its details hold the counts. `frames.csv` is there only when the recording ended without an error and every frame file is finished. Without it, do not use the folder: record again. On a slow disk the reply can come after the client has stopped waiting. `frames.csv` then shows that the files are finished. A missing view or a lost readback still loses a step. Check `simulationSteps`, `dropped`, `failed` and `written` before comparing. Starting movie capture ends the fixed-step recording early. Wall time can vary across takes.
 
 `get_log` is for one specific line you are looking for:
 

@@ -41,7 +41,7 @@ public:
     std::vector<LensFlare::FlareElement>& EditElements() { return m_Elements; }
 
     // Persist the current in-memory definition as engine-native .lensflare JSON.
-    bool Save() const;
+    [[nodiscard]] SaveResult Save() const;
 
 private:
     bool ParseFromText(const std::string& text);

@@ -57,7 +57,7 @@ for (const cli of ['RadeonDeveloperServiceCLI', 'RadeonDeveloperPanelCLI'])
     fs.writeFileSync(path.join(radeonSuite, cli + exeSuffix), '');
 
 // ge.mjs rebuilds mcp/dist when mcp/src is newer, so the server under test is the source's.
-const prebuild = spawnSync(process.execPath, [path.join(repoRoot, 'mcp', 'ge.mjs'), '--help'],
+const prebuild = spawnSync(process.execPath, [path.join(repoRoot, 'mcp', 'ge.mjs'), 'list'],
                            { cwd: repoRoot, stdio: ['ignore', 'ignore', 'inherit'] });
 if (prebuild.status !== 0 || !fs.existsSync(serverEntry)) {
     console.error(`could not build ${serverEntry} (ge.mjs exit ${prebuild.status})`);

@@ -16,6 +16,13 @@ The engine has two clocks. The frame clock gives the length of the last frame, w
 
 Each world has its own simulation clock. `SystemManager::Update` advances it once per frame with the frame delta.
 
+Engine code that needs a running time and not a delta, such as a render pass that gives a time to its shader, reads one of two sums in `Core/Time.h`:
+
+| Sum | Pace | Pick it when |
+|---|---|---|
+| `Time::GetCumulativeSeconds()` | The time of the primary world: it stops at a pause and follows the time scale. It advances in the update of the rendering loop, so a system that runs before that update, such as a native user system, reads the value of the last frame, as with the simulation clock. | The effect is a part of the world: wind, clouds, water, a screen effect that animates. |
+| `Time::GetCumulativeRealSeconds()` | The frame deltas, each at most 0.25 s, at any pause and time scale. | The time belongs to something that goes on in a paused world: a menu, the UI, or a change that follows the camera, such as a fade between two levels of detail. |
+
 ## The simulation clock
 
 A system runs on the frame clock unless its class declares the simulation cadence:
@@ -36,12 +43,40 @@ public:
 };
 ```
 
+This is an engine system. A [native user system](./native-user-systems.mdx) of a game writes `OnFixedUpdate`, and a per-entity user system declares the same `Cadence` constant.
+
 ::::
 ::::tab[C#]
 
-:::caution[C# binding pending]
-No managed cadence yet: a C# system runs once per frame, after the engine's systems of the frame. Its `OnUpdate` or `Execute` delta is the gameplay frame time: the frame delta, at most 0.25 s, times the time scale. It is 0 while the game is paused. This is the same in the editor's Play and in a built game. A C# system cannot ask for the real frame delta yet (a native system can, with `SystemTime::Real`), so a pause menu that a C# system animates with its delta stops while the game is paused. Use `ECS::SystemCadence` from C++. Tracked as [OpenEngine issue #86](https://github.com/Game-Crafters-Guild/OpenEngine/issues/86).
-:::
+```csharp title="Fixed-step and rate-throttled C# systems"
+using GameEngine.Scripting;
+
+[SimulationSystem]
+[UpdateEveryNRuns(3)] // 20 Hz at a 60 Hz step; fixedDeltaTime = 3 steps
+public partial struct SendInputSystem : IEntitySystem
+{
+    public void Execute(ref PlayerInput input, float fixedDeltaTime) { /* ... */ }
+}
+
+[UpdateRateHz(10.0, SystemTime.Real)] // keeps running while paused
+public partial struct PauseMenuPulseSystem : IEntitySystem
+{
+    public void Execute(ref MenuPulse pulse, float deltaTime) { /* ... */ }
+}
+
+public sealed partial class SpawnWavesSystem : GameSystem
+{
+    public override SystemRate UpdateRate => SystemRate.EveryRun;
+    public override SystemRate FixedUpdateRate => SystemRate.Hz(2.0);
+
+    public override void OnUpdate(float deltaTime) { /* once per frame */ }
+    public override void OnFixedUpdate(float fixedDeltaTime) { /* throttled to 2 Hz before physics */ }
+}
+```
+
+Add `[SimulationSystem]` to an `IEntitySystem` (accepting `deltaTime` or `fixedDeltaTime`) or override `GameSystem.OnFixedUpdate` to run once per fixed step, before the character controller and the physics step. Optional rate controls (`[UpdateEveryNRuns(n)]`, `[UpdateRateHz(hz, ...)]`, `GameSystem.UpdateRate`, and `GameSystem.FixedUpdateRate`) throttle a system without custom accumulators; see [Rates](#rates). A `ref` parameter of a `[SimulationSystem]` changes its component before the physics step. What `OnFixedUpdate` changes through `Commands` or `Set` applies after it (see [Structural change fencing](csharp-ecs-systems-architecture.mdx#structural-change-fencing)).
+
+A wrong rate in an attribute (a divisor or a `maxCatchUp` of 0, a rate that is not a finite number above 0, both attributes on one system, or `[SimulationSystem]` with `SystemTime.Real`) fails at compile time with diagnostic **`GE0051`**. A wrong value of `UpdateRate` or `FixedUpdateRate` is logged once, and the hook then runs in each frame or step.
 
 ::::
 :::::
@@ -51,9 +86,55 @@ No managed cadence yet: a C# system runs once per frame, after the engine's syst
 | `Frame` (the default) | Once per frame. | The gameplay seconds of the frame (see the next table). | The system reads input once per frame or presents the state. |
 | `Simulation` | Once per step: 0, 1 or more times in a frame. | The fixed step. | The result must not change with the frame rate, or the system must run the same way in a replay. |
 
-The simulation systems run as one block, once per step. The block runs after every frame system that a simulation system depends on, and before every frame system that depends on a simulation system. Inside the block, the dependencies between the simulation systems give the order. When a simulation system depends on a frame system that depends on another simulation system, the systems after that frame system run in a second block. Each block runs once per step and sees the same ticks. `AddParallelSystem` takes frame systems only.
+### Rates
+
+A rate makes a system or a hook run less often, or more than once in a step. `UpdateRate` is the rate of `OnUpdate` in C#, and `FixedUpdateRate` is the rate of `OnFixedUpdate` in C# and in a C++ user system. `OnUpdate` of a C++ user system has no rate.
+
+| Rate | Runs in the frame | Delta in the frame | Runs in fixed steps | Delta in fixed steps |
+|---|---|---|---|---|
+| `EveryRun` (the default) | Each frame. | The frame time. | Each step. | The step. |
+| `EveryNRuns(n)` | The first frame, and then one frame in `n`. | The time of all frames since the last run. | Each step whose tick divides by `n`. | `n` steps. |
+| `Hz(hz)` | `hz` times per second. | `1 / hz` | `hz` times per second. | `1 / hz` |
+
+A hook that multiplies by its delta thus moves things at the same speed at each rate. The time that waits for the next run stays when the rate changes, and starts at 0 when the rate changes between gameplay time and real time.
+
+`maxCatchUp`, the last argument of `Hz`, is the most runs in one frame or one step, 4 by default. The runs over it are lost. In the frame, this keeps a hitch from a burst of runs. In fixed steps, no later step makes up for them, so keep `hz` at or below `maxCatchUp` times the steps per second: with 20 steps per second, `Hz(100)` runs 80 times per second. The log says so once for each system.
+
+A rate in fixed steps counts from the tick of the world (`SimulationClock::GetTick()`, 1 in the first step), not from the time when the system started. `EveryNRuns(3)` runs in the steps 3, 6 and 9, and `Hz(hz)` runs in each step in which a period of `1 / hz` seconds of simulation ends. Thus two systems with the same rate run in the same steps, and a world whose tick is restored (`SimulationClock::Restore`) continues in the same steps as before.
+
+### The order in a frame, and where to read input
+
+In a frame, a C# system gets `OnFixedUpdate` for each step first, and `OnUpdate` after them. A C++ user system gets `OnUpdate` first.
+
+A frame can have no step or several, so read a press in `OnUpdate`, keep it in a field, and use it and clear it in `OnFixedUpdate`. A press is true for one frame: at 144 frames per second and 60 steps per second, most frames have no step, so a press that `OnFixedUpdate` reads is often lost, and a frame with two steps reads it twice.
+
+```csharp title="A jump that no frame rate loses"
+public sealed partial class JumpSystem : GameSystem
+{
+    private bool m_JumpAsked;
+
+    public override void OnUpdate(float deltaTime)
+    {
+        m_JumpAsked |= Input.WasKeyPressed(Key.Space);
+    }
+
+    public override void OnFixedUpdate(float fixedDeltaTime)
+    {
+        if (!m_JumpAsked)
+            return;
+        m_JumpAsked = false;
+        // Start the jump.
+    }
+}
+```
+
+### Blocks of simulation systems
+
+The simulation systems run as one block, once per step. The block runs after every frame system that a simulation system depends on, and before every frame system that depends on a simulation system. Inside the block, the dependencies between the simulation systems give the order. When a simulation system depends on a frame system that depends on another simulation system, the systems after that frame system run in a second block. Each block runs once per step and sees the same ticks. `AddParallelSystem` takes frame systems only. A simulation system cannot depend on `StepPoseBlend`, which runs after every simulation system, or on a system after it, such as `TransformHierarchyLate` or render extraction: the schedule drops that dependency with an error. Read the `Transform` in the simulation system in place of what those systems write.
 
 A deferred change that a simulation system asks for, such as `DestroyEntity`, `AddComponent` or `RemoveComponent`, takes effect at the end of its step, so the next step and the frame systems after the block see it. A deferred change of a frame system takes effect at the end of the next step or at the start of the next frame, whichever comes first.
+
+A step can switch an entity off. The entity and everything under it then leave the systems that run after the scripts in that step, such as the character controller and the physics step, and every later step. A collider that belongs to the body of another entity stays in that body while the body is on. A C++ `OnFixedUpdate` switches at once with `World::SetEntityEnabledImmediate`. A C# command switches at the end of the step, so the entities leave from the next step. A body that comes on again after a physics step without it starts where its `Transform` puts it. When a step switches a dynamic body off, the `Transform` holds the pose after the last step until something writes it. When a frame system does it, the `Transform` holds the drawn pose.
 
 The physics step is a simulation system: physics advances once per step. The physics writeback is a frame system after it.
 
@@ -77,7 +158,7 @@ public:
 
 | Time | `deltaTime` of a frame system | Pick it when |
 |---|---|---|
-| `Gameplay` (the default) | The frame delta, at most 0.25 s, times the time scale. It is 0 while the game is paused. | The system moves gameplay things or gameplay time: animation, particles, the time of day. |
+| `Gameplay` (the default) | The frame delta, at most 0.25 s, times the time scale and drift dilation (`SetDriftDilation`). It is 0 while the game is paused. | The system moves gameplay things or gameplay time: animation, particles, the time of day. |
 | `Real` | The frame delta. | The system must keep working while the game is paused: an editor tool, a fly camera, an authoring delay. |
 
 A simulation system always gets the fixed step.
@@ -87,9 +168,22 @@ A simulation system always gets the fixed step.
 - The clock adds the frame delta. A longer frame than 0.25 s, such as a hitch or a debugger break, adds only 0.25 s.
 - A frame runs every whole step the clock holds, up to 4 steps. The clock drops the whole steps over that limit, so the frames after a hitch run at the normal rate and do not catch up.
 - A frame delta a little short of a whole number of steps, by less than 1e-5 of a step, counts as those whole steps. A float frame delta of `3.0f / 60.0f` runs 3 steps of the float step `1.0f / 60.0f`.
-- The part of a step that is left after the frame's steps is the alpha, from 0 to 1 (`GetAlpha`). The physics writeback blends each body from its pose before the last step to its pose after it by the alpha, so motion looks smooth when the frame rate and the step rate differ.
+- The part of a step that is left after the frame's steps is the alpha, from 0 to 1 (`GetAlpha`). The physics writeback blends each body and each character of a `CharacterController` from its pose before the last step to its pose after it by the alpha, so motion looks smooth when the frame rate and the step rate differ. **In a step, the `Transform` of a character or of a body that physics moves holds its pose after the last step, at any frame rate.** A frame system reads the drawn pose there, which trails that pose by up to one step. See [Which pose to read](#which-pose-to-read).
+- An entity whose `Transform` a simulation system or an `OnFixedUpdate` moves is drawn the same way: its `Transform` holds the pose of the last step, and its `WorldTransform` holds the drawn pose, between the poses before and after the last step by the alpha. So a simulation system reads `Transform`, and `Components::ComputeWorldPose(world, entity)` for the world pose of a child; a frame system reads `WorldTransform`. After a teleport in a step, call `HierarchyApi.CutTransformHistory(world, entity)` (native `Components::CutTransformHistory`) in the same step: the next frame draws the entity and everything under it at the new place, with no frames between and no motion streak. A native simulation system that runs beside others in one wave cannot call it and calls `Components::SnapDrawnPose(world, entity)`, which ends only the blend and does nothing for a body or a character that is not a navigation agent. A frame system needs neither call for the place: the frame draws its write at once. It calls `CutTransformHistory` only so that the jump has no motion streak. `SimulationClock::SetDrawBetweenSteps(false)` turns the blend off, and then `WorldTransform` follows `Transform`; a headless run turns it off. An entity with a `PhysicsBody`, a `CharacterController` or a navigation agent is drawn by its own module and not by this blend, so a kinematic body that a simulation system moves is drawn at the pose of its last step. An entity that both a simulation system and a frame system move is not blended: each frame draws the frame's move at once, and the steps' moves show as whole steps.
 
 The scene's physics settings set the clock when physics starts: Fixed Time Step is the step length and Max Sub Steps is the most steps in a frame. The clock refuses a Fixed Time Step of 0 or less with an error in the log and keeps its step; Max Sub Steps of 0 or less keeps the clock's step cap. When physics starts, the clock also starts again at tick 0, so every play session steps the same ticks for the same frame deltas.
+
+#### Which pose to read
+
+For a character, and for a body that physics moves:
+
+| You are in | An entity without a parent | A child, such as a weapon in the hand |
+| --- | --- | --- |
+| A step: `OnFixedUpdate`, a `[SimulationSystem]`, a simulation system of a module | `Transform`: the pose after the last step | C++: `Components::ComputeWorldPose`. C# has no call for it |
+| A frame: `OnUpdate`, a frame system | `Transform` or `WorldTransform`: the drawn pose | `WorldTransform`: the drawn pose |
+| A simulation system that depends on a frame system behind the physics, as the navigation does | The drawn pose. Take `PhysicsWorld::GetCharacterTransform` or `GetBodyTransform` | The drawn pose |
+
+A frame system can write a part of this `Transform` after the last picture. A rotation stays for each step of the frame, so a look by the mouse, written once in each frame, turns every step. A position stays for the first step only; from the second step on, the `Transform` holds the position after the last step. A scale stays. What a step writes is gone before the next step, but a scale stays too. The physics takes neither the position nor the rotation, and the picture of the frame writes over both. To move a character, call `SetCharacterPosition`.
 
 ### The tick at which the game starts
 
@@ -134,12 +228,12 @@ The static class `SimulationClock` acts on the clock of the primary world: the w
 | Call | Effect |
 |---|---|
 | `SetTimeScale(scale)` | Multiplies the frame delta: 1 is real time, 0.5 is slow motion, 2 is twice as fast. A negative or infinite value is refused. |
-| `SetTimeScale(0.0)` | Stops simulated time: the clock runs no step, and every frame system with gameplay time gets a delta of 0, so animation, timelines, value curves, particles, the time of day and the ocean waves hold. The alpha stays, so bodies and navigation agents hold their blended poses. The frame systems still run, so the camera and the UI keep working. |
+| `SetTimeScale(0.0)` | Stops simulated time: the clock runs no step, and every frame system with gameplay time gets a delta of 0, so animation, timelines, value curves, particles, the time of day and the ocean waves hold. The wind, the clouds, the fog and every material that reads the time hold too, and so do film grain, VHS and a full-screen shader that reads it. The alpha stays, so bodies and navigation agents hold their blended poses. The frame systems still run, so the camera and the UI keep working. |
 | `Pause(SimulationClock::PauseSource::Game)` | The pause: simulated time stops as with a time scale of 0, and the time scale stays. `Resume(SimulationClock::PauseSource::Game)` ends it, and `IsPaused()` reads it. The pause is not counted: one `Resume` ends it, however many times `Pause` was called. The game and the editor's Pause button each have their own pause, and the clock runs only when neither pauses it. The editor's Resume ends only the editor's pause. Stop ends both pauses. |
 | `SetFixedDeltaSeconds(seconds)` | Sets the step length. A value of 0 or less, or infinite, is refused. |
 | `SetMaxStepsPerFrame(steps)` | Sets the most steps in a frame. 0 is refused. `GetMaxStepsPerFrame()` reads it. A very large cap with a very small step makes one frame run that many steps (the default of 4 is safe). |
 
-A setter returns false when the clock refuses the value, and the clock keeps the value that it had. Play in the editor ends with the clock as it was when play started. Stop puts back the step length, the step cap, and the time scale, and it ends the game's pause and the editor's pause. The next Play starts from that clock.
+A setter returns false when the clock refuses the value, and the clock keeps the value that it had. Play in the editor ends with the clock as it was when play started. Stop puts back the step length, the step cap, the time scale and the drift dilation, and it ends the game's pause and the editor's pause. The next Play starts from that clock.
 
 The same frame deltas give the same steps and the same ticks, so a run fed the recorded frame deltas of another run steps the same way.
 

@@ -5,6 +5,7 @@
 #include "AssetCore/GUID.h"
 #include "Logger/Logger.h"
 #include "CBTTerrainECS/Systems/RegisterCBTSystems.h"
+#include "Engine/Build/AssetCollector.h"
 #include "Engine/Rendering/FrameOrchestrator.h"
 #include "Engine/Rendering/Pipeline/ExpressionEvaluator.h"
 #include "Engine/Rendering/Pipeline/Nodes/EngineNodeTypes.h"
@@ -22,6 +23,8 @@
 #include "FrameOrchestratorTestAccess.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -635,6 +638,7 @@ TEST(RenderPipelineCompiler, MissingShaderPkgFileIsError)
     EXPECT_TRUE(HasIssue(bp, PipelineIssueSeverity::Error, "could not be loaded")) << IssuesToString(bp);
     // The error states the fix: a pipeline that names a removed shader is repaired by the user.
     EXPECT_TRUE(HasIssue(bp, PipelineIssueSeverity::Error, "or delete the pass")) << IssuesToString(bp);
+    EXPECT_FALSE(HasIssue(bp, PipelineIssueSeverity::Error, "needs a")) << IssuesToString(bp);
 }
 
 TEST(RenderPipelineCompiler, ReflectionSkippedWhenResolverUnconfigured)
@@ -719,6 +723,237 @@ TEST(RenderPipelineCompiler, BogusPushConstantAndBindingAreWarnings)
 
     std::error_code ec;
     std::filesystem::remove(pkgPath, ec);
+}
+
+namespace
+{
+// A package in the temporary folder with stage bytes for `stages`. Its reflection lists them when
+// `listStages` is true. The constructor fails the test when the package cannot be loaded back. Removed on exit.
+class StagedProgram
+{
+  public:
+    StagedProgram(const std::string& name, const std::vector<std::string>& stages, bool listStages = true)
+        : m_Path(std::filesystem::temp_directory_path() / (name + ".shaderpkg"))
+    {
+        GameEngine::Rendering::ShaderMeta meta;
+        std::unordered_map<std::string, std::vector<uint8_t>> bytes;
+        for (const std::string& stage : stages)
+        {
+            bytes[stage] = {1, 2, 3, 4};
+            if (!listStages)
+                continue;
+            meta.EntryPoints[stage] = "main";
+            meta.Stages[stage] = GameEngine::Rendering::StageMeta{};
+        }
+        std::string error;
+        const bool saved = GameEngine::Rendering::SaveShaderPkg(m_Path, meta, bytes, std::nullopt, &error);
+        EXPECT_TRUE(saved) << error;
+        if (!saved)
+            return;
+        GameEngine::Rendering::ShaderPackage loaded;
+        m_LoadsBack = GameEngine::Rendering::LoadShaderPkg(Path(), GameEngine::Rendering::ShaderSourceKind::SpirV,
+                                                           loaded, &error);
+        EXPECT_TRUE(m_LoadsBack) << "the staged package '" << Path() << "' cannot be loaded back: " << error;
+    }
+    ~StagedProgram()
+    {
+        std::error_code ec;
+        std::filesystem::remove(m_Path, ec);
+    }
+    StagedProgram(const StagedProgram&) = delete;
+    StagedProgram& operator=(const StagedProgram&) = delete;
+
+    std::string Path() const { return m_Path.generic_string(); }
+    bool LoadsBack() const { return m_LoadsBack; }
+
+  private:
+    std::filesystem::path m_Path;
+    bool m_LoadsBack = false;
+};
+
+// One pass of `type` that names `package`, with the keys the type reads after `otherKeys` (each followed
+// by a comma).
+std::string OneProgramPass(const std::string& type, const std::string& package, const std::string& otherKeys = {})
+{
+    const std::string keys = type == "ComputeShader" ? R"("dispatch": { "x": 1, "y": 1, "z": 1 })"
+                                                     : R"("output": "View.Resolve")";
+    return R"json({ "schemaVersion": 2, "passes": [ { "id": "Bloom", "type": ")json" + type +
+           R"json(", "shaderPkg": ")json" + package + R"json(", )json" + otherKeys + keys + " } ] }";
+}
+
+// One ComputeShader pass that names `package` and lists `fallbacks`, a JSON array's quoted entries.
+std::string ComputePassWithFallbacks(const std::string& package, const std::string& fallbacks)
+{
+    return R"json({ "schemaVersion": 2, "passes": [ { "id": "DepthMinMax", "type": "ComputeShader", "shaderPkg": ")json" +
+           package + R"json(", "shaderPkgFallbacks": [ )json" + fallbacks +
+           R"json( ], "dispatch": { "x": 1, "y": 1, "z": 1 } } ] })json";
+}
+} // namespace
+
+TEST(RenderPipelineCompiler, AFullscreenPassThatNamesAComputeProgramIsRefused)
+{
+    const StagedProgram program("ge_kind_compute_in_fullscreen", {"cs"});
+    ASSERT_TRUE(program.LoadsBack());
+    for (const std::string type : {"FullscreenShader", "TemporalFullscreenShader"})
+    {
+        const auto bp = CompileText(OneProgramPass(type, program.Path()));
+        EXPECT_TRUE(bp.HasErrors()) << IssuesToString(bp);
+        EXPECT_TRUE(HasIssue(bp, PipelineIssueSeverity::Error,
+                             "pass 'Bloom' (" + type + ") names shaderPkg '" + program.Path() +
+                                 "', which is a compute program; a " + type +
+                                 " pass needs a vertex and fragment program (\"vs\" and \"fs\" stages)"))
+            << IssuesToString(bp);
+        EXPECT_TRUE(HasIssue(bp, PipelineIssueSeverity::Error,
+                             "change the pass's \"type\" to \"ComputeShader\" and give it a \"dispatch\""))
+            << IssuesToString(bp);
+    }
+}
+
+TEST(RenderPipelineCompiler, AComputePassThatNamesAVertexAndFragmentProgramIsRefused)
+{
+    const StagedProgram program("ge_kind_draw_in_compute", {"vs", "fs"});
+    ASSERT_TRUE(program.LoadsBack());
+    const auto bp = CompileText(OneProgramPass("ComputeShader", program.Path()));
+    EXPECT_TRUE(bp.HasErrors()) << IssuesToString(bp);
+    EXPECT_TRUE(HasIssue(bp, PipelineIssueSeverity::Error,
+                         "pass 'Bloom' (ComputeShader) names shaderPkg '" + program.Path() +
+                             "', which is a vertex and fragment program; a ComputeShader pass needs a compute "
+                             "program (\"cs\" stage)"))
+        << IssuesToString(bp);
+    EXPECT_TRUE(HasIssue(bp, PipelineIssueSeverity::Error,
+                         "change the pass's \"type\" to \"FullscreenShader\" and give it an \"output\""))
+        << IssuesToString(bp);
+}
+
+TEST(RenderPipelineCompiler, APassThatNamesTheKindOfProgramItNeedsCompiles)
+{
+    const StagedProgram draw("ge_kind_draw", {"vs", "fs"});
+    const StagedProgram compute("ge_kind_compute", {"cs"});
+    ASSERT_TRUE(draw.LoadsBack());
+    ASSERT_TRUE(compute.LoadsBack());
+    for (const auto& [type, package] : {std::pair<std::string, std::string>{"FullscreenShader", draw.Path()},
+                                        {"TemporalFullscreenShader", draw.Path()},
+                                        {"ComputeShader", compute.Path()}})
+    {
+        const auto bp = CompileText(OneProgramPass(type, package));
+        EXPECT_FALSE(bp.HasErrors()) << type << ": " << IssuesToString(bp);
+    }
+}
+
+// A device that cannot run the node's package runs a fallback, so each fallback needs the pass's kind too.
+// Red without the fallback check in ValidateBlueprint: the pass with the wrong fallback compiles. The stray
+// fallback of a FullscreenShader pass is red when the check runs for every kind.
+TEST(RenderPipelineCompiler, AFallbackOfTheWrongKindIsRefused)
+{
+    const StagedProgram compute("ge_kind_fallback_compute", {"cs"});
+    const StagedProgram draw("ge_kind_fallback_draw", {"vs", "fs"});
+    ASSERT_TRUE(compute.LoadsBack());
+    ASSERT_TRUE(draw.LoadsBack());
+    const auto refused = CompileText(ComputePassWithFallbacks(compute.Path(), "\"" + draw.Path() + "\""));
+    EXPECT_TRUE(refused.HasErrors()) << IssuesToString(refused);
+    EXPECT_TRUE(HasIssue(refused, PipelineIssueSeverity::Error,
+                         "pass 'DepthMinMax' (ComputeShader) names the fallback '" + draw.Path() +
+                             "' in \"shaderPkgFallbacks\", which is a vertex and fragment program; a ComputeShader "
+                             "pass needs a compute program (\"cs\" stage)"))
+        << IssuesToString(refused);
+
+    // A fallback of the right kind compiles.
+    const auto kept = CompileText(ComputePassWithFallbacks(compute.Path(), "\"" + compute.Path() + "\""));
+    EXPECT_FALSE(kept.HasErrors()) << IssuesToString(kept);
+
+    // A FullscreenShader node reads no "shaderPkgFallbacks", so a stray fallback of another kind is not refused.
+    const auto stray = CompileText(OneProgramPass("FullscreenShader", draw.Path(), R"("shaderPkgFallbacks": [ ")" + compute.Path() + R"(" ], )"));
+    EXPECT_FALSE(stray.HasErrors()) << IssuesToString(stray);
+}
+
+// A device that cannot run the node's package runs a fallback, so a fallback that does not exist is refused as
+// the pass's own package is, by the pass's name and the fallback's name. Red without the fallback's
+// MissingProgramIssue: the pipeline compiles.
+TEST(RenderPipelineCompiler, AFallbackThatCannotBeLoadedIsRefusedByName)
+{
+    const StagedProgram compute("ge_missing_fallback_compute", {"cs"});
+    ASSERT_TRUE(compute.LoadsBack());
+    const std::filesystem::path missingPath = std::filesystem::temp_directory_path() / "ge_missing_fallback.shaderpkg";
+    std::error_code ec;
+    std::filesystem::remove(missingPath, ec);
+    const std::string missing = missingPath.generic_string();
+
+    const auto bp = CompileText(ComputePassWithFallbacks(compute.Path(), "\"" + compute.Path() + "\", \"" + missing + "\""));
+    EXPECT_TRUE(bp.HasErrors()) << IssuesToString(bp);
+    EXPECT_TRUE(HasIssue(bp, PipelineIssueSeverity::Error,
+                         "pass 'DepthMinMax' (ComputeShader) names the fallback '" + missing +
+                             "' in \"shaderPkgFallbacks\", which could not be loaded: "))
+        << IssuesToString(bp);
+    EXPECT_TRUE(HasIssue(bp, PipelineIssueSeverity::Error,
+                         "point that fallback at a package that exists, or remove it from \"shaderPkgFallbacks\""))
+        << IssuesToString(bp);
+    EXPECT_EQ(CountSeverity(bp, PipelineIssueSeverity::Error), 1) << IssuesToString(bp);
+}
+
+// A fallback the compiler cannot read yet is not refused: a relative name while no shader path resolver is
+// installed (this test executable installs none), and a package only the preloaded reflection serves. Red when
+// the fallback loop drops the resolver skip, or reads a fallback from the disk only.
+TEST(RenderPipelineCompiler, AFallbackTheCompilerCannotReadYetIsNotRefused)
+{
+    const StagedProgram compute("ge_unread_fallback_compute", {"cs"});
+    ASSERT_TRUE(compute.LoadsBack());
+    ASSERT_FALSE(Rendering::Utils::HasShaderPathResolver());
+    const auto relative = CompileText(ComputePassWithFallbacks(compute.Path(), R"("Shaders/ge_relative_fallback.shaderpkg")"));
+    EXPECT_FALSE(relative.HasErrors()) << IssuesToString(relative);
+
+    const std::filesystem::path servedPath = std::filesystem::temp_directory_path() / "ge_served_fallback.shaderpkg";
+    std::error_code ec;
+    std::filesystem::remove(servedPath, ec);
+    const std::string served = servedPath.generic_string();
+    const ShaderMetaLookup serveFallback = [&served](const std::string& package, Rendering::ShaderMeta& out)
+    {
+        if (package != served)
+            return false;
+        out.EntryPoints["cs"] = "main";
+        out.Stages["cs"] = Rendering::StageMeta{};
+        return true;
+    };
+    const std::string text = ComputePassWithFallbacks(compute.Path(), "\"" + served + "\"");
+    RenderPipelineAsset asset(GUID::Null(), std::filesystem::path("served.rendergraph"));
+    ASSERT_TRUE(asset.LoadFromData(Vector<uint8>(text.begin(), text.end())));
+    const auto bp = RenderPipelineCompiler{}.Compile(asset, BuildRegistry(), Rendering::ShaderSourceKind::SpirV,
+                                                     UnknownPassTypes::Refused, serveFallback);
+    EXPECT_FALSE(bp.HasErrors()) << IssuesToString(bp);
+}
+
+// A module's newer load replaces its node type's registration in place, the kind too: a type registered
+// again without a kind is not checked. Red when Register keeps the old kind on a reload.
+TEST(RenderPipelineCompiler, ATypeRegisteredAgainWithoutAKindIsNotChecked)
+{
+    const StagedProgram draw("ge_kind_reloaded_draw", {"vs", "fs"});
+    ASSERT_TRUE(draw.LoadsBack());
+    const std::string json = R"json({ "schemaVersion": 2, "passes": [ { "id": "Probe", "type": "MissionCompute", "shaderPkg": ")json" +
+                             draw.Path() + R"json(" } ] })json";
+    RenderPipelineNodeRegistry reg = BuildRegistry();
+    const auto factory = []
+    { return std::unique_ptr<IRenderPipelineNode>{}; };
+    {
+        const ECS::ActiveRegistrationModuleScope load("MissionModule", 1);
+        ASSERT_TRUE(reg.Register("MissionCompute", factory, true, {}, false, RenderPipelineProgramKind::Compute));
+    }
+    const auto checked = CompileText(json, reg);
+    EXPECT_TRUE(HasIssue(checked, PipelineIssueSeverity::Error, "a MissionCompute pass needs a compute program"))
+        << IssuesToString(checked);
+    {
+        const ECS::ActiveRegistrationModuleScope reload("MissionModule", 2);
+        ASSERT_TRUE(reg.Register("MissionCompute", factory, true));
+    }
+    const auto unchecked = CompileText(json, reg);
+    EXPECT_FALSE(unchecked.HasErrors()) << IssuesToString(unchecked);
+}
+
+// A package whose reflection lists no stages says nothing about its kind, so the pass is not refused for it.
+TEST(RenderPipelineCompiler, AProgramThatListsNoStagesIsNotRefusedForItsKind)
+{
+    const StagedProgram program("ge_kind_unlisted", {"vs", "fs"}, /*listStages*/ false);
+    ASSERT_TRUE(program.LoadsBack());
+    const auto bp = CompileText(OneProgramPass("ComputeShader", program.Path()));
+    EXPECT_FALSE(bp.HasErrors()) << IssuesToString(bp);
 }
 
 namespace
@@ -1301,6 +1536,40 @@ TEST(RenderPipelineCompiler, PassesFeedingTheDepthPrepassAreDeclaredAheadOfIt)
     EXPECT_FALSE(HasIssue(ahead, PipelineIssueSeverity::Warning, "feeds the depth prepass")) << IssuesToString(ahead);
 }
 
+// ScatterB completes the view depth of an occlusion view, so an enabled DepthPrepass must come before it and each
+// enabled DepthResolve and WorldRender after it. Another order is an error that names the move.
+TEST(RenderPipelineCompiler, ScatterBMustFollowTheDepthPrepassAndPrecedeEachReaderOfTheDepth)
+{
+    const std::string prepass = R"json({ "id": "DepthPrepass", "type": "DepthPrepass" })json";
+    const std::string recover = R"json({ "id": "HZBBuild", "type": "HZBBuild" },
+        { "id": "OcclusionCullP2", "type": "OcclusionCullP2" }, { "id": "ScatterB", "type": "ScatterB" })json";
+    const std::string resolve = R"json({ "id": "DepthResolve", "type": "DepthResolve" })json";
+    const std::string world = R"json({ "id": "World", "type": "WorldRender" })json";
+    const auto compile = [](std::initializer_list<std::string> passes)
+    {
+        std::string text = R"json({ "schemaVersion": 2, "pipelineName": "RecoverOrder", "passes": [
+        { "id": "ViewParamsUpload", "type": "ViewParamsUpload" })json";
+        for (const std::string& pass : passes)
+            text += ",\n        " + pass;
+        return CompileText(text + " ] }");
+    };
+
+    const auto ordered = compile({prepass, recover, resolve, world});
+    EXPECT_FALSE(ordered.HasErrors()) << IssuesToString(ordered);
+
+    const auto afterWorld = compile({prepass, resolve, world, recover});
+    for (const char* reader : {"DepthResolve", "World"})
+        EXPECT_TRUE(HasIssue(afterWorld, PipelineIssueSeverity::Error,
+                             std::string("pass '") + reader + "' reads the view depth before 'ScatterB' completes it"))
+            << IssuesToString(afterWorld);
+    EXPECT_TRUE(HasIssue(afterWorld, PipelineIssueSeverity::Error, "directly below the DepthPrepass pass"))
+        << IssuesToString(afterWorld);
+
+    const auto withoutPrepass = compile({recover, resolve, world});
+    EXPECT_TRUE(HasIssue(withoutPrepass, PipelineIssueSeverity::Error, "add a DepthPrepass pass above the HZBBuild pass"))
+        << IssuesToString(withoutPrepass);
+}
+
 // An enabled occlusion HZBBuild pass builds a pyramid that only OcclusionCullP2 reads. A blueprint
 // that lists the build without an enabled OcclusionCullP2 reading its output after it gets a warning
 // naming the pass and the fix. The nearest-depth reflection mode and disabled passes do not warn.
@@ -1401,6 +1670,55 @@ TEST(RenderPipelineCompiler, OcclusionHzbBuildRequiresAnEnabledOcclusionCullP2Af
     })json");
     EXPECT_FALSE(HasIssue(nearestAndDisabled, PipelineIssueSeverity::Warning, "builds the occlusion pyramid"))
         << IssuesToString(nearestAndDisabled);
+}
+
+// ── The export's check: no shipped blueprint stops an export ──────────────
+// The export compiles the pipeline it ships without the project's code (AssetCollector::RenderPipelineShipError).
+// GE_EXPORT_PIPELINE_ROOTS adds folders of a game's blueprints, separated by ';'.
+TEST(RenderPipelineCompilerFleet, NoShippedBlueprintStopsAnExport)
+{
+#ifndef GE_RENDERER_REPO_ROOT
+    FAIL() << "GE_RENDERER_REPO_ROOT must name the shipped blueprint source tree";
+#else
+    namespace fs = std::filesystem;
+    const fs::path root = GE_RENDERER_REPO_ROOT;
+    std::vector<fs::path> roots = {root / "Engine" / "Assets", root / "Tests" / "Projects",
+                                   root / "Tests" / "EditorHarness", root / "Tools" / "Web",
+                                   root / "Apps" / "WebLibrary" / "Assets"};
+    if (const char* extra = std::getenv("GE_EXPORT_PIPELINE_ROOTS"))
+    {
+        std::stringstream list(extra);
+        for (std::string folder; std::getline(list, folder, ';');)
+            if (!folder.empty())
+                roots.emplace_back(folder);
+    }
+    int checked = 0;
+    std::chrono::steady_clock::duration spent{};
+    for (const fs::path& folder : roots)
+    {
+        std::error_code ec;
+        for (auto it = fs::recursive_directory_iterator(folder, ec); !ec && it != fs::recursive_directory_iterator();
+             it.increment(ec))
+        {
+            if (!it->is_regular_file(ec) || it->path().extension() != ".rendergraph" ||
+                it->path().generic_string().find("/backups/") != std::string::npos)
+                continue;
+            for (const Rendering::ShaderSourceKind kind :
+                 {Rendering::ShaderSourceKind::SpirV, Rendering::ShaderSourceKind::Wgsl})
+            {
+                const auto start = std::chrono::steady_clock::now();
+                const std::string error =
+                    AssetCollector::RenderPipelineShipError(it->path(), it->path().generic_string(), kind);
+                spent += std::chrono::steady_clock::now() - start;
+                ++checked;
+                EXPECT_EQ(error, "");
+            }
+        }
+    }
+    std::cout << "[export-check] " << checked << " compile(s) in "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(spent).count() << " ms\n";
+    EXPECT_GT(checked, 0);
+#endif
 }
 
 // ── The fleet gate: every repo blueprint compiles without Errors ──────────────
@@ -1958,6 +2276,9 @@ TEST(RenderPipelineCompiler, ForwardPlusCloudPassesMatchCookedShaderSource)
     std::ifstream stream(path);
     ASSERT_TRUE(stream.is_open()) << path;
     const auto document = nlohmann::json::parse(stream);
+    // The march draws one pixel of each 2x2 block; the resolve puts the view together from them.
+    EXPECT_EQ(document.at("resources").at("CloudMarch").at("extent").at("scale"), nlohmann::json::array({0.5, 0.5}));
+    EXPECT_FALSE(document.at("resources").at("CloudResolve").contains("extent"));
     for (auto source : {Rendering::ShaderSourceKind::SpirV, Rendering::ShaderSourceKind::Wgsl})
     {
         const auto blueprint = CompileForShaderSource(document, source);

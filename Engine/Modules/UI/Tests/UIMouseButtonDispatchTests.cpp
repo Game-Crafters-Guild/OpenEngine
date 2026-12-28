@@ -306,8 +306,8 @@ struct LowerDispatchDepthAtExit
 
 } // namespace
 
-// A press handler that throws leaves the dispatch: the depth must fall back, or every later
-// RemoveChild defers as if a dispatch were still running.
+// A press handler that throws is stopped by the fault guard inside the dispatch: the depth must
+// fall back, or every later RemoveChild defers as if a dispatch were still running.
 TEST(UIMouseButtonDispatchTests, AThrowingPressHandlerLeavesNoDispatchDepthRaised)
 {
     DispatchFixture f;
@@ -317,6 +317,6 @@ TEST(UIMouseButtonDispatchTests, AThrowingPressHandlerLeavesNoDispatchDepthRaise
     ASSERT_FALSE(UIElement::IsInEventDispatch());
     f.Btn->RegisterEventHandler(kEventMouseDown, [](UIEvent&) { throw std::runtime_error("press handler"); });
 
-    EXPECT_THROW(f.Ui->OnMouseButton(0, true), std::runtime_error);
+    EXPECT_NO_THROW(f.Ui->OnMouseButton(0, true));
     EXPECT_FALSE(UIElement::IsInEventDispatch());
 }

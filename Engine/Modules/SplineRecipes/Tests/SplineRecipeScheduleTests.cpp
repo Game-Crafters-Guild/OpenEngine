@@ -5,6 +5,7 @@
 // (SplineExtraction).
 
 #include "SplineRecipes/SplineRecipeSystem.h"
+#include "Engine/Rendering/MeshGPURegistry.h"
 #include "SplineECS/Systems/RegisterSplineSystems.h"
 #include "TerrainECS/Systems/RegisterTerrainSystems.h"
 #include "ECS/SystemScheduling.h"
@@ -37,17 +38,19 @@ int WaveOf(const ECS::SystemManager& manager, std::string_view systemName)
 
 TEST(SplineRecipeSchedule, TheSystemUpdatesExclusively)
 {
-    EXPECT_TRUE(SplineRecipeSystem{nullptr}.RequiresExclusiveUpdate());
+    Rendering::MeshGPURegistry meshRegistry;
+    EXPECT_TRUE((SplineRecipeSystem{nullptr, meshRegistry}.RequiresExclusiveUpdate()));
 }
 
 // Built from the modules' own schedule contributions only, so an undeclared edge
 // leaves the recipe system in a wave beside the system it reads.
 TEST(SplineRecipeSchedule, TheSystemRunsAfterTheTerrainBakeAndTheSplineCaches)
 {
+    Rendering::MeshGPURegistry meshRegistry;
     ECS::SystemScheduleBuilder builder;
     SplineECS::AddSplineSystemsToSchedule(builder);
     TerrainECS::AddTerrainSystemsToSchedule(builder, nullptr);
-    AddSplineRecipeSystemsToSchedule(builder, nullptr);
+    AddSplineRecipeSystemsToSchedule(builder, nullptr, meshRegistry);
 
     ECS::SystemManager manager;
     builder.BuildAndRegisterWithWaves(manager, ECS::ScheduleCompleteness::Partial);

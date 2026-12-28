@@ -3,6 +3,7 @@
 #include "Input/KeyCodes.h"
 #include "Logger/LogSink.h"
 #include "Logger/Logger.h"
+#include "Types/StringUtils.h"
 #include "UI/ControlLayoutLoader.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/ListView.h"
@@ -55,12 +56,6 @@ void SetSeverityClass(UIElement* part, const SeverityClasses& classes, LogModel:
     for (const char* name : classes)
         part->RemoveClass(name);
     part->AddClass(classes[static_cast<size_t>(severity)]);
-}
-
-std::string_view FirstLine(std::string_view text)
-{
-    const size_t end = text.find_first_of("\r\n");
-    return end == std::string_view::npos ? text : text.substr(0, end);
 }
 
 } // namespace

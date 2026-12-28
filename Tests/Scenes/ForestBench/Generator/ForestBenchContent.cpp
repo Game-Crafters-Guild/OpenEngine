@@ -76,12 +76,49 @@ constexpr std::string_view kAssetDatabaseFile = "AssetDatabase.assetdb";
 // tree_v0 with the sparse leaf material, for the masked-leaf cost at low alpha coverage.
 constexpr std::string_view kSparsePrefabName = "tree_v0_sparse";
 
-// The models a forest's trees use: tree_v0, all seven models picked per tree, or tree_v0 with sparse leaves.
+// The swaying leaves: a shader graph that draws the dense leaf texture as the Leaves material does at its white
+// base color, and moves each vertex with a Wind Sway node. A material with a vertex offset makes its rows dynamic
+// shadow casters, so the swaying scene measures what moving leaves cost the shadow cache.
+constexpr std::string_view kSwayingLeavesGraph = "Materials/LeavesSwaying.glsl";
+// The graph's path as the material names it: relative to the material's folder.
+constexpr std::string_view kSwayingLeavesGraphBesideMaterial = "LeavesSwaying.glsl";
+constexpr std::string_view kSwayingLeavesMaterial = "Materials/LeavesSwaying.material";
+constexpr std::string_view kSwayingPrefabName = "tree_v0_swaying";
+// The offset is Amplitude x the vertex height in the mesh, so the top of the crown moves about 0.2 m.
+constexpr std::string_view kSwayingLeavesGraphText =
+    "// The forest bench's swaying leaves. The @sg-* tag block is authoritative; the engine generates the body.\n"
+    "//\n"
+    "// @sg-graph     LeavesSwaying\n"
+    "// @sg-version   1\n"
+    "// @sg-stage     both\n"
+    "// @sg-lighting  StandardPBR\n"
+    "//\n"
+    "// @sg-node      surface_in  type=EngineInput     pos=(0,0)\n"
+    "// @sg-node      leaf        type=SampleTexture2D pos=(220,0) tex=albedoMap\n"
+    "// @sg-node      roughness   type=FloatConstant   pos=(220,200) value=0.85\n"
+    "// @sg-node      surface_out type=SurfaceOutput   pos=(480,0)\n"
+    "// @sg-edge      surface_in.UV0 -> leaf.uv\n"
+    "// @sg-edge      leaf.rgb -> surface_out.BaseColor\n"
+    "// @sg-edge      leaf.a -> surface_out.Opacity\n"
+    "// @sg-edge      roughness.value -> surface_out.Roughness\n"
+    "//\n"
+    "// @sg-node      vertex_in   type=EngineInput     pos=(0,320)\n"
+    "// @sg-node      wind        type=WindSway        pos=(220,320) amplitude=0.01 frequency=1.5\n"
+    "// @sg-node      vertex_out  type=VertexOutput    pos=(480,320)\n"
+    "// @sg-edge      vertex_in.Position -> wind.localPos\n"
+    "// @sg-edge      vertex_in.Time -> wind.time\n"
+    "// @sg-edge      wind.offset -> vertex_out.PositionOffset\n";
+// The swaying scene's one global Wind Volume, in meters per second.
+constexpr std::string_view kSwayingWindSpeed = "8";
+
+// The models a forest's trees use: tree_v0, all seven models picked per tree, tree_v0 with sparse leaves, or
+// tree_v0 with swaying leaves.
 enum class ModelSet : std::uint8_t
 {
     One,
     Mixed,
     Sparse,
+    Swaying,
 };
 
 struct ForestScene
@@ -103,6 +140,9 @@ constexpr std::array<ForestScene, 9> kScenes = {{
     {"forest_mixed_100000", ModelSet::Mixed, 100000, SceneSet::Default},
     {"forest_one_400000", ModelSet::One, 400000, SceneSet::Largest},
 }};
+
+// The trees, places and seed of forest_one_10000 with swaying leaves, under one global Wind Volume.
+constexpr ForestScene kSwayingScene = {"forest_swaying_10000", ModelSet::Swaying, 10000, SceneSet::Default};
 
 std::string ModelPath(std::string_view model)
 {
@@ -132,7 +172,7 @@ std::vector<std::uint8_t> TreeModelGlb(const TreeModel& model)
 }
 
 // A white tree material drawn with `texture`; a masked material is double-sided.
-std::vector<std::uint8_t> TreeMaterialFile(std::string_view name, MaterialAlphaMode alphaMode, std::string_view texture)
+MaterialDescription TreeMaterial(std::string_view name, MaterialAlphaMode alphaMode, std::string_view texture)
 {
     MaterialDescription material;
     material.Name = name;
@@ -142,6 +182,14 @@ std::vector<std::uint8_t> TreeMaterialFile(std::string_view name, MaterialAlphaM
     material.Roughness = kTreeMaterialRoughness;
     material.AlphaCutoff = kLeafAlphaCutoff;
     material.AlbedoTexture = texture;
+    return material;
+}
+
+// The dense leaves drawn by the swaying graph.
+std::vector<std::uint8_t> SwayingLeavesMaterialFile()
+{
+    MaterialDescription material = TreeMaterial("Forest Leaves Swaying", MaterialAlphaMode::Mask, kDenseLeafTexture);
+    material.SurfaceShader = kSwayingLeavesGraphBesideMaterial;
     return MaterialFile(material);
 }
 
@@ -209,6 +257,8 @@ std::vector<std::string_view> ScenePrefabs(ModelSet models)
         return {kModels[0].Name};
     case ModelSet::Sparse:
         return {kSparsePrefabName};
+    case ModelSet::Swaying:
+        return {kSwayingPrefabName};
     case ModelSet::Mixed:
         break;
     }
@@ -216,6 +266,16 @@ std::vector<std::string_view> ScenePrefabs(ModelSet models)
     for (const TreeModel& model : kModels)
         prefabs.push_back(model.Name);
     return prefabs;
+}
+
+// One global Wind Volume at kSwayingWindSpeed, with the component's other defaults.
+void AppendGlobalWind(std::string& text)
+{
+    text += "\n[entity id=\"wind\"]\n";
+    text += "Name.value = \"Wind\"\n";
+    text += "Transform.position = (0, 0, 0)\n";
+    text += "WindVolume.isGlobal = true\n";
+    text += "WindVolume.speed = " + std::string(kSwayingWindSpeed) + "\n";
 }
 
 std::vector<std::uint8_t> SceneFile(const ForestScene& scene)
@@ -227,6 +287,8 @@ std::vector<std::uint8_t> SceneFile(const ForestScene& scene)
     for (std::size_t prefab = 0; prefab < prefabs.size(); ++prefab)
         text += "[resource id=\"p" + std::to_string(prefab) + "\" path=" + Scene::FormatQuoted(PrefabPath(prefabs[prefab])) + "]\n";
     AppendLightingAndGround(text, layout.HalfExtent);
+    if (scene.Models == ModelSet::Swaying)
+        AppendGlobalWind(text);
     const auto lastPrefab = static_cast<std::uint32_t>(prefabs.size() - 1);
     for (std::uint32_t tree = 0; tree < layout.Trees.size(); ++tree)
     {
@@ -253,11 +315,11 @@ std::vector<GeneratedFile> GenerateForestBench(SceneSet scenes)
     files.push_back({"Assets/" + std::string(kDenseLeafTexture), MakeLeafTexture(kDenseLeafSeed, kDenseLeafCoverage).Png});
     files.push_back({"Assets/" + std::string(kSparseLeafTexture), MakeLeafTexture(kSparseLeafSeed, kSparseLeafCoverage).Png});
     files.push_back({"Assets/" + std::string(kBarkMaterial),
-                     TreeMaterialFile("Forest Bark", MaterialAlphaMode::Opaque, kBarkTexture)});
+                     MaterialFile(TreeMaterial("Forest Bark", MaterialAlphaMode::Opaque, kBarkTexture))});
     files.push_back({"Assets/" + std::string(kLeavesMaterial),
-                     TreeMaterialFile("Forest Leaves", MaterialAlphaMode::Mask, kDenseLeafTexture)});
+                     MaterialFile(TreeMaterial("Forest Leaves", MaterialAlphaMode::Mask, kDenseLeafTexture))});
     files.push_back({"Assets/" + std::string(kSparseLeavesMaterial),
-                     TreeMaterialFile("Forest Leaves Sparse", MaterialAlphaMode::Mask, kSparseLeafTexture)});
+                     MaterialFile(TreeMaterial("Forest Leaves Sparse", MaterialAlphaMode::Mask, kSparseLeafTexture))});
     for (const TreeModel& model : kModels)
         files.push_back({"Assets/" + PrefabPath(model.Name), PrefabFile(model.Name, model.Name, kLeavesMaterial)});
     files.push_back({"Assets/" + PrefabPath(kSparsePrefabName), PrefabFile(kSparsePrefabName, kModels[0].Name, kSparseLeavesMaterial)});
@@ -269,6 +331,13 @@ std::vector<GeneratedFile> GenerateForestBench(SceneSet scenes)
     // The prop content follows the forest content, so every forest file keeps its place and its bytes.
     const std::string saplingPrefab = PrefabPath(kModels[0].Name);
     AppendPropContent(files, scenes, {saplingPrefab, kModels[0].Seed});
+    // The swaying content follows the prop content, so every earlier file keeps its place and its bytes.
+    files.push_back({"Assets/" + std::string(kSwayingLeavesGraph), ToBytes(kSwayingLeavesGraphText)});
+    files.push_back({"Assets/" + std::string(kSwayingLeavesMaterial), SwayingLeavesMaterialFile()});
+    files.push_back({"Assets/" + PrefabPath(kSwayingPrefabName),
+                     PrefabFile(kSwayingPrefabName, kModels[0].Name, kSwayingLeavesMaterial)});
+    if (kSwayingScene.Set == scenes)
+        files.push_back({"Assets/Scenes/" + std::string(kSwayingScene.Name) + ".scene", SceneFile(kSwayingScene)});
     return files;
 }
 

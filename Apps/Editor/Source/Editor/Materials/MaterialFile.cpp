@@ -2,6 +2,8 @@
 #include "MaterialFileReadQueueForTests.h"
 
 #include "AssetCore/GUID.h"
+#include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
 #include "Assets/MaterialAsset.h"
 #include "Assets/MaterialXImport.h"
 #include "Core/Engine.h"
@@ -45,6 +47,9 @@ namespace
 
 using Json = nlohmann::json;
 constexpr const char* kPropertiesKey = "properties";
+constexpr const char* kTexturesKey = "textures";
+constexpr const char* kTextureGuidKey = "guid";
+constexpr const char* kTexturePathKey = "path";
 
 // One member that the edit sets (Value holds its save-form value) or erases (no Value), in the
 // object that `Path` names from the root.
@@ -159,6 +164,27 @@ void CollectEdits(const Json& file, const Json& loaded, const Json& edited, std:
             out.push_back({path, member.key(), std::nullopt});
 }
 
+// Takes from `loaded` each GUID that the load found for a path and that the file does not hold, so the edits write
+// it beside the path. When the file holds another path by now, the GUID is not that path's, and it stays out.
+void TakeFoundTextureGuids(const Json& file, Json& loaded)
+{
+    const auto textures = loaded.find(kTexturesKey);
+    if (textures == loaded.end())
+        return;
+    for (auto& [slot, value] : textures->items())
+    {
+        const Json* inFile = FileMember(file, {kTexturesKey}, slot);
+        const auto path = value.is_object() ? value.find(kTexturePathKey) : value.end();
+        if (!inFile || path == value.end() || !value.contains(kTextureGuidKey))
+            continue;
+        if (*inFile == *path)
+            value = Json(*path); // the file holds the bare path: an edit writes the whole member
+        else if (inFile->is_object() && inFile->value(kTextureGuidKey, Json("")) == "" &&
+                 inFile->value(kTexturePathKey, Json()) == *path)
+            value.erase(kTextureGuidKey);
+    }
+}
+
 // The material as the editor writes it, with the path companions of its texture slots filled.
 Json SaveForm(const MaterialDocument& document)
 {
@@ -168,11 +194,10 @@ Json SaveForm(const MaterialDocument& document)
 }
 
 // The material that `text` loads as, or nothing when the loader refuses the text. The scratch asset
-// is named as the asset is spelled on disk, so a file without "materialName" loads with its name.
+// has the path of the asset, so a file without "materialName" loads with its name.
 std::optional<MaterialDocument> LoadText(std::string_view text, const MaterialAsset& asset)
 {
-    const std::filesystem::path& path = asset.GetPath();
-    MaterialAsset scratch(GUID::Null(), path.parent_path() / (asset.GetName() + path.extension().string()));
+    MaterialAsset scratch(GUID::Null(), asset.GetPath());
     if (!scratch.LoadFromData(std::span(reinterpret_cast<const uint8*>(text.data()), text.size())))
         return std::nullopt;
     return scratch.GetDocument();
@@ -194,8 +219,11 @@ constexpr std::string_view kCannotRead =
 // Editor starts or closes, so there is nothing on disk for the user to check.
 constexpr std::string_view kCannotReadWhileClosing =
     "the file could not be read because the Editor is closing. Restart the Editor, then make the edit again";
-constexpr std::string_view kCannotWrite =
-    "the file cannot be written. Check that it is not read-only or open in another program, then make the edit again";
+constexpr std::string_view kFileOfAnotherAsset =
+    "the file of this material was deleted, and another file has its name now. Select the material again, then make "
+    "the edit again";
+constexpr std::string_view kCannotWriteFix =
+    "Check that it is not read-only or open in another program, then make the edit again before you close the Editor";
 constexpr std::string_view kNotJsonFix = "Fix the file's JSON in a text editor, then make the edit again";
 constexpr std::string_view kDoesNotLoad =
     "the file on disk does not load as a material. Fix the file in a text editor, then make the edit again";
@@ -306,9 +334,13 @@ std::string EditText(std::string& text, const MaterialAsset& asset, const Materi
     const std::optional<Json> currentForm = LoadedSaveForm(text, asset);
     if (!currentForm)
         return std::string(kDoesNotLoad);
+    Json loadedForm = SaveForm(asset.GetDocument());
+    const Json editedForm = SaveForm(edited);
+    if (loadedForm != editedForm)
+        TakeFoundTextureGuids(file, loadedForm);
     std::vector<MemberEdit> edits;
     std::vector<std::string> objectPath;
-    CollectEdits(file, SaveForm(asset.GetDocument()), SaveForm(edited), objectPath, edited, edits);
+    CollectEdits(file, loadedForm, editedForm, objectPath, edited, edits);
     if (std::string reason = ApplyEdits(text, edits); !reason.empty())
         return reason;
 
@@ -381,39 +413,46 @@ FileSystem::FileReadResult ReadMaterialFile(const std::filesystem::path& path)
     return result;
 }
 
+// Writes `text` as the whole file, or returns why it cannot.
+std::string ReplaceMaterialFile(const std::filesystem::path& path, std::string_view text)
+{
+    std::string reason;
+    if (FileSystem::ReplaceFileContents(path, text, &reason))
+        return {};
+    return std::format("the file cannot be written: {}. {}", reason, kCannotWriteFix);
+}
+
 // Writes the edit, or returns why it cannot.
 std::string TryWriteMaterialEdit(const MaterialAsset& asset, const MaterialDocument& edited)
 {
+    if (HasFileOfAnotherAsset(asset))
+        return std::string(kFileOfAnotherAsset);
     const std::filesystem::path& path = asset.GetPath();
-    if (edited.shaderLocked && LowerCaseExtension(path) == ".mtlx")
-        return WriteMaterialX(path.string(), edited) ? std::string() : std::string(kCannotWrite);
-
     const FileSystem::FileReadResult current = ReadMaterialFile(path);
     if (current.Status == FileSystem::FileReadStatus::Failed)
         return current.Error == kCannotReadWhileClosing ? current.Error : std::string(kCannotRead);
     std::string text;
     if (current.Status == FileSystem::FileReadStatus::Complete && current.Bytes.Size() > 0)
         text.assign(reinterpret_cast<const char*>(current.Bytes.Data()), current.Bytes.Size());
-    if (!TrimWhitespaceView(text).starts_with('{'))
-        return FileSystem::ReplaceFileContents(path, SerializeMaterialDocumentForSave(edited))
-                   ? std::string()
-                   : std::string(kCannotWrite);
+    const std::string_view content = TrimWhitespaceView(text);
+    if (!content.starts_with('{'))
+    {
+        // The write takes the place of the whole file, so a file that does not load keeps what it holds.
+        const AssetManager::ScopedThreadAssetManager assets(EngineCore::GetInstance().TryGetAssetManager());
+        if (!content.empty() && !LoadText(text, asset))
+            return std::string(kDoesNotLoad);
+        if (edited.shaderLocked && LowerCaseExtension(path) == ".mtlx")
+            return WriteMaterialX(path.string(), edited) ? std::string()
+                                                         : std::format("the file cannot be written. {}", kCannotWriteFix);
+        return ReplaceMaterialFile(path, SerializeMaterialDocumentForSave(edited));
+    }
 
     const std::string original = text;
     if (std::string reason = EditText(text, asset, edited); !reason.empty())
         return reason;
     if (text == original)
         return {};
-    return FileSystem::ReplaceFileContents(path, text) ? std::string() : std::string(kCannotWrite);
-}
-
-// The path as it is spelled on disk, to show in a message. The asset's path is case-folded on
-// case-insensitive volumes.
-std::string PathOnDisk(const std::filesystem::path& path)
-{
-    std::error_code error;
-    const std::filesystem::path spelled = std::filesystem::canonical(path, error);
-    return (error ? path : spelled).generic_string();
+    return ReplaceMaterialFile(path, text);
 }
 
 } // namespace
@@ -446,6 +485,25 @@ std::vector<std::string> ReadMaterialFilePropertyKeys(const std::filesystem::pat
     return keys;
 }
 
+bool HasFileOfAnotherAsset(const MaterialAsset& asset)
+{
+    const AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager();
+    if (!assets || asset.GetGUID().IsNull())
+        return false;
+    const AssetRegistry& registry = assets->GetRegistry();
+    const GUID owner = registry.GetAssetGUID(asset.GetPath());
+    if (owner.IsNull())
+        return false;
+    // The GUID of a renamed file changes when a new file gets its first name, and the loaded asset keeps the old one.
+    // So the asset that is loaded for the path answers before the GUIDs do.
+    const SharedPtr<Asset> loaded = assets->GetAsset(owner);
+    if (loaded.get() == &asset)
+        return false;
+    if (loaded && loaded->GetGUID() != asset.GetGUID())
+        return true;
+    return registry.ResolveSessionAlias(owner) != registry.ResolveSessionAlias(asset.GetGUID());
+}
+
 bool WriteMaterialEdit(const MaterialAsset& asset, const MaterialDocument& edited)
 {
     std::string reason;
@@ -459,8 +517,16 @@ bool WriteMaterialEdit(const MaterialAsset& asset, const MaterialDocument& edite
     }
     if (reason.empty())
         return true;
-    Logger::Log::Error("Material: could not save '{}': {}.", PathOnDisk(asset.GetPath()), reason);
+    Logger::Log::Error("Material: could not save '{}': {}.", asset.GetPath().Shown(), reason);
     return false;
+}
+
+void ReloadMaterial(MaterialAsset& asset)
+{
+    if (HasFileOfAnotherAsset(asset))
+        return;
+    const AssetManager::ScopedThreadAssetManager assets(EngineCore::GetInstance().TryGetAssetManager());
+    (void)asset.Reload();
 }
 
 void SetFileReadQueueForTests(std::optional<FileSystem::FileReadQueue*> queue)

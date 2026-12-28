@@ -6,7 +6,7 @@
 namespace GameEngine::Wind
 {
 
-// The numbers of the gust function. `Shaders/Wind/wind_gust.glsl` holds the same numbers in the same
+// The numbers of the gust function. `Rendering/Shaders/Includes/wind_gust.glsl` holds the same numbers in the same
 // expression order, and WindTests compares the two.
 inline constexpr int32 kBroadOctaves = 4;
 // Each octave turns the noise domain by 30 degrees and scales it by 1.93, so no octave repeats the
@@ -22,20 +22,14 @@ inline constexpr float32 kStrengthFloor = 0.28f;
 inline constexpr float32 kBroadWeight = 0.62f;
 inline constexpr float32 kDetailWeight = 0.10f;
 
-// The strength's mean and half range over 180,000 ground points (300 x 300 grids over 1000 x 1000 gust sizes, seeds 3 and 0).
-// The factor (WindQuery::SampleNow) is centered on the mean, so it averages 1; about 1 percent of points clamp at each end.
-// A shader that computes the factor copies these two numbers.
-inline constexpr float32 kMeanStrength = 0.590f;
-inline constexpr float32 kStrengthHalfRange = 0.212f;
-
 // The broad gusts at `point`, in gust sizes: kBroadOctaves of simplex noise, each half the amplitude of
 // the one before, in [0, 1].
 float32 BroadGusts(Mathematics::Vector2 point, float32 seed);
 
 /// The gust strength in [0, 1] at `point`, a ground position (world X, Z) in gust sizes, when the air
-/// has moved `travel` gust sizes: layered simplex noise that moves downwind with the travel. One
-/// travel for the scene, so a turn of the wind moves no gust. The GPU form is WindGustStrength in
-/// `Engine/Modules/Wind/Shaders/Wind/wind_gust.glsl`, in the same expression order.
+/// has moved `travel` gust sizes: layered simplex noise that moves downwind with the travel. Travel
+/// accumulates per volume so a turn of the wind moves no gust. The GPU form is WindGustStrength in
+/// `Engine/Modules/Rendering/Shaders/Includes/wind_gust.glsl`, in the same expression order.
 float32 WindGustStrength(const Mathematics::Vector2& point, const Mathematics::Vector2& travel, float32 seed);
 
 } // namespace GameEngine::Wind

@@ -280,7 +280,7 @@ TEST_F(NavigationWorldTest, FindPathAcrossLinksJoinsTheSegments)
 }
 
 // The map a path starts and ends on is the one that holds the point: an agent standing closer to a
-// wall or to its map's edge than its radius still finds its map and leaves (#4044 review).
+// wall or to its map's edge than its radius still finds its map and leaves.
 TEST_F(NavigationWorldTest, FindPathAcrossLinksStartsBesideAWallOrAMapEdge)
 {
     GridSettings settingsA;

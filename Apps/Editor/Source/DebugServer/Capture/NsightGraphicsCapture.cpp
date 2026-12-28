@@ -13,6 +13,8 @@
 
 #include <NGFX_GraphicsCapture_Vulkan.h>
 
+#include "Types/PathUtils.h"
+
 #include <algorithm>
 #include <vector>
 #endif
@@ -55,20 +57,6 @@ const char* ResultName(NGFX_Result result)
     case NGFX_Result_InsufficientBuffer: return "InsufficientBuffer";
     default: return "Unknown";
     }
-}
-
-std::string ToUtf8(const wchar_t* text, int length)
-{
-    if (length <= 0)
-        return {};
-
-    const int size = WideCharToMultiByte(CP_UTF8, 0, text, length, nullptr, 0, nullptr, nullptr);
-    if (size <= 0)
-        return {};
-
-    std::string out(static_cast<size_t>(size), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text, length, out.data(), size, nullptr, nullptr);
-    return out;
 }
 
 } // namespace
@@ -183,7 +171,8 @@ std::string NsightGraphicsCapture::GetLastCapturePath() const
         return {};
     }
 
-    return ToUtf8(buffer.data(), static_cast<int>(wcsnlen(buffer.data(), buffer.size())));
+    const std::wstring_view path(buffer.data(), wcsnlen(buffer.data(), buffer.size()));
+    return PathToNativeUtf8(std::filesystem::path(path));
 #else
     return {};
 #endif

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Engine/Rendering/ViewReadbackUtils.h"
+#include "Events/Event.h"
 #include "SceneView/SceneViewController.h"
 #include "UI/UIElement.h"
 #include <cstdint>
@@ -128,6 +129,7 @@ public:
     // Save/Load bookmarks using Settings API
     void SaveBookmarks();
     void LoadBookmarks();
+    void LoadRepairedBookmarks();
     void SavePreviewImage(size_t index, uint32_t width, uint32_t height,
                           Rendering::TextureFormat format = Rendering::TextureFormat::RGBA8_UNORM);
     std::filesystem::path GetBookmarkPreviewPath(size_t index) const;
@@ -151,5 +153,7 @@ public:
 
     int m_ActiveBookmarkIndex = -1; // Currently recalled/active bookmark
     void UpdateActiveBookmarkVisual();
+
+    EventSubscription m_SettingsRepaired;
 };
 } // namespace GameEngine

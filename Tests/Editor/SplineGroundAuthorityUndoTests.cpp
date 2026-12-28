@@ -1,15 +1,20 @@
 // The ground authority's edits through the editor's undo journal: what the
 // controller adds or removes lands in the journal, and undo reverts the pieces
-// with their SplineGroundProvisioned marker. The controller and its test world are
-// the module's (SplineRecipesTests); the journal is the editor's.
+// with their SplineGroundProvisioned marker. The row that removes a component in the
+// Inspector is gray for a piece that the controller adds again. The controller and its
+// test world are the module's (SplineRecipesTests); the journal and the row are the editor's.
 
 #include <gtest/gtest.h>
 
+#include "Editor/Entities/ComponentRemoval.h"
 #include "Placement/RecipeEditorHooks.h"
+#include "RecordingContextMenu.h"
 #include "SplineGroundAuthorityTestWorld.h"
 #include "SplineRecipes/SplineGroundAuthority.h"
+#include "Engine/Rendering/MeshGPURegistry.h"
 #include "SplineRecipes/SplineRecipeSystem.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "UndoStepAt.h"
 
 #include "Components/Spline/SplineExtrude.h"
 #include "Components/Spline/SplinePaving.h"
@@ -37,7 +42,8 @@ TEST(SplineGroundAuthority, RecipeCreatedCleanupIsUndoable)
     world.AddComponentImmediate<Components::SplineExtrude>(run, recipe);
 
     Editor::UndoRedoService undo;
-    SplineRecipes::SplineRecipeSystem recipes(nullptr);
+    Rendering::MeshGPURegistry meshRegistry;
+    SplineRecipes::SplineRecipeSystem recipes(nullptr, meshRegistry);
     Editor::RecipeEditorHooks journal(&undo, recipes);
     SplineRecipes::SplineGroundAuthorityController controller;
     controller.Update(world, &journal);
@@ -67,6 +73,32 @@ TEST(SplineGroundAuthority, RecipeCreatedCleanupIsUndoable)
     EXPECT_TRUE(marker->Flatten && marker->Claim && marker->Volume);
 }
 
+TEST(SplineGroundAuthority, TheInspectorGraysOutTheRemovalOfAPieceThatComesBack)
+{
+    constexpr uint32_t kRemoveCommand = 7;
+    ScopedTerrainService terrainScope;
+    ScopedSplineService splineScope;
+    ECS::World world;
+    const ECS::EntityHandle run = CreateRun(world, SplineECS::SplineService::Get(), 0.0f);
+    world.AddComponentImmediate(run, Components::SplineExtrude{});
+    SplineRecipes::SplineGroundAuthorityController{}.Update(world, nullptr);
+    ASSERT_NE(world.GetComponent<Components::TerrainFlattenEffect>(run), nullptr);
+
+    ContextMenuBuilder builder;
+    Editor::AddComponentRemovalItem(builder, world, run, ECS::GetComponentTypeId<Components::TerrainFlattenEffect>(),
+                                    "Flatten", kRemoveCommand);
+    Editor::AddComponentRemovalItem(builder, world, run, ECS::GetComponentTypeId<Components::SplineExtrude>(),
+                                    "Spline Extrude", kRemoveCommand + 1);
+    EditorTesting::RecordingContextMenu menu;
+    builder.Build(&menu);
+    EXPECT_FALSE(menu.IsEnabled("Remove Flatten Component"));
+    EXPECT_EQ(menu.TooltipOf("Remove Flatten Component"),
+              "Made by the Spline Extrude. Switch it off with the dot in the header instead.");
+    EXPECT_TRUE(menu.IsEnabled("Remove Spline Extrude Component"));
+    EXPECT_EQ(menu.TooltipOf("Remove Spline Extrude Component"), "");
+    EXPECT_EQ(menu.CommandOf("Remove Spline Extrude Component"), kRemoveCommand + 1);
+}
+
 TEST(SplineGroundAuthority, OwnsToGradesRemovesOnlyARecipeCreatedClaim)
 {
     ScopedTerrainService terrainScope;
@@ -78,7 +110,8 @@ TEST(SplineGroundAuthority, OwnsToGradesRemovesOnlyARecipeCreatedClaim)
     world.AddComponentImmediate<Components::SplineExtrude>(run, recipe);
 
     Editor::UndoRedoService undo;
-    SplineRecipes::SplineRecipeSystem recipes(nullptr);
+    Rendering::MeshGPURegistry meshRegistry;
+    SplineRecipes::SplineRecipeSystem recipes(nullptr, meshRegistry);
     Editor::RecipeEditorHooks journal(&undo, recipes);
     SplineRecipes::SplineGroundAuthorityController controller;
     controller.Update(world, &journal);
@@ -117,7 +150,8 @@ TEST(SplineGroundAuthority, APavedAreaTurnedOffComesBackOnUndoWithItsGrassAndPai
     const ECS::EntityHandle area = CreatePavedArea(world, SplineECS::SplineService::Get(), {});
 
     Editor::UndoRedoService undo;
-    SplineRecipes::SplineRecipeSystem recipes(nullptr);
+    Rendering::MeshGPURegistry meshRegistry;
+    SplineRecipes::SplineRecipeSystem recipes(nullptr, meshRegistry);
     Editor::RecipeEditorHooks journal(&undo, recipes);
     SplineRecipes::SplineGroundAuthorityController controller;
     controller.Update(world, &journal);
@@ -171,7 +205,8 @@ TEST(SplineGroundAuthority, PickingNoneIsOneUndoStepWithTheCleanupItCauses)
     const ECS::EntityHandle area = CreatePavedArea(world, SplineECS::SplineService::Get(), {});
 
     Editor::UndoRedoService undo;
-    SplineRecipes::SplineRecipeSystem recipes(nullptr);
+    Rendering::MeshGPURegistry meshRegistry;
+    SplineRecipes::SplineRecipeSystem recipes(nullptr, meshRegistry);
     Editor::RecipeEditorHooks journal(&undo, recipes);
     SplineRecipes::SplineGroundAuthorityController controller;
     controller.Update(world, &journal);
@@ -180,7 +215,7 @@ TEST(SplineGroundAuthority, PickingNoneIsOneUndoStepWithTheCleanupItCauses)
     controller.Update(world, &journal);
     ASSERT_EQ(world.GetComponent<Components::TerrainGrassEffect>(area), nullptr);
     EXPECT_EQ(undo.GetUndoCount(), 1u) << "the cleanup joins the edit that caused it";
-    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Change Spline Paving Ground Authority");
+    EXPECT_STREQ(NewestUndoStep(undo).GetName(), "Change Spline Paving Ground Authority");
 
     undo.Undo();
     controller.Update(world, &journal);
@@ -207,7 +242,8 @@ TEST(SplineGroundAuthority, UndoOfPickingOwnsRemovesWhatItProvisionedAndKeepsThe
     const ECS::EntityHandle area = CreatePavedArea(world, SplineECS::SplineService::Get(), none);
 
     Editor::UndoRedoService undo;
-    SplineRecipes::SplineRecipeSystem recipes(nullptr);
+    Rendering::MeshGPURegistry meshRegistry;
+    SplineRecipes::SplineRecipeSystem recipes(nullptr, meshRegistry);
     Editor::RecipeEditorHooks journal(&undo, recipes);
     SplineRecipes::SplineGroundAuthorityController controller;
     controller.Update(world, &journal);
@@ -232,5 +268,66 @@ TEST(SplineGroundAuthority, UndoOfPickingOwnsRemovesWhatItProvisionedAndKeepsThe
     EXPECT_EQ(world.GetComponent<Components::SplinePaving>(area)->GroundAuthority, SplineGroundAuthority::Owns);
     EXPECT_NE(world.GetComponent<Components::TerrainGrassEffect>(area), nullptr);
     EXPECT_NE(world.GetComponent<Components::TerrainGroundClaimEffect>(area), nullptr);
+    EXPECT_EQ(undo.GetUndoCount(), 1u);
+}
+
+namespace
+{
+
+// The author's delete of a Flatten in the Inspector, as one undo entry.
+class DeleteFlatten final : public Editor::IEditorCommand
+{
+public:
+    DeleteFlatten(ECS::World& world, ECS::EntityHandle recipe)
+        : m_World(world), m_Recipe(recipe), m_Deleted(*world.GetComponent<Components::TerrainFlattenEffect>(recipe))
+    {
+    }
+    const char* GetName() const override { return "Remove Terrain Flatten"; }
+    void Do() override { m_World.RemoveComponentImmediate<Components::TerrainFlattenEffect>(m_Recipe); }
+    void Undo() override { m_World.AddComponentImmediate(m_Recipe, m_Deleted); }
+
+private:
+    ECS::World& m_World;
+    ECS::EntityHandle m_Recipe;
+    Components::TerrainFlattenEffect m_Deleted;
+};
+
+} // namespace
+
+TEST(SplineGroundAuthority, UndoOfADeletedFlattenBringsBackTheTunedOne)
+{
+    ScopedTerrainService terrainScope;
+    ScopedSplineService splineScope;
+    ECS::World world;
+    const ECS::EntityHandle area = CreatePavedArea(world, SplineECS::SplineService::Get(), {});
+
+    Editor::UndoRedoService undo;
+    Rendering::MeshGPURegistry meshRegistry;
+    SplineRecipes::SplineRecipeSystem recipes(nullptr, meshRegistry);
+    Editor::RecipeEditorHooks journal(&undo, recipes);
+    SplineRecipes::SplineGroundAuthorityController controller;
+    controller.Update(world, &journal);
+    world.GetComponentForWrite<Components::TerrainFlattenEffect>(area)->TargetHeight = 2.5f;
+    const auto heightOffset = [&world, area]
+    {
+        const auto* flatten = world.GetComponent<Components::TerrainFlattenEffect>(area);
+        return flatten ? flatten->TargetHeight : -1.0f;
+    };
+
+    undo.Execute(std::make_unique<DeleteFlatten>(world, area));
+    controller.Update(world, &journal);
+    EXPECT_EQ(heightOffset(), 0.0f) << "the recipe's own Flatten comes back, not the tuned one";
+    EXPECT_EQ(undo.GetUndoCount(), 1u) << "the repair joins the delete";
+
+    undo.Undo();
+    controller.Update(world, &journal);
+    EXPECT_EQ(heightOffset(), 2.5f);
+    EXPECT_FALSE(undo.CanUndo());
+    EXPECT_TRUE(undo.CanRedo());
+
+    undo.Redo();
+    EXPECT_EQ(heightOffset(), 0.0f) << "the redo brings the repair";
+    controller.Update(world, &journal);
+    EXPECT_EQ(heightOffset(), 0.0f);
     EXPECT_EQ(undo.GetUndoCount(), 1u);
 }

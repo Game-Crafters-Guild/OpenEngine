@@ -581,7 +581,8 @@ TEST_P(FragmentStoreCost, EachFormKeepsTheNearestLayerAndOnlyStoreRunsWritesTheM
     }
 }
 
-TEST_P(FragmentStoreCost, RecordsEachFormsGpuTimePerMegapixel)
+// Use --gtest_also_run_disabled_tests for a quiet Release measurement. The readback checks run by default.
+TEST_P(FragmentStoreCost, DISABLED_RecordsEachFormsGpuTimePerMegapixel)
 {
     IQueryPool* pool = m_Device->GetQueryPool();
     if (pool == nullptr || !pool->IsValid())

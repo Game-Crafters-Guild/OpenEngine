@@ -28,7 +28,7 @@ struct MaterialBuildResult
     std::vector<std::string> errors;
 
     // Cached output location (typically under <workspace>/.Cache/Shaders/...).
-    std::string generatedShaderPkgPath;
+    std::filesystem::path generatedShaderPkgPath;
 
     // The key a program index addresses this variant by: a hash of the build's inputs once the
     // variant key is derived (the material's source identity, the derived variant key, the shader
@@ -68,7 +68,7 @@ struct MaterialBuildResult
     // ShaderProgramCompileResult::includeClosurePaths); empty when composition
     // itself failed, and only the package's recorded extras when the program
     // came from the program index. Feeds the shader-edit invalidation trigger.
-    std::vector<std::string> includeClosurePaths;
+    std::vector<std::filesystem::path> includeClosurePaths;
 };
 
 // Builds (compiles + reflects) a parsed material document into a shader package.

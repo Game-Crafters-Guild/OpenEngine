@@ -28,14 +28,13 @@ struct AssetTypeRegistration
     AssetType type;            ///< Asset type
     Vector<String> extensions; ///< Supported file extensions
     AssetFactory factory;      ///< Factory function to create assets
-    String description;        ///< Human-readable description
     int32 priority;            ///< Registration priority (higher = preferred)
 
     AssetTypeRegistration() : type(AssetType::Unknown), priority(0) {}
 
     AssetTypeRegistration(AssetType assetType, const Vector<String>& exts,
-                          AssetFactory factoryFunc, const String& desc = "", int32 prio = 0)
-        : type(assetType), extensions(exts), factory(factoryFunc), description(desc), priority(prio) {}
+                          AssetFactory factoryFunc, int32 prio = 0)
+        : type(assetType), extensions(exts), factory(factoryFunc), priority(prio) {}
 };
 
 /**
@@ -155,11 +154,6 @@ class AssetTypeRegistry
 
     // Event dispatcher for asset type events
     AssetEventDispatcher m_EventDispatcher;
-
-    /**
-     * @brief Register built-in asset types
-     */
-    void RegisterBuiltInAssetTypes();
 
     /**
      * @brief Update extension mappings after registration changes

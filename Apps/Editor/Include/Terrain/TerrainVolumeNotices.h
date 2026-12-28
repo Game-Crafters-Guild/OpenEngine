@@ -60,4 +60,9 @@ void AddStampInGlobalVolumeNotice(UIElement* parent, ECS::World& world, ECS::Ent
 // passes its own checks names `ctx.Entity` with that reason, and follows each new bake decision.
 void AddCpuHeightBakeNotice(const InspectorContext& ctx, TerrainECS::GpuHeightBakeRefusalReason rowCause);
 
+// The steep-wall warning of the Flatten effect on `ctx.Entity`, or on each of `ctx.Entities` when several are selected,
+// under `ctx.Parent`. It shows while a terrain reports a wall of a volume that is too steep
+// (TerrainECS::FindFlattenWall), with the fix and, for several, the volume's name, and follows each new measure.
+void AddFlattenWallNotice(const InspectorContext& ctx);
+
 } // namespace GameEngine::Editor

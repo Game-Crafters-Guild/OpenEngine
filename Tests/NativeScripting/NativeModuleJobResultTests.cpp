@@ -8,6 +8,7 @@
 #include "NativeScripting/EngineBuildIdentity.h"
 #include "NativeScripting/NativeScriptManager.h"
 #include "Scripting/ScriptsConfig.h"
+#include "Types/PathUtils.h"
 #include <gtest/gtest.h>
 #include <windows.h>
 #include <atomic>
@@ -52,8 +53,7 @@ std::filesystem::path WriteProbeBuildRecord()
     const auto root =
         fs::temp_directory_path() / ("ge_job_result_module_" + std::to_string(::GetCurrentProcessId()));
     Check(ns::WriteBuildCacheRecord(ns::NativeModuleCacheDir(root, ns::EngineBuildConfiguration()) / "build",
-                                    ns::BuildCacheRecord{"job-result-test", dll.generic_string(), "",
-                                                         ns::EngineBuildIdentity()}),
+                                    ns::BuildCacheRecord{"job-result-test", GameEngine::PathToUtf8(dll)}),
           "could not create isolated build record");
     return root;
 }
@@ -110,7 +110,8 @@ void UnloadModuleAfterProbe(const char* probeExport, bool holdWorker)
     // The engine's C12 observer does the same (Engine.cpp).
     observer.ImageUnmapping = [&pool](std::uint64_t, std::uint64_t) { pool->ReleaseFinishedTasks(); };
     manager.SetModuleImageObserver(std::move(observer));
-    Check(!manager.LoadPrebuiltUserModule(root, "JobResultProbe"), "module without an ABI export was accepted");
+    Check(!manager.LoadPrebuiltUserModule(root, "JobResultProbe"),
+          "a module that refuses its registration was accepted");
     HMODULE owner = nullptr;
     Check(mappedBase && !::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -147,7 +148,7 @@ void UnloadModuleFromEngineCoreAfterItsJobCompleted()
     engine.SetScriptsConfig(scriptsConfig);
     Check(engine.Initialize(config), "EngineCore did not initialize");
     Check(!engine.GetNativeScriptManager()->LoadPrebuiltUserModule(root, "JobResultProbe"),
-          "module without an ABI export was accepted");
+          "a module that refuses its registration was accepted");
     Logger::Log::Flush();
     Check(GameEngine::TestLog::CountLinesContaining(lines, "JobResultProbe: engine job completed") == 1,
           "the probe did not complete its job on the engine's pool");

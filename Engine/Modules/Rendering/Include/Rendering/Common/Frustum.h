@@ -2,6 +2,8 @@
 
 #include "Rendering/Common/Math.h"
 
+#include <span>
+
 namespace GameEngine { namespace Rendering {
 
 // Shared frustum math helpers used by engine systems and rendering examples.
@@ -19,6 +21,11 @@ void ExtractFrustumPlanes(const Matrix4x4& viewProj, Vector4* outPlanes);
 // at least partially inside the frustum defined by the given planes.
 // The planes are expected to come from ExtractFrustumPlanes.
 bool TestSphereFrustum(const Vector3& center, float radius, const Vector4* planes);
+
+/// True only when SphereFrustumVisibility (frustum_tests.glsl) also rejects the sphere by one of `planes`. A sphere
+/// within the fp32 roundoff of a plane counts as inside, because the GPU can round the same distance differently.
+/// It adds no margin: `radius` includes the cull's margin.
+bool SphereOutsidePlanes(const Vector3& center, float radius, std::span<const Vector4> planes);
 
 // Exact-per-plane axis-aligned box vs. frustum test. Returns false only when
 // the box lies entirely outside one plane; a box that straddles a frustum

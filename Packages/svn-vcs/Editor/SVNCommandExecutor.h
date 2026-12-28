@@ -2,7 +2,9 @@
 
 #include "VCSIntegration/VCSCommandExecutor.h"
 
+#include <chrono>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,7 +21,8 @@ public:
     static Result Execute(const std::filesystem::path& svnExecutable,
                          const std::filesystem::path& workingDir,
                          const std::vector<std::string>& args,
-                         bool captureOutput = true);
+                         bool captureOutput = true,
+                         std::optional<std::chrono::milliseconds> timeout = std::nullopt);
 
     // Find SVN executable in PATH
     static std::filesystem::path FindSVNExecutable();

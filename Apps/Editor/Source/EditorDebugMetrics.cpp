@@ -191,6 +191,14 @@ void CollectEditorDebugMetrics(Rendering::IDevice* device,
                            static_cast<float>(PhysicsECS::PhysicsWorldService::GetLastCharactersComposed()));
         metrics.PushSample("Physics/KinematicBodiesMoving",
                            static_cast<float>(PhysicsECS::PhysicsWorldService::GetLastKinematicBodiesMoving()));
+        // The bodies and colliders each physics system read in its most recent update; see PhysicsReadCounts.
+        const PhysicsECS::PhysicsReadCounts reads = PhysicsECS::PhysicsWorldService::GetLastReadCounts();
+        metrics.PushSample("Physics/AwakeBodies", static_cast<float>(reads.AwakeBodies));
+        metrics.PushSample("Physics/StepPosesRead", static_cast<float>(reads.StepPosesRead));
+        metrics.PushSample("Physics/WritebackBodiesRead", static_cast<float>(reads.WritebackBodiesRead));
+        metrics.PushSample("Physics/WritebackBodiesChecked", static_cast<float>(reads.WritebackBodiesChecked));
+        metrics.PushSample("Physics/InitBodiesChecked", static_cast<float>(reads.InitBodiesChecked));
+        metrics.PushSample("Physics/InitCollidersGathered", static_cast<float>(reads.InitCollidersGathered));
     }
 
     if (auto* audio = EngineCore::GetInstance().GetAudioSystem())

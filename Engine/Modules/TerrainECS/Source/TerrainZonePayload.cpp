@@ -186,7 +186,8 @@ uint8* ZoneTexelWriter::Texel(uint32 x, uint32 z)
 }
 
 TerrainZonePayload::TerrainZonePayload(const TerrainZonePayload& other)
-    : DataVersion(other.DataVersion), DirtyLog(other.DirtyLog), NeedsSave(other.NeedsSave), m_Texels(other.m_Texels)
+    : DataVersion(other.DataVersion), DirtyLog(other.DirtyLog), NeedsSave(other.NeedsSave), LeftByUndo(other.LeftByUndo),
+      m_Texels(other.m_Texels)
 {
     if (m_Texels)
         m_Texels->MarkShared();

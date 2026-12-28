@@ -5,7 +5,10 @@ namespace GameEngine {
 namespace Scheduler {
 
 // ---------------- DefaultScheduler ----------------
-DefaultScheduler::DefaultScheduler() = default;
+DefaultScheduler::DefaultScheduler(TaskInvoker invoker)
+    : m_Invoker(invoker)
+{
+}
 
 TaskId DefaultScheduler::NextId() {
     return m_IdGen.fetch_add(1, std::memory_order_relaxed);
@@ -77,8 +80,10 @@ std::size_t DefaultScheduler::ProcessDue(TimePoint now) {
             fn = std::move(eit->second.fn);
             m_Entries.erase(eit);
         }
-        if (!cancelled && fn) { fn(); return true; }
-        return false;
+        if (cancelled || !fn) return false;
+        if (m_Invoker) m_Invoker(fn);
+        else fn();
+        return true;
     };
 
     std::size_t ran = 0;

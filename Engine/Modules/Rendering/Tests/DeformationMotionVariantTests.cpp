@@ -364,8 +364,8 @@ TEST(DeformationMotionVariant, TheMotionVariantDeclaresNoVaryingAboveLocation15)
 }
 
 // The per-view block is the producer's upload contract: S5a-2 mirrors it in C++, and nothing else
-// pins where each member sits or which stages bind it. std140 puts the mat4 at 0 and the three
-// vec4s at 64, 80 and 96, so the block is 112 bytes; both stages declare it, because the vertex
+// pins where each member sits or which stages bind it. std140 puts the mat4 at 0 and the four
+// vec4s at 64, 80, 96 and 112, so the block is 128 bytes; both stages declare it, because the vertex
 // stage projects the previous endpoint through it and the fragment stage places the current
 // endpoint with it. A member that moved, grew or dropped a stage would otherwise be found by the
 // first producer upload that lands in the wrong lane.
@@ -400,7 +400,7 @@ TEST(DeformationMotionVariant, TheMotionBlockLayoutIsTheProducersUploadContract)
         << "the block is not bound by both stages (mask " << block->StagesMask << ")";
 
     ASSERT_TRUE(block->Block.has_value());
-    constexpr uint32_t kBlockBytes = 112;
+    constexpr uint32_t kBlockBytes = 128;
     EXPECT_EQ(block->Block->Size, kBlockBytes);
     struct ExpectedMember
     {
@@ -412,6 +412,7 @@ TEST(DeformationMotionVariant, TheMotionBlockLayoutIsTheProducersUploadContract)
         {"uMotionPrevTimeParams", 64},
         {"uMotionViewportRect", 80},
         {"uMotionJitterUv", 96},
+        {"uMotionPrevEyeRel", 112},
     };
     ASSERT_EQ(block->Block->Members.size(), std::size(kMembers));
     for (size_t i = 0; i < std::size(kMembers); ++i)
@@ -706,6 +707,47 @@ TEST(DeformationMotionVariant, MotionVariantComposesForAGraphWithAVertexSink)
     ASSERT_NE(fs, nullptr);
     ASSERT_EQ(fs->Outputs.size(), 1u);
     EXPECT_EQ(fs->Outputs[0].Name, "oMotion");
+}
+
+// A skinned motion variant whose modifier moves along the vertex normal and tangent poses both with last
+// frame's rows at the previous endpoint. Otherwise that endpoint reads this frame's pose, and a turning bone
+// writes a wrong motion vector.
+TEST(DeformationMotionVariant, ASkinnedPreviousEndpointPosesTheModifiersNormalWithLastFramesRows)
+{
+    const fs::path dir = MakeTempCacheRoot();
+    fs::create_directories(dir);
+    const fs::path surface = dir / "graph_push_built.glsl";
+    std::ofstream(surface, std::ios::binary | std::ios::trunc)
+        << "// @sg-graph     GraphPush\n"
+           "// @sg-stage     both\n"
+           "// @sg-materialized true\n"
+           "// @sg-variant   HAS_VERTEX_MODIFIER\n"
+           "#ifndef GE_STAGE_VERTEX\n"
+           "SurfaceOutput EvaluateSurface(SurfaceInput sIn) { return DefaultSurfaceOutput(); }\n"
+           "#endif\n"
+           "#ifdef GE_STAGE_VERTEX\n"
+           "vec3 ModifyVertex(vec3 position, InstanceData inst)\n"
+           "{\n"
+           "    return position + 0.1 * GE_VertexNormal() + 0.05 * GE_VertexTangent().xyz;\n"
+           "}\n"
+           "#endif\n";
+    MaterialDocument doc{};
+    doc.materialName = "MotionVariantGraphPush";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = surface.generic_string();
+
+    for (const VertexAttributeFlags skin : {VertexAttributeFlags::Skinned, VertexAttributeFlags::Skinned8})
+    {
+        const auto motion = Build(doc, kMotionPass, VertexAttributeFlags::StandardMeshWithTangent | skin);
+        SKIP_WITHOUT_SHADERC(motion);
+        for (const auto& e : motion.errors)
+            ADD_FAILURE() << "skinned graph motion variant: " << e;
+        ASSERT_TRUE(motion.success);
+        EXPECT_TRUE(StageSpvNames(motion, "vs", "ge_PosePreviousModifierFrame"))
+            << "the previous endpoint hands the modifier this frame's posed normal and tangent";
+    }
+    std::error_code ec;
+    fs::remove_all(dir, ec);
 }
 
 TEST(DeformationMotionVariant, MotionVariantComposesOnTheCompatibilityFetchForm)

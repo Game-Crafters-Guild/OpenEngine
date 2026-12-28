@@ -1,10 +1,11 @@
 #pragma once
 
 #include "UI/Interaction/DropTarget.h"
+#include "UI/UIElement.h"
 
-namespace GameEngine
+namespace GameEngine::UI
 {
-class UIElement;
+struct HandlerSite;
 }
 
 namespace GameEngine::UI::Interaction
@@ -13,6 +14,10 @@ namespace GameEngine::UI::Interaction
 // - owns the active payload + session context
 // - resolves hovered drop target from the current hovered element chain
 // - drives drop preview + commit/cancel
+//
+// Every call into a drop target runs under the UI fault guard (UI::InvokeHandlerGuarded). A target
+// that throws ends the session, which then calls no target again. A target that is destroyed during a
+// session leaves it without a target until the next UpdateHover.
 //
 // Cross-window routing is done by an Editor-level router (outside UI module)
 // which picks the active window/UIManager and feeds mouse+hover into this manager.
@@ -31,7 +36,7 @@ class DragDropManager final
     const DragSessionContext& GetContext() const { return m_Ctx; }
     const DropHit& GetCurrentHit() const { return m_CurrentHit; }
     const DropFeedback& GetCurrentFeedback() const { return m_CurrentFeedback; }
-    GameEngine::UIElement* GetCurrentTargetElement() const { return m_CurrentTargetEl; }
+    GameEngine::UIElement* GetCurrentTargetElement() const { return m_CurrentTargetEl.Get(); }
     int GetCurrentMods() const { return m_CurrentMods; }
 
     // Update hover target and previews. `hoveredLeaf` is the UIManager's current hovered element.
@@ -56,17 +61,22 @@ class DragDropManager final
     float GetLastHoverMouseY() const { return m_LastHoverMouseY; }
 
   private:
+    // The drop target that the last UpdateHover resolved; null with none, and after its destruction.
+    IDropTarget* CurrentTarget() const;
     void ClearPreview();
+    // UpdateHover's work with targets. `site` names the target that each call goes to.
+    void ResolveHover(GameEngine::UIElement* hoveredLeaf, float mouseX, float mouseY, int mods, UI::HandlerSite& site);
     // Steps the edge scroll of `target` when it scrolls during a drag, with the time since its previous step.
-    void StepAutoScroll(GameEngine::UIElement* target, float mouseX, float mouseY);
+    void StepAutoScroll(GameEngine::UIElement* target, float mouseX, float mouseY, UI::HandlerSite& site);
+    // Ends the session and forgets its target without a call to it.
+    void ResetSession();
 
     bool m_Dragging = false;
     bool m_CommitRequested = false;
     DragPayload m_Payload{};
     DragSessionContext m_Ctx{};
 
-    IDropTarget* m_CurrentTarget = nullptr;          // not owned
-    GameEngine::UIElement* m_CurrentTargetEl = nullptr; // not owned (same object as m_CurrentTarget, but typed)
+    GameEngine::UIElement::WeakRef<> m_CurrentTargetEl;
     DropHit m_CurrentHit{};
     DropFeedback m_CurrentFeedback{};
     int m_CurrentMods = 0;
@@ -75,7 +85,7 @@ class DragDropManager final
     float m_LastHoverMouseY = 0.0f;
 
     // The target of the last edge-scroll step and the time of that step; null when the next step starts a hold.
-    GameEngine::UIElement* m_AutoScrollTargetEl = nullptr; // not owned; compared, never read
+    GameEngine::UIElement::WeakRef<> m_AutoScrollTargetEl;
     std::chrono::steady_clock::time_point m_LastAutoScrollStep{};
 };
 } // namespace GameEngine::UI::Interaction

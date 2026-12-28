@@ -1,15 +1,15 @@
 #include "Animation/Humanoid/HumanoidRig.h"
 
 #include "Animation/Skeleton/SkeletonData.h"
+#include "AssetCore/AssetSave.h"
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Serialization/JsonRead.h"
+#include "Types/Fnv1a.h"
 #include "Types/PathUtils.h"
 
 #include <format>
-#include <fstream>
 #include <iterator>
-#include <limits>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <string_view>
@@ -98,6 +98,14 @@ uint32 HumanoidRig::ResolveSourceBone(const HumanoidBoneMapping& mapping, const 
     return ~0u;
 }
 
+uint32 HumanoidRig::HipsBone(const SkeletonData& skel) const
+{
+    for (const HumanoidBoneMapping& mapping : m_BoneMap)
+        if (mapping.Canonical == HumanBone::Hips)
+            return ResolveSourceBone(mapping, skel);
+    return ~0u;
+}
+
 const char* ChainKindToString(ChainKind kind)
 {
     const auto idx = static_cast<size_t>(kind);
@@ -178,15 +186,12 @@ bool HumanoidRig::SaveToData(Vector<uint8>& outData) const
 
 bool HumanoidRig::SaveToPath(const std::filesystem::path& path) const
 {
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    if (!file.is_open())
-    {
-        Logger::Log::Error("HumanoidRig: cannot open '{}' for write", PathToUtf8(path));
-        return false;
-    }
-    const std::string serialized = SerializeJson();
-    file.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
-    return file.good();
+    return LogFailedSave("HumanoidRig", path, ReplaceAssetFile(*this, path, SerializeJson()));
+}
+
+SaveResult HumanoidRig::Save() const
+{
+    return ReplaceAssetFile(*this, GetPath(), SerializeJson());
 }
 
 bool HumanoidRig::ParseJson(const std::string& text)
@@ -233,15 +238,7 @@ bool HumanoidRig::ParseJson(const std::string& text)
             reader.Read(m, "canonical", canonical);
             mapping.Canonical = HumanBoneFromString(canonical);
             reader.Read(m, "sourceBoneName", mapping.SourceBoneName);
-            if (m.is_object() && m.contains("sourceBoneOccurrence"))
-            {
-                // The shared reader converts a negative, fractional, boolean or too large value: refuse each here.
-                const json& occurrence = m["sourceBoneOccurrence"];
-                if (!occurrence.is_number_unsigned() || occurrence.get<uint64>() > std::numeric_limits<uint32>::max())
-                    return Refuse(std::format("{}sourceBoneOccurrence is {}; write a whole number from 0, the bone's count among "
-                                              "the bones of its name", context, occurrence.dump()));
-                mapping.SourceBoneOccurrence = static_cast<uint32>(occurrence.get<uint64>());
-            }
+            reader.Read(m, "sourceBoneOccurrence", mapping.SourceBoneOccurrence);
             mapping.CachedSourceIndex = ~0u; // intentionally not persisted
             mapping.RetargetPoseRotation =
                 reader.ReadQuaternion(m, "retargetPoseRotation", Mathematics::Quaternion::Identity());
@@ -371,6 +368,7 @@ bool HumanoidRig::ParseJson(const std::string& text)
     if (reader.Refused())
         return Refuse(reader.Refusal());
 
+    KeepSourceContent(text);
     SetState(AssetState::Loaded);
     return true;
 }
@@ -452,6 +450,15 @@ std::string HumanoidRig::SerializeJson() const
     doc["attachments"] = std::move(atts);
 
     return doc.dump(2);
+}
+
+void HumanoidRig::HashContent()
+{
+    // The file keeps no CachedSourceIndex, but ResolveSourceBone falls back to it.
+    uint64 hash = Hashing::Fnv1a64(SerializeJson());
+    for (const HumanoidBoneMapping& mapping : m_BoneMap)
+        hash = Hashing::Fnv1a64Value(hash, mapping.CachedSourceIndex);
+    m_ContentHash = hash;
 }
 
 } // namespace Animation

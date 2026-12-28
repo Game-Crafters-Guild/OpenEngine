@@ -35,15 +35,34 @@ void EmitRefEdge(DepEdgeSink& sink, const GUID& referrer, std::string fieldLocat
     sink.Emit(std::move(edge));
 }
 
-std::string ReadJsonStringField(const std::filesystem::path& path, const char* field)
+// The string `field` of the JSON object in the file at `path`, or empty. A file that does not parse gives the
+// sink the parser's error.
+std::string ReadJsonStringField(const std::filesystem::path& path, const char* field, DepEdgeSink& sink)
 {
-    const std::string body = ParserExtraction::ReadFileBody(path);
-    if (body.empty())
+    nlohmann::json doc;
+    try
+    {
+        doc = nlohmann::json::parse(ParserExtraction::ReadFileBody(path));
+    }
+    catch (const nlohmann::json::exception& e)
+    {
+        sink.ReportParseError(e.what());
         return {};
-    nlohmann::json doc = nlohmann::json::parse(body, nullptr, /*allow_exceptions*/ false);
-    if (doc.is_discarded() || !doc.is_object())
+    }
+    if (!doc.is_object())
+    {
+        sink.ReportParseError("the file holds no JSON object");
         return {};
-    return doc.value(field, std::string{});
+    }
+    const auto value = doc.find(field);
+    if (value == doc.end())
+        return {};
+    if (!value->is_string())
+    {
+        sink.ReportParseError(std::string("the field \"") + field + "\" is not a string");
+        return {};
+    }
+    return value->get<std::string>();
 }
 
 } // namespace
@@ -51,14 +70,14 @@ std::string ReadJsonStringField(const std::filesystem::path& path, const char* f
 bool FlareAtlasParser::ExtractDependencies(const GUID& referrer, const AssetMetadata& metadata,
                                            DepEdgeSink& sink) const
 {
-    EmitRefEdge(sink, referrer, "texture", ReadJsonStringField(metadata.Path, "texture"));
+    EmitRefEdge(sink, referrer, "texture", ReadJsonStringField(metadata.Path, "texture", sink));
     return true;
 }
 
 bool LensFlareDefinitionParser::ExtractDependencies(const GUID& referrer, const AssetMetadata& metadata,
                                                     DepEdgeSink& sink) const
 {
-    EmitRefEdge(sink, referrer, "atlas", ReadJsonStringField(metadata.Path, "atlas"));
+    EmitRefEdge(sink, referrer, "atlas", ReadJsonStringField(metadata.Path, "atlas", sink));
     return true;
 }
 

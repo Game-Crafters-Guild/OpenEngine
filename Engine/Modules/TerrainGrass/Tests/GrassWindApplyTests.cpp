@@ -1,4 +1,5 @@
 #include "GlslShim.h"
+#include "Wind/WindSettings.h"
 #include <gtest/gtest.h>
 #include <vector>
 
@@ -12,49 +13,47 @@ using GameEngine::GlslShim::cos;
 using GameEngine::GlslShim::atan;
 using GameEngine::GlslShim::length;
 #include "GrassWindVolumesExtracted.h"
-struct TerrainParamsEntry
-{
-    float GrassWindDirection = 0, GrassWindStrength = 0, GrassWindFlutterAmount = 0;
-    float GrassWindGustSpeed = 1, GrassWindGustScale = 0.05f;
-};
-struct VolumeArray : std::vector<GrassWindVolume>
-{
-    int length() const { return static_cast<int>(size()); }
-} grassWindVolumes;
 #include "GrassWindApplyExtracted.h"
 }
 
-TEST(GrassWindVolumes, AppliesCalmAndAdditiveVolumesToGrassParameters)
+TEST(GrassWindVolumes, OnlyGlobalContributionsFollowTheTerrainStrength)
 {
-    ApplyShader::TerrainParamsEntry params;
-    params.GrassWindStrength = 1.0f;
-    params.GrassWindFlutterAmount = 0.2f;
-    ApplyShader::GrassWindVolume volume{};
-    volume.CenterShape.w = 0.0f; // box at the blade root
-    volume.AxisXExtent = ApplyShader::vec4(1, 0, 0, 2);
-    volume.AxisYExtent = ApplyShader::vec4(0, 1, 0, 2);
-    volume.AxisZExtent = ApplyShader::vec4(0, 0, 1, 2);
-    volume.VelocityWeight.w = 1.0f;
-    volume.Mode.x = 1.0f;
-    volume.Gust = ApplyShader::vec4(0, 1, 20, 2);
-    ApplyShader::grassWindVolumes = {{volume}};
-    const auto calm = ApplyShader::grassApplyWindVolumes(params, ApplyShader::vec3(0, 0, 0));
-    EXPECT_FLOAT_EQ(calm.GrassWindStrength, 0.0f);
-    EXPECT_FLOAT_EQ(calm.GrassWindFlutterAmount, 0.0f);
-    const auto outside = ApplyShader::grassApplyWindVolumes(params, ApplyShader::vec3(20, 0, 0));
-    EXPECT_FLOAT_EQ(outside.GrassWindStrength, params.GrassWindStrength);
+    EXPECT_FLOAT_EQ(ApplyShader::kVegetationReferenceSpeed, GameEngine::Wind::kVegetationReferenceSpeed);
+    EXPECT_FLOAT_EQ(ApplyShader::grassWindResponse(0.0f, true), 0.0f);
+    EXPECT_FLOAT_EQ(8.0f * ApplyShader::grassWindResponse(0.35f, true), 0.35f);
+    EXPECT_FLOAT_EQ(8.0f * ApplyShader::grassWindResponse(0.0f, false), 1.0f);
+    ApplyShader::GrassResolvedWind wind{};
+    ApplyShader::GrassWindVolume zone{};
+    zone.VelocityWeight = ApplyShader::vec4(2, 0, 4, 1);
+    wind = ApplyShader::grassBlendVolume(wind, zone, 1.0f, 0.5f, 1.0f);
+    EXPECT_FLOAT_EQ(wind.instant.x, 3.0f);
+    EXPECT_FLOAT_EQ(wind.instant.z, 6.0f);
+    EXPECT_FLOAT_EQ(wind.velocity.z, 4.0f);
+    zone.Mode.x = 1.0f;
+    zone.VelocityWeight = ApplyShader::vec4(0, 0, 0, 1);
+    wind = ApplyShader::grassBlendVolume(wind, zone, 0.5f, 0.0f, 1.0f);
+    EXPECT_FLOAT_EQ(wind.instant.x, 1.5f);
+    EXPECT_FLOAT_EQ(wind.velocity.z, 2.0f);
+}
 
-    volume.CenterShape.w = -1.0f;
-    volume.Mode.x = 0.0f;
-    volume.VelocityWeight = ApplyShader::vec4(2, 0, 4, 1);
-    ApplyShader::grassWindVolumes = {{volume}};
-    const auto additive = ApplyShader::grassApplyWindVolumes(params, ApplyShader::vec3(0, 0, 0));
-    EXPECT_NEAR(additive.GrassWindStrength, 5.0f, 1e-5f);
-    EXPECT_NEAR(additive.GrassWindDirection, std::atan2(4.0f, 3.0f), 1e-5f);
-    ApplyShader::grassWindVolumes.clear();
-    params.GrassWindStrength = 0.0f;
-    params.GrassWindFlutterAmount = 0.0f;
-    const auto still = ApplyShader::grassApplyWindVolumes(params, ApplyShader::vec3(0, 0, 0));
-    EXPECT_FLOAT_EQ(still.GrassWindStrength, 0.0f);
-    EXPECT_FLOAT_EQ(still.GrassWindFlutterAmount, 0.0f);
+TEST(GrassWindVolumes, AShelteredZoneLeavesNoPhaseInTheNextLocalWind)
+{
+    ApplyShader::GrassResolvedWind wind{};
+    ApplyShader::GrassWindVolume zone{};
+    zone.CenterShape.w = -1.0f;
+    zone.VelocityWeight = ApplyShader::vec4(3, 0, 0, 1);
+    zone.Gust = ApplyShader::vec4(0, 5, 10, 0);
+    wind = ApplyShader::grassBlendVolume(wind, zone, zone.VelocityWeight.w, 0.5f, 1.0f);
+    EXPECT_FLOAT_EQ(wind.velocity.x, 3.0f);
+
+    zone.VelocityWeight = ApplyShader::vec4(0, 0, 0, 1);
+    wind = ApplyShader::grassBlendVolume(wind, zone, zone.VelocityWeight.w, 0.5f, 1.0f);
+    EXPECT_FLOAT_EQ(wind.velocity.x, 0.0f);
+
+    zone.VelocityWeight = ApplyShader::vec4(0, 0, 2, 0.25f);
+    zone.Gust = ApplyShader::vec4(0, 1, 20, 0);
+    wind = ApplyShader::grassBlendVolume(wind, zone, zone.VelocityWeight.w, 0.5f, 1.0f);
+    EXPECT_FLOAT_EQ(wind.velocity.z, 0.5f);
+    EXPECT_FLOAT_EQ(wind.instant.z, 0.75f);
+    EXPECT_FLOAT_EQ(wind.instant.x, 0.0f);
 }

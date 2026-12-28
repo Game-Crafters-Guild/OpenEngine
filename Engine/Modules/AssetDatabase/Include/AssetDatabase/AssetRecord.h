@@ -105,6 +105,8 @@ struct FolderShipRuleRecord
 {
     std::string folder; ///< Canonical root-relative path, without a trailing '/'; "" is the asset root.
     std::string ship;   ///< The stored rule text; never empty.
+
+    bool operator==(const FolderShipRuleRecord&) const = default;
 };
 
 } // namespace GameEngine::AssetDatabase

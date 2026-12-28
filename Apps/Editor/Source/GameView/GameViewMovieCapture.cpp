@@ -4,6 +4,7 @@
 #include "Core/Engine.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
+#include "MovieRecorderController.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/DeviceFormatting.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <thread>
 
 namespace GameEngine::Editor
@@ -47,8 +49,10 @@ void ReleaseDequeMemory(std::deque<T>& values)
 
 using GameEngine::Rendering::TextureFormat;
 
-GameViewMovieCapture::GameViewMovieCapture(Engine::Renderer::RenderServices* renderServices)
-    : m_RenderServices(renderServices)
+GameViewMovieCapture::GameViewMovieCapture(Engine::Renderer::RenderServices* renderServices,
+                                           JobSystem::JobChannel& encodeChannel)
+    : m_RenderServices(renderServices),
+      m_EncodeChannel(encodeChannel)
 {
 }
 
@@ -94,9 +98,7 @@ bool GameViewMovieCapture::StartRecording(Video::VideoWriterOptions options, uin
     StopRecording({}, true);
 
     m_MovieOptions = options;
-    m_MovieFrameLimit = frameLimit;
-    m_MovieFramesScheduled = 0;
-    m_MovieFramesWritten = 0;
+    m_MovieFrames = Video::MovieFrameQueue(frameLimit, kMaxPendingMovieReadbacks);
     m_MovieWarmupFramesRemaining = kMovieStartupWarmupFrames;
     m_MovieAudioCaptureArmed = false;
     m_PendingMovieEncodeFrame.reset();
@@ -107,7 +109,7 @@ bool GameViewMovieCapture::StartRecording(Video::VideoWriterOptions options, uin
     ReleaseDequeMemory(m_MovieReadbacks);
     {
         std::lock_guard<std::mutex> lock(m_MovieRecorderMutex);
-        m_MovieRecorder = std::make_shared<Video::AsyncVideoRecorder>();
+        m_MovieRecorder = std::make_shared<Video::AsyncVideoRecorder>(m_EncodeChannel);
         m_LastRecordingFailure.clear();
         m_MovieQueueExhausted = false;
 
@@ -150,7 +152,7 @@ bool GameViewMovieCapture::StartRecording(Video::VideoWriterOptions options, uin
         Video::ToString(options.codec),
         bitrateText,
         options.recordAudio ? "on" : "off",
-        options.requireHardwareAcceleration ? "required" : "allowed-software-fallback");
+        options.requireHardwareAcceleration ? "required" : "software-allowed");
     return true;
 }
 
@@ -291,11 +293,37 @@ std::string GameViewMovieCapture::MovieFailureMessage()
     std::string lastError = recorder ? recorder->GetStats().LastError : std::string();
     if (lastError.empty())
         return "Movie capture failed: encoder stopped.";
+    return WithEditorEncoderAdvice(std::move(lastError));
+}
+
+std::string GameViewMovieCapture::WithEditorEncoderAdvice(std::string writerError)
+{
     // The writer speaks API-level; translate the hardware-encoder advice into
     // this host's own control.
-    if (lastError.find("requireHardwareAcceleration") != std::string::npos)
-        lastError += " (Movie Recorder settings: set Encoder mode to software-ok)";
-    return lastError;
+    if (writerError.find(Video::kRequireHardwareAccelerationOptionName) != std::string::npos)
+        writerError += std::format(" (Movie Recorder settings: set Encoder to \"{}\")",
+                                   MovieRecorderPrefs::kEncoderModeAllowSoftwareLabel);
+    return writerError;
+}
+
+void GameViewMovieCapture::ReportFinishedRecording(const std::string& path,
+                                                   uint64_t framesWritten,
+                                                   const std::function<void(const std::string&)>& statusCallback,
+                                                   bool ok,
+                                                   const std::string& finalMessage)
+{
+    if (ok)
+    {
+        Logger::Log::Info("GameView: Finished play-mode movie capture '{}' ({} frames)", path, framesWritten);
+    }
+    else
+    {
+        Logger::Log::Error("GameView: Failed to finish movie '{}': {}", path, finalMessage);
+    }
+    if (statusCallback)
+    {
+        statusCallback(ok ? finalMessage : WithEditorEncoderAdvice(finalMessage));
+    }
 }
 
 void GameViewMovieCapture::Poll()
@@ -317,7 +345,7 @@ void GameViewMovieCapture::Poll()
         switch (TrySubmitMovieFrame(*m_PendingMovieEncodeFrame))
         {
         case Video::SubmitResult::Accepted:
-            ++m_MovieFramesWritten;
+            m_MovieFrames.Accepted();
             m_PendingMovieEncodeFrame.reset();
             break;
         case Video::SubmitResult::QueueFull:
@@ -338,31 +366,37 @@ void GameViewMovieCapture::Poll()
         }
         if (recorder && !recorder->CanAcceptVideoFrame())
         {
+            // A failed recorder takes no frame again, so the readbacks never
+            // drain: end the recording with the recorder's cause.
+            if (recorder->GetStats().Failed)
+            {
+                FinishMovieRecording(MovieFailureMessage());
+                return;
+            }
+            m_MovieFrames.HeadNotRead();
             break;
         }
 
-        // RenderGraph ghost entries: a ticket consumed without resolving here was
-        // cancelled by a re-begun frame incarnation. Erase it or the pending
-        // backpressure gate counts it forever and scheduling wedges.
-        if (it->Rg && it->Rg->IsConsumed())
-        {
-            it = m_MovieReadbacks.erase(it);
-            continue;
-        }
-        if (!it->Rg)
-        {
-            it = m_MovieReadbacks.erase(it);
-            continue;
-        }
-
         Rendering::ViewReadbackResult result;
-        const bool ready = it->Rg->TryGet(result);
-        if (!ready)
+        const bool ready = it->Rg && it->Rg->TryGet(result);
+        const Video::MovieFrameQueue::Readback state = ready ? Video::MovieFrameQueue::Readback::Ready
+                                                       : !it->Rg || it->Rg->IsConsumed()
+                                                           ? Video::MovieFrameQueue::Readback::Dead
+                                                           : Video::MovieFrameQueue::Readback::Waiting;
+        const Video::MovieFrameQueue::Step step = m_MovieFrames.Head(state);
+        if (step == Video::MovieFrameQueue::Step::Wait)
         {
             // Preserve capture order. Later GPU readbacks can complete before
             // older ones; encoding them ahead of the older frame causes visible
             // jumps in the movie timeline.
             break;
+        }
+        if (step == Video::MovieFrameQueue::Step::Drop)
+        {
+            // The readback died (its frame was begun again, the device was rebuilt, or its
+            // token has no completion information). A later frame takes its place.
+            it = m_MovieReadbacks.erase(it);
+            continue;
         }
 
         if (!EnsureMovieRecorder(result.width, result.height))
@@ -401,12 +435,13 @@ void GameViewMovieCapture::Poll()
         switch (TrySubmitMovieFrame(frame))
         {
         case Video::SubmitResult::Accepted:
-            ++m_MovieFramesWritten;
+            m_MovieFrames.Accepted();
             it = m_MovieReadbacks.erase(it);
             break;
         case Video::SubmitResult::QueueFull:
             // Encoder is behind: hold this frame, stop draining, retry next poll.
             // Backpressure stalls scheduling rather than ending the recording.
+            m_MovieFrames.Held();
             m_PendingMovieEncodeFrame = std::move(frame);
             it = m_MovieReadbacks.erase(it);
             return;
@@ -416,11 +451,16 @@ void GameViewMovieCapture::Poll()
         }
     }
 
-    if (m_MovieOptions &&
-        m_MovieFrameLimit > 0 &&
-        m_MovieFramesScheduled >= m_MovieFrameLimit &&
-        m_MovieFramesWritten >= m_MovieFrameLimit &&
-        m_MovieReadbacks.empty())
+    if (m_MovieFrames.HeadLost())
+    {
+        const uint64_t frameNumber = m_MovieFrames.FramesWritten();
+        FinishMovieRecording(std::format(
+            "Movie capture failed: movie frame {} did not come back from the graphics card in {} rendered frames. "
+            "The movie keeps the {} frames before it.",
+            frameNumber, Video::MovieFrameQueue::kMaxFramesWithoutPicture, frameNumber));
+        return;
+    }
+    if (m_MovieOptions && m_MovieFrames.Finished())
     {
         const std::string filename = std::filesystem::path(m_MovieOptions->path).filename().string();
         RequestMovieFinish("Recording finished: " + filename);
@@ -434,6 +474,12 @@ void GameViewMovieCapture::Poll()
         }
         FinishMovieRecording(m_MovieFinishMessage);
     }
+}
+
+void GameViewMovieCapture::OnFrameRendered()
+{
+    if (m_MovieOptions)
+        m_MovieFrames.FrameEnded(true);
 }
 
 void GameViewMovieCapture::DeclareCaptureRG(Rendering::RenderGraph::RGFrame& frame,
@@ -453,7 +499,7 @@ void GameViewMovieCapture::DeclareCaptureRG(Rendering::RenderGraph::RGFrame& fra
     if (DelayMovieCaptureFrame())
         return;
     StartMovieAudioCapture();
-    if (m_MovieFrameLimit > 0 && m_MovieFramesScheduled >= m_MovieFrameLimit)
+    if (m_MovieFrames.LimitReached())
         return;
     if (!WaitForMovieBackpressure())
         return;
@@ -506,7 +552,7 @@ void GameViewMovieCapture::DeclareCaptureRG(Rendering::RenderGraph::RGFrame& fra
     // otherwise unanswerable after the fact: temporal movie dither reaches the
     // image only where this pass owns the step (a 10-bit screen recorded to
     // 8-bit, or a linear source); at equal depth it is a no-op by construction.
-    if (m_MovieFramesScheduled == 0)
+    if (m_MovieFrames.FramesDeclared() == 0)
     {
         Logger::Log::Info(
             "GameViewMovieCapture: recording source={} movie={} quantizer={} temporalDither={}",
@@ -520,11 +566,12 @@ void GameViewMovieCapture::DeclareCaptureRG(Rendering::RenderGraph::RGFrame& fra
               .Quantizer = movieQuantizer,
               .EncodeOverride = encodeOverride,
               .VolumeDebandThresholdLsb = movieOwnsStep ? debandLsb : 0.0f,
-              // Seeded on the ACCEPTED-capture count, never the render frame
+              // Seeded on the DECLARED-capture count, never the render frame
               // index: render frames are dropped by back-pressure and by capture
-              // warm-up, so only the ordinal makes movie frame N carry
-              // realisation N in both hosts (TemporalDither.h).
-              .DitherPhase = Rendering::Passes::MovieDitherPhase(m_MovieFramesScheduled)},
+              // warm-up, so only the ordinal makes declared capture N carry
+              // realisation N in both hosts (TemporalDither.h). A dropped
+              // capture moves the later movie frames one realisation on.
+              .DitherPhase = Rendering::Passes::MovieDitherPhase(m_MovieFrames.FramesDeclared())},
              "GameView.MovieSRGBEncode")
              .IsValid())
         return;
@@ -534,7 +581,7 @@ void GameViewMovieCapture::DeclareCaptureRG(Rendering::RenderGraph::RGFrame& fra
         PendingMovieFrame pending{};
         pending.Rg = std::move(ticket);
         m_MovieReadbacks.push_back(std::move(pending));
-        ++m_MovieFramesScheduled;
+        m_MovieFrames.Declare();
     }
 }
 
@@ -578,7 +625,7 @@ bool GameViewMovieCapture::DelayMovieCaptureFrame()
 
 bool GameViewMovieCapture::HasMovieBackpressure() const
 {
-    return m_PendingMovieEncodeFrame.has_value() || m_MovieReadbacks.size() >= kMaxPendingMovieReadbacks;
+    return m_PendingMovieEncodeFrame.has_value() || m_MovieFrames.Full();
 }
 
 bool GameViewMovieCapture::WaitForOldestMovieReadback(std::chrono::steady_clock::time_point deadline)
@@ -839,7 +886,13 @@ void GameViewMovieCapture::FinishMovieRecording(std::string message)
     const bool hadOptions = m_MovieOptions.has_value();
     StopMovieAudioCapture();
     const std::string path = m_MovieOptions ? m_MovieOptions->path : std::string{};
-    const uint64_t framesWritten = m_MovieFramesWritten;
+    const uint64_t framesWritten = m_MovieFrames.FramesWritten();
+    if (hadOptions && m_MovieFrames.FramesDropped() > 0)
+    {
+        Logger::Log::Warning("GameView: Movie capture lost {} frame(s) whose picture did not come back from the "
+                             "graphics card; later frames took their places.",
+                             m_MovieFrames.FramesDropped());
+    }
     const bool waitForFinalization = m_MovieFinishWaitRequested;
     auto statusCallback = m_MovieStatusCallback;
     Video::OwnedVideoFrame endFadeFrame{};
@@ -853,8 +906,6 @@ void GameViewMovieCapture::FinishMovieRecording(std::string message)
 
     ReleaseDequeMemory(m_MovieReadbacks);
     m_MovieOptions.reset();
-    m_MovieFrameLimit = 0;
-    m_MovieFramesScheduled = 0;
     m_MovieWarmupFramesRemaining = 0;
     m_PendingMovieEncodeFrame.reset();
     ClearPendingMovieAudio();
@@ -882,18 +933,7 @@ void GameViewMovieCapture::FinishMovieRecording(std::string message)
             std::move(endFadeFrame),
             message,
             [path, framesWritten, statusCallback = std::move(statusCallback)](bool ok, const std::string& finalMessage) {
-                if (ok)
-                {
-                    Logger::Log::Info("GameView: Finished play-mode movie capture '{}' ({} frames)", path, framesWritten);
-                }
-                else
-                {
-                    Logger::Log::Error("GameView: Failed to finish movie '{}': {}", path, finalMessage);
-                }
-                if (statusCallback)
-                {
-                    statusCallback(finalMessage);
-                }
+                ReportFinishedRecording(path, framesWritten, statusCallback, ok, finalMessage);
             },
             waitForFinalization);
         if (waitForFinalization || recorder->IsFinalized())

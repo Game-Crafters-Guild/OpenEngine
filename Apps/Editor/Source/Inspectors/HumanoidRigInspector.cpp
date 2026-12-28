@@ -7,8 +7,20 @@
 #include "Animation/Humanoid/HumanoidNameMatcher.h"
 #include "Animation/Humanoid/HumanoidRig.h"
 #include "Animation/Humanoid/HumanoidRigEdit.h"
+#include "Animation/AnimationClip.h"
+#include "Animation/Skeleton/SkeletonData.h"
 #include "AssetCore/Asset.h"
-#include "FileSystem/SharedFileRead.h"
+#include "AssetCore/AssetSave.h"
+#include "Assets/AnimationClip.h"
+#include "Assets/AssetManager.h"
+#include "Assets/SourceAssetSaveFailure.h"
+#include "Assets/ModelAsset.h"
+#include "Core/Engine.h"
+#include "ECSModules/Rendering/ClipStore.h"
+#include "ECSModules/Rendering/SkeletonStore.h"
+#include "Engine/Rendering/AnimatorScenePlayback.h"
+#include "Scene/AssetManagerSceneResolver.h"
+#include "UI/AssetField.h"
 
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Dropdown.h"
@@ -18,18 +30,22 @@
 #include "UI/Controls/TextField.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
+#include "UndoRedo/History/HistoryAssetFile.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
-#include <fstream>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine
@@ -65,55 +81,55 @@ Editor::UndoRedoService* s_UndoService = nullptr;
 UIElement::WeakRef<> s_ShownRoot;
 Animation::HumanoidRig* s_ShownRig = nullptr;
 
+// The choices and the result of "Bake from clip frame". They outlive a rebuild of the inspector and reset when it
+// shows another rig.
+struct ClipFrameBake
+{
+    GUID Clip;
+    float TimeSeconds = 0.0f;
+    std::string Result;
+};
+ClipFrameBake s_ClipFrameBake;
+
 void RequestRebuild(UIElement* root, Animation::HumanoidRig* rig);
 
-// The rig file's bytes: the state that an undo of an inspector edit restores.
-bool CaptureRigFile(Animation::HumanoidRig* const& rig, Editor::UndoRedoService::SnapshotTarget::Snapshot& outSnapshot)
+// After an undo or a redo, rebuilds the inspector so that its fields show the loaded rig. The line of the last bake
+// goes: it no longer tells what the rig holds.
+void ShowRigReplay(Asset& rig)
 {
-    String text;
-    if (!rig || !ReadFileTextShared(rig->GetPath(), text))
-        return false;
-    outSnapshot.assign(text.begin(), text.end());
-    return true;
+    if (&rig != s_ShownRig)
+        return;
+    s_ClipFrameBake.Result.clear();
+    RequestRebuild(s_ShownRoot.Get(), s_ShownRig);
 }
 
-// Writes the bytes to the rig file and loads the rig from them.
-bool ApplyRigFile(Animation::HumanoidRig* const& rig, const Editor::UndoRedoService::SnapshotTarget::Snapshot& snapshot)
+// Changes the rig with `change` and saves it to its file as one undo step named `label`. When `change` gives false, it
+// changed nothing, and nothing is saved. False when the edit is not on disk: the user is told (TellSourceAssetSave),
+// and the rig holds what its file holds. The question comes before the change, because a file that does not read now
+// cannot give the values of before back.
+bool EditRig(Animation::HumanoidRig& rig, const std::string& label,
+             const std::function<bool(Animation::HumanoidRig&)>& change)
 {
-    if (!rig)
-        return false;
+    constexpr std::string_view kKind = "Humanoid Rig";
+    if (Editor::MayEditSourceAsset(kKind, rig))
     {
-        std::ofstream out(rig->GetPath(), std::ios::binary | std::ios::trunc);
-        if (!out.is_open())
+        if (!change(rig))
             return false;
-        out.write(reinterpret_cast<const char*>(snapshot.data()), static_cast<std::streamsize>(snapshot.size()));
+        Editor::UndoRedoService::InteractiveEdit edit;
+        if (s_UndoService)
+            edit = s_UndoService->BeginInteractiveEdit(
+                "Humanoid Rig " + label,
+                Editor::MakeAssetFileTarget(rig, EngineCore::GetInstance().TryGetAssetManager(),
+                                            {.ShowReplay = &ShowRigReplay}));
+        const auto save = [&rig, kKind]
+        { return Editor::TellSourceAssetSave(kKind, rig.GetPath(), rig.Save(), Editor::SourceAssetSave::Edit); };
+        if (edit.CommitSave(save))
+            return true;
     }
-    return rig->LoadFromData(std::span<const uint8>(snapshot.data(), snapshot.size()));
-}
-
-// After an undo or a redo, rebuilds the inspector so that its fields show the loaded rig.
-void NotifyRigFile(Animation::HumanoidRig* const& rig, Editor::UndoRedoService::SnapshotTarget::ChangeKind kind)
-{
-    if (kind == Editor::EditChangeKind::UndoRedo && rig && rig == s_ShownRig)
-        RequestRebuild(s_ShownRoot.Get(), rig);
-}
-
-// Saves the rig to its file as one undo step named `label`. The step's start is the
-// file before the save, so a caller changes the rig in memory first, then calls this.
-void SaveRig(Animation::HumanoidRig& rig, const std::string& label)
-{
-    if (s_UndoService)
-    {
-        Editor::UndoRedoService::InteractiveEdit edit = s_UndoService->BeginInteractiveEdit(
-            "Humanoid Rig " + label, Editor::UndoRedoService::SnapshotTarget(&rig, &CaptureRigFile, &ApplyRigFile, &NotifyRigFile));
-        if (edit)
-        {
-            rig.SaveToPath(rig.GetPath());
-            edit.Commit();
-            return;
-        }
-    }
-    rig.SaveToPath(rig.GetPath());
+    (void)rig.Reload();
+    if (&rig == s_ShownRig)
+        RequestRebuild(s_ShownRoot.Get(), &rig);
+    return false;
 }
 
 // Find an existing canonical mapping or append a new one. Returns a
@@ -237,15 +253,21 @@ void BuildBoneSlotRow(UIElement* host,
         {
             if (!rig)
                 return;
-            auto& m = GetOrAddMappingFor(*rig, canonical);
-            if (m.SourceBoneName == newValue)
+            // The field also reports a text that was typed and taken back. That is no edit, and it adds no mapping.
+            const auto& mappings = rig->BoneMap();
+            const auto mapped = std::ranges::find(mappings, canonical, &Animation::HumanoidBoneMapping::Canonical);
+            if (mapped == mappings.end() ? newValue.empty() : mapped->SourceBoneName == newValue)
                 return;
-            m.SourceBoneName = newValue;
-            // A typed name addresses the first bone of that name; the
-            // RetargetSession resolver repopulates the cached index on next bind.
-            m.SourceBoneOccurrence = 0;
-            m.CachedSourceIndex = ~0u;
-            SaveRig(*rig, "Source Bone");
+            EditRig(*rig, "Source Bone", [canonical, &newValue](Animation::HumanoidRig& edited)
+            {
+                auto& m = GetOrAddMappingFor(edited, canonical);
+                m.SourceBoneName = newValue;
+                // A typed name addresses the first bone of that name; the
+                // RetargetSession resolver repopulates the cached index on next bind.
+                m.SourceBoneOccurrence = 0;
+                m.CachedSourceIndex = ~0u;
+                return true;
+            });
         });
     row->AddChild(std::move(field));
 
@@ -267,8 +289,11 @@ void BuildBoneSlotRow(UIElement* host,
         occurrence->SetOnValueChanged(
             [rig, canonical](const int& value)
             {
-                if (Animation::SetSourceBoneOccurrence(*rig, canonical, static_cast<uint32_t>(std::max(value, 0))))
-                    SaveRig(*rig, "Bone #");
+                EditRig(*rig, "Bone #", [canonical, value](Animation::HumanoidRig& edited)
+                {
+                    return Animation::SetSourceBoneOccurrence(edited, canonical,
+                                                              static_cast<uint32_t>(std::max(value, 0)));
+                });
             });
         row->AddChild(std::move(occurrence));
     }
@@ -281,16 +306,19 @@ void BuildBoneSlotRow(UIElement* host,
         {
             if (!rig)
                 return;
-            for (auto& m : rig->BoneMapMutable())
+            EditRig(*rig, "Clear Source Bone", [canonical](Animation::HumanoidRig& edited)
             {
-                if (m.Canonical == canonical)
+                for (auto& m : edited.BoneMapMutable())
                 {
-                    m.SourceBoneName.clear();
-                    m.CachedSourceIndex = ~0u;
-                    break;
+                    if (m.Canonical == canonical && !m.SourceBoneName.empty())
+                    {
+                        m.SourceBoneName.clear();
+                        m.CachedSourceIndex = ~0u;
+                        return true;
+                    }
                 }
-            }
-            SaveRig(*rig, "Clear Source Bone");
+                return false;
+            });
             // Walk up to the inspector root to request rebuild.
             UIElement* cur = host;
             while (cur && !cur->HasClass("humanoid-rig-inspector"))
@@ -343,6 +371,150 @@ void BuildBodyDiagramSection(UIElement* root, Animation::HumanoidRig* rig)
     root->AddChild(std::move(host));
 }
 
+// The clip's source model as the bake finds it, by GUID or by path.
+struct ClipModel
+{
+    // Whose bone indices the clip's tracks use. Null when the clip names no model or its model gives none: the bake
+    // then takes the first track of each bone name.
+    const Animation::SkeletonData* Skeleton = nullptr;
+    // Loading: nothing is baked yet, since a bake by names could take another bone's track of the same name.
+    // NotInProject, LoadFailed: the bake goes by track names, and its line says why.
+    enum class State { Usable, Loading, NotInProject, LoadFailed } Is = State::Usable;
+    // The named model for the line: its path, else its GUID.
+    std::string Name;
+};
+
+ClipModel FindClipModel(const Animation::AnimationClip& clip)
+{
+    ClipModel found;
+    if (!clip.NamesSourceModel())
+        return found;
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    // A lookup through the resolver's const queries: the unknown-file mode has no effect.
+    const Scene::AssetManagerSceneResolver lookup(assets, assets.GetAssetRoot(),
+                                                  Scene::AssetManagerSceneResolver::UnknownFile::AssignGuid);
+    const AssetReference modelRef = ResolveClipSourceModel(lookup, clip);
+    found.Name = modelRef.path.empty() ? clip.GetSourceModel().guid.ToString() : modelRef.path;
+    if (modelRef.guid.IsNull())
+    {
+        found.Is = ClipModel::State::NotInProject;
+        return found;
+    }
+    // Never waits: a load in flight answers "loading"; a model whose load failed answers at once with no asset.
+    AssetFuture future = assets.LoadAssetAsync(modelRef.guid, AssetLoadPriority::High);
+    const bool ready = !future.Valid() || future.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+    const SharedPtr<Asset> asset = ready && future.Valid() ? future.get() : nullptr;
+    if (!ready || (asset && asset->IsLoading()))
+        found.Is = ClipModel::State::Loading;
+    else if (!asset)
+        found.Is = ClipModel::State::LoadFailed;
+    const auto* model = dynamic_cast<const ModelAsset*>(asset.get());
+    if (model && model->GetSkeletonId() != 0)
+        found.Skeleton = Engine::Renderer::SkeletonStore::Instance().Get(model->GetSkeletonId());
+    return found;
+}
+
+// Bakes the rig's retarget pose from the chosen clip at the chosen time, as one undo step. Returns the text the
+// user reads: how many bones changed, or why none did.
+std::string BakeRetargetPoseFromChosenClip(Animation::HumanoidRig& rig)
+{
+    bool modelLoading = false;
+    const uint32 clipIndex = Engine::Renderer::ResolvePlaybackClipIndex(
+        s_ClipFrameBake.Clip, GUID{}, GUID{}, EngineCore::GetInstance().GetAssetManager(), &modelLoading);
+    const SharedPtr<Animation::AnimationClip> clip =
+        clipIndex != 0 ? Engine::Renderer::ClipStore::Instance().Get(clipIndex) : nullptr;
+    if (!clip && modelLoading)
+        return "Nothing baked yet: the model that holds the clip is loading. Bake again in a moment.";
+    if (!clip)
+        return "Nothing baked: the clip did not load. Choose the clip again.";
+
+    // A time past the clip's end is its last frame; the field shows the time that was baked.
+    s_ClipFrameBake.TimeSeconds = std::min(s_ClipFrameBake.TimeSeconds, clip->GetDuration());
+    const ClipModel model = FindClipModel(*clip);
+    if (model.Is == ClipModel::State::Loading)
+        return "Nothing baked yet: the clip's model is loading. Bake again in a moment.";
+    const Animation::SkeletonData noSkeleton{};
+    std::optional<int> bones; // empty while the edit was refused before the bake
+    const bool isSaved = EditRig(rig, "Bake Retarget Pose", [&](Animation::HumanoidRig& edited)
+    {
+        bones = Animation::BakeRetargetPoseFromClipFrame(
+            edited, *clip, model.Skeleton ? *model.Skeleton : noSkeleton, s_ClipFrameBake.TimeSeconds);
+        return *bones != 0;
+    });
+    if (!isSaved && bones != 0)
+        return "Nothing baked: the rig file could not be saved, so the bake is not saved. The Log says why and "
+               "what to do.";
+    const int baked = bones.value_or(0);
+    std::ostringstream text;
+    if (baked == 0)
+    {
+        text << "Nothing baked: no rotation track of this clip has the name of a source bone of this rig. Choose a "
+                "clip made for the rig's skeleton.";
+    }
+    else
+    {
+        text << "Baked " << baked << (baked == 1 ? " bone" : " bones") << " from the clip at "
+             << s_ClipFrameBake.TimeSeconds << " s.";
+    }
+    if (model.Is == ClipModel::State::NotInProject || model.Is == ClipModel::State::LoadFailed)
+    {
+        const bool notInProject = model.Is == ClipModel::State::NotInProject;
+        text << " The clip's model '" << model.Name
+             << (notInProject ? "' is not in the project" : "' could not be loaded");
+        if (baked == 0)
+            text << " either.";
+        else
+            text << ": where the clip has two tracks of one bone name, the bake took the first."
+                 << (notInProject ? " Add the model to the project and bake again." : "");
+    }
+    return text.str();
+}
+
+// The clip, the time in seconds and the Bake button, with the result of the last bake below them.
+void BuildBakeFromClipFrameRow(UIElement* root, Animation::HumanoidRig* rig)
+{
+    auto row = std::make_unique<UIElement>();
+    row->AddClass("humanoid-rig-retargetpose-row");
+
+    auto bake = std::make_unique<Button>();
+    Button* bakeButton = bake.get();
+    bake->AddClass("humanoid-rig-retargetpose-bake");
+    bake->SetText("Bake from clip frame");
+    bake->SetEnabled(!s_ClipFrameBake.Clip.IsNull());
+    bake->RegisterEventHandler(kEventButtonClick, [rig, root](UIEvent&)
+        {
+            if (!rig || s_ClipFrameBake.Clip.IsNull())
+                return;
+            s_ClipFrameBake.Result = BakeRetargetPoseFromChosenClip(*rig);
+            RequestRebuild(root, rig);
+        });
+
+    auto clipField = std::make_unique<AssetField>();
+    clipField->AddClass("humanoid-rig-retargetpose-bake-clip");
+    clipField->SetAcceptedTypes({AssetType::Animation});
+    clipField->SetAssetRegistry(&EngineCore::GetInstance().GetAssetManager().GetRegistry());
+    clipField->SetValue(s_ClipFrameBake.Clip);
+    clipField->SetTooltip("The clip to bake the retarget pose from");
+    clipField->SetOnValueChanged([bakeButton](const GUID& clip)
+        {
+            s_ClipFrameBake.Clip = clip;
+            bakeButton->SetEnabled(!clip.IsNull());
+        });
+    row->AddChild(std::move(clipField));
+
+    auto time = std::make_unique<FloatField>();
+    time->AddClass("humanoid-rig-retargetpose-bake-time");
+    time->SetValue(s_ClipFrameBake.TimeSeconds);
+    time->SetTooltip("The time in the clip to bake, in seconds");
+    time->SetOnValueChanged([](const float& seconds) { s_ClipFrameBake.TimeSeconds = std::max(0.0f, seconds); });
+    row->AddChild(std::move(time));
+
+    row->AddChild(std::move(bake));
+    root->AddChild(std::move(row));
+    if (!s_ClipFrameBake.Result.empty())
+        AddTextBlock(root, s_ClipFrameBake.Result, "inspector-text")->AddClass("humanoid-rig-retargetpose-bake-result");
+}
+
 void BuildRetargetPoseButtonsSection(UIElement* root, Animation::HumanoidRig* rig)
 {
     AddTextBlock(root, "Retarget pose authoring:", "inspector-section-subheader");
@@ -365,35 +537,19 @@ void BuildRetargetPoseButtonsSection(UIElement* root, Animation::HumanoidRig* ri
                 // fallback we leave the rig untouched but stamp identity on
                 // any bone whose source name is empty (consistent with the
                 // matcher's "no source" behavior). See plan §4 Phase 7b.
-                auto& bm = rig->BoneMapMutable();
-                for (auto& m : bm)
+                EditRig(*rig, "Capture Retarget Pose", [](Animation::HumanoidRig& edited)
                 {
-                    if (m.SourceBoneName.empty())
+                    for (auto& m : edited.BoneMapMutable())
                     {
-                        m.RetargetPoseRotation = Mathematics::Quaternion::Identity();
-                        m.HandTurnSource = Animation::HandTurn::AsWritten;
+                        if (m.SourceBoneName.empty())
+                        {
+                            m.RetargetPoseRotation = Mathematics::Quaternion::Identity();
+                            m.HandTurnSource = Animation::HandTurn::AsWritten;
+                        }
                     }
-                }
-                SaveRig(*rig, "Capture Retarget Pose");
+                    return true;
+                });
                 RequestRebuild(root, rig);
-            });
-        row->AddChild(std::move(btn));
-    }
-    {
-        auto btn = std::make_unique<Button>();
-        btn->AddClass("humanoid-rig-retargetpose-bake");
-        btn->SetText("Bake from clip frame...");
-        btn->RegisterEventHandler(kEventButtonClick, [rig](UIEvent&)
-            {
-                if (!rig)
-                    return;
-                // Phase 7c hook point: the actual clip + frame picker modal
-                // ships alongside the embedded preview viewport. The
-                // BakeRetargetPoseFromClipFrame helper is in place and
-                // tested; this inspector entry just opens the modal. For
-                // now, the click is a no-op so the button is visible
-                // (and tested via the helper directly, not the click path).
-                SaveRig(*rig, "Bake Retarget Pose");
             });
         row->AddChild(std::move(btn));
     }
@@ -405,14 +561,18 @@ void BuildRetargetPoseButtonsSection(UIElement* root, Animation::HumanoidRig* ri
             {
                 if (!rig)
                     return;
-                Animation::ForceRetargetPoseToIdentity(*rig);
-                SaveRig(*rig, "Set Retarget Pose to Bind Pose");
+                EditRig(*rig, "Set Retarget Pose to Bind Pose", [](Animation::HumanoidRig& edited)
+                {
+                    Animation::ForceRetargetPoseToIdentity(edited);
+                    return true;
+                });
                 RequestRebuild(root, rig);
             });
         row->AddChild(std::move(btn));
     }
 
     root->AddChild(std::move(row));
+    BuildBakeFromClipFrameRow(root, rig);
 }
 
 void BuildBodyProportionsSection(UIElement* root, Animation::HumanoidRig* rig)
@@ -421,7 +581,7 @@ void BuildBodyProportionsSection(UIElement* root, Animation::HumanoidRig* rig)
     auto host = std::make_unique<UIElement>();
     host->AddClass("humanoid-rig-proportions");
 
-    auto addFloat = [&](const char* label, float* outRef, const char* cls)
+    auto addFloat = [&](const char* label, float Animation::BodyProportions::*value, const char* cls)
     {
         auto row = std::make_unique<UIElement>();
         row->AddClass("humanoid-rig-proportions-row");
@@ -431,28 +591,29 @@ void BuildBodyProportionsSection(UIElement* root, Animation::HumanoidRig* rig)
 
         auto field = std::make_unique<FloatField>();
         field->AddClass(cls);
-        field->SetValue(*outRef);
+        field->SetValue(rig->ProportionsMutable().*value);
         field->SetOnValueChanged(
-            [rig, outRef, label](const float& v)
+            [rig, value, label](const float& v)
             {
-                if (!rig)
+                if (!rig || rig->ProportionsMutable().*value == v)
                     return;
-                if (*outRef == v)
-                    return;
-                *outRef = v;
-                SaveRig(*rig, label);
+                EditRig(*rig, label, [value, v](Animation::HumanoidRig& edited)
+                {
+                    edited.ProportionsMutable().*value = v;
+                    return true;
+                });
             });
         row->AddChild(std::move(field));
         host->AddChild(std::move(row));
     };
 
-    addFloat("HipHeight", &rig->ProportionsMutable().HipHeight,
+    addFloat("HipHeight", &Animation::BodyProportions::HipHeight,
              "humanoid-rig-prop-hip");
-    addFloat("ShoulderWidth", &rig->ProportionsMutable().ShoulderWidth,
+    addFloat("ShoulderWidth", &Animation::BodyProportions::ShoulderWidth,
              "humanoid-rig-prop-shoulder");
-    addFloat("LegLength", &rig->ProportionsMutable().LegLength,
+    addFloat("LegLength", &Animation::BodyProportions::LegLength,
              "humanoid-rig-prop-leg");
-    addFloat("ArmLength", &rig->ProportionsMutable().ArmLength,
+    addFloat("ArmLength", &Animation::BodyProportions::ArmLength,
              "humanoid-rig-prop-arm");
 
     root->AddChild(std::move(host));
@@ -494,11 +655,13 @@ void BuildAttachmentsSection(UIElement* root, Animation::HumanoidRig* rig)
                         return;
                     if (i >= rig->Attachments().size())
                         return;
-                    auto& mut = rig->AttachmentsMutable();
-                    if (mut[i].Name == newName)
+                    if (rig->Attachments()[i].Name == newName)
                         return;
-                    mut[i].Name = newName;
-                    SaveRig(*rig, "Attachment Name");
+                    EditRig(*rig, "Attachment Name", [i, &newName](Animation::HumanoidRig& edited)
+                    {
+                        edited.AttachmentsMutable()[i].Name = newName;
+                        return true;
+                    });
                 });
             row->AddChild(std::move(nameField));
 
@@ -520,12 +683,14 @@ void BuildAttachmentsSection(UIElement* root, Animation::HumanoidRig* rig)
                         return;
                     if (i >= rig->Attachments().size())
                         return;
-                    auto& mut = rig->AttachmentsMutable();
-                    Animation::HumanBone parsed = Animation::HumanBoneFromString(selectedLabel);
-                    if (mut[i].ParentBone == parsed)
+                    const Animation::HumanBone parsed = Animation::HumanBoneFromString(selectedLabel);
+                    if (rig->Attachments()[i].ParentBone == parsed)
                         return;
-                    mut[i].ParentBone = parsed;
-                    SaveRig(*rig, "Attachment Parent");
+                    EditRig(*rig, "Attachment Parent", [i, parsed](Animation::HumanoidRig& edited)
+                    {
+                        edited.AttachmentsMutable()[i].ParentBone = parsed;
+                        return true;
+                    });
                 });
             row->AddChild(std::move(dd));
 
@@ -542,12 +707,14 @@ void BuildAttachmentsSection(UIElement* root, Animation::HumanoidRig* rig)
                         return;
                     if (i >= rig->Attachments().size())
                         return;
-                    auto& mut = rig->AttachmentsMutable();
-                    auto parsed = Animation::AttachmentPassthroughModeFromString(selectedLabel);
-                    if (mut[i].Mode == parsed)
+                    const auto parsed = Animation::AttachmentPassthroughModeFromString(selectedLabel);
+                    if (rig->Attachments()[i].Mode == parsed)
                         return;
-                    mut[i].Mode = parsed;
-                    SaveRig(*rig, "Attachment Mode");
+                    EditRig(*rig, "Attachment Mode", [i, parsed](Animation::HumanoidRig& edited)
+                    {
+                        edited.AttachmentsMutable()[i].Mode = parsed;
+                        return true;
+                    });
                 });
             row->AddChild(std::move(modeDd));
 
@@ -559,10 +726,14 @@ void BuildAttachmentsSection(UIElement* root, Animation::HumanoidRig* rig)
                 {
                     if (!rig)
                         return;
-                    auto& mut = rig->AttachmentsMutable();
-                    if (i < mut.size())
+                    EditRig(*rig, "Remove Attachment", [i](Animation::HumanoidRig& edited)
+                    {
+                        auto& mut = edited.AttachmentsMutable();
+                        if (i >= mut.size())
+                            return false;
                         mut.erase(mut.begin() + static_cast<std::ptrdiff_t>(i));
-                    SaveRig(*rig, "Remove Attachment");
+                        return true;
+                    });
                     RequestRebuild(root, rig);
                 });
             row->AddChild(std::move(removeBtn));
@@ -578,12 +749,15 @@ void BuildAttachmentsSection(UIElement* root, Animation::HumanoidRig* rig)
         {
             if (!rig)
                 return;
-            Animation::AttachmentBone fresh;
-            fresh.Name = "NewAttachment";
-            fresh.ParentBone = Animation::HumanBone::Chest;
-            fresh.Mode = Animation::AttachmentPassthroughMode::CopyLocal;
-            rig->AttachmentsMutable().push_back(fresh);
-            SaveRig(*rig, "Add Attachment");
+            EditRig(*rig, "Add Attachment", [](Animation::HumanoidRig& edited)
+            {
+                Animation::AttachmentBone fresh;
+                fresh.Name = "NewAttachment";
+                fresh.ParentBone = Animation::HumanBone::Chest;
+                fresh.Mode = Animation::AttachmentPassthroughMode::CopyLocal;
+                edited.AttachmentsMutable().push_back(fresh);
+                return true;
+            });
             RequestRebuild(root, rig);
         });
     host->AddChild(std::move(addBtn));
@@ -618,7 +792,7 @@ void BuildHumanoidRigInspector(UIElement* root, Animation::HumanoidRig* rig)
         return;
 
     root->AddClass("humanoid-rig-inspector");
-    AddTextBlock(root, rig->GetPath().string(), "inspector-asset-path");
+    InspectorUI::AddAssetPathRow(root, rig->GetPath());
     AddTextBlock(root, "Type: HumanoidRig", "inspector-asset-type-line");
 
     {
@@ -660,6 +834,8 @@ void RegisterHumanoidRigInspector()
             if (!rig)
                 return;
 
+            if (rig != s_ShownRig)
+                s_ClipFrameBake = {};
             s_UndoService = ctx.Undo;
             s_ShownRoot = UIElement::MakeWeakRef(ctx.Parent);
             s_ShownRig = rig;

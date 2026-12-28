@@ -169,10 +169,10 @@ void HoldWorker(JobSystem::WorkStealingThreadPool& pool, std::atomic<bool>& rele
         std::this_thread::yield();
 }
 
-// The GPU bytes of the maps of `upload`, map 3 counted when the upload holds one.
+// The GPU bytes of the maps of `upload`.
 uint64 UploadMapBytes(const FarFormUpload& upload)
 {
-    return Engine::Renderer::FarFormMapBytes(upload.Layout, !upload.Maps.Map3.empty());
+    return Engine::Renderer::FarFormMapBytes(upload.Maps);
 }
 
 // The pool runs each read inline, inside Submit, so one Update starts a read and takes its result.
@@ -231,6 +231,10 @@ TEST(FarFormUploadRuleTest, TheShownSizeIsTheSmallerOfTheMatchAndTheBudgetSize)
     EXPECT_EQ(Engine::Renderer::FarFormUploadFrameSize(kBakedFrameSize, 300.0f), 128u);
     EXPECT_EQ(Engine::Renderer::FarFormUploadFrameSize(kBakedFrameSize, 3.0f), 32u);
     EXPECT_EQ(Engine::Renderer::FarFormUploadFrameSize(kBakedFrameSize, 0.0f), 0u);
+    // Map 0 is one level finer than the other maps, and never finer than the bake.
+    EXPECT_EQ(Engine::Renderer::FarFormMap0FrameSize(256u, 64u), 128u);
+    EXPECT_EQ(Engine::Renderer::FarFormMap0FrameSize(128u, 128u), 128u);
+    EXPECT_EQ(Engine::Renderer::FarFormMap0FrameSize(128u, 32u), 64u);
 }
 
 TEST_F(FarFormTableTest, ANamedFarFormIsResidentWithExactlyTheLevelsItsSwitchCanShow)
@@ -240,17 +244,40 @@ TEST_F(FarFormTableTest, ANamedFarFormIsResidentWithExactlyTheLevelsItsSwitchCan
     EXPECT_EQ(upload.Identity, IdentityOf(kBarkAndLeaves));
     EXPECT_EQ(upload.Layout.FrameSize, 64u);
     EXPECT_EQ(upload.Layout.MipCount, FarFormMipCount(64u));
-    ASSERT_EQ(upload.Maps.Map0.size(), FarFormMipCount(64u));
     ASSERT_EQ(upload.Maps.Map1.size(), FarFormMipCount(64u));
-    // The top level of the upload is the second level of the bake, and every finer level stays in the file.
-    EXPECT_EQ(upload.Maps.Map0.front().size(), (2u * 64u) * (2u * 64u));
-    EXPECT_EQ(upload.Maps.Map0.front().front(), 1u);
+    // The top level of maps 1 to 3 is the second level of the bake, and every finer level stays in the file.
+    EXPECT_EQ(upload.Maps.Map1.front().size(), (2u * 64u) * (2u * 64u));
+    EXPECT_EQ(upload.Maps.Map1.front().front(), 101u);
     EXPECT_EQ(upload.Maps.Map1.back().front(), 100u + FarFormMipCount(kBakedFrameSize) - 1u);
 
     EXPECT_EQ(ResidentMapBytes(), UploadMapBytes(upload));
     EXPECT_TRUE(m_Table.TakeReleases().empty());
     m_Table.Update(kProjectBudget, kDefaultMatch);
     EXPECT_TRUE(m_Table.TakeUploads().empty()) << "a resident far form read its file again";
+}
+
+// A drawn far pixel reads map 0 two levels finer than its footprint, so the upload keeps map 0 one level finer than maps
+// 1 to 3, at most the baked level. At the project's budget map 0 keeps the 128-texel level of the bake and maps 1 to 3
+// start at its 64-texel level; at the High tier's budget every map keeps the baked levels.
+TEST_F(FarFormTableTest, MapZeroKeepsOneLevelFinerThanTheOtherMapsUpToTheBakedLevel)
+{
+    const FarFormUpload upload = MakeResident();
+    ASSERT_EQ(upload.Maps.Map0.size(), FarFormMipCount(kBakedFrameSize));
+    EXPECT_EQ(upload.Maps.Map0.front().size(), (2u * kBakedFrameSize) * (2u * kBakedFrameSize));
+    EXPECT_EQ(upload.Maps.Map0.front().front(), 0u);
+    for (const Vector<Vector<uint8>>* map : {&upload.Maps.Map1, &upload.Maps.Map2, &upload.Maps.Map3})
+        ASSERT_EQ(map->size(), FarFormMipCount(64u));
+    EXPECT_EQ(upload.Maps.Map2.front().front(), 201u);
+    EXPECT_EQ(upload.Maps.Map3.front().front(), 51u);
+
+    m_Table.Update(0.25f, kDefaultMatch);
+    const Vector<FarFormUpload> high = m_Table.TakeUploads();
+    ASSERT_EQ(high.size(), 1u) << "the High tier's budget kept the levels of the project's budget";
+    const FarFormMaps& maps = high.front().Maps;
+    for (const Vector<Vector<uint8>>* map : {&maps.Map0, &maps.Map1, &maps.Map2, &maps.Map3})
+        ASSERT_EQ(map->size(), FarFormMipCount(kBakedFrameSize));
+    EXPECT_EQ(maps.Map0.front().front(), 0u);
+    EXPECT_EQ(maps.Map1.front().front(), 100u);
 }
 
 TEST_F(FarFormTableTest, AFarFormThatNoWorldNamesLeavesAndReleasesItsLevels)

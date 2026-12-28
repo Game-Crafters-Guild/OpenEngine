@@ -24,6 +24,9 @@ namespace GameEngine.ECS.Internal
         private delegate int CachedQueryDestroy_Delegate(ulong query);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int CachedQueryIncludeDisabled_Delegate(ulong query);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int CachedQueryReset_Delegate(ulong query, out uint archetypeCount);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -99,6 +102,7 @@ namespace GameEngine.ECS.Internal
         private static SetEntityEnabled_Delegate? s_setEntityEnabled;
         private static SpawnPrefab_Delegate? s_spawnPrefab;
         private static DespawnPrefab_Delegate? s_despawnPrefab;
+        private static CachedQueryIncludeDisabled_Delegate? s_cachedQueryIncludeDisabled;
         private static CachedQueryGetComponentSlice_Delegate? s_cachedQueryGetComponentSlice;
         private static CachedQueryGetChunkDataV2_Delegate? s_cachedQueryGetChunkDataV2;
         private static CachedQueryGetChunkDataReadOnly_Delegate? s_cachedQueryGetChunkDataReadOnly;
@@ -143,6 +147,8 @@ namespace GameEngine.ECS.Internal
                     ? Marshal.GetDelegateForFunctionPointer<SpawnPrefab_Delegate>(iface.SpawnPrefab) : null;
                 s_despawnPrefab = iface.DespawnPrefab != 0
                     ? Marshal.GetDelegateForFunctionPointer<DespawnPrefab_Delegate>(iface.DespawnPrefab) : null;
+                s_cachedQueryIncludeDisabled = iface.CachedQueryIncludeDisabled != 0
+                    ? Marshal.GetDelegateForFunctionPointer<CachedQueryIncludeDisabled_Delegate>(iface.CachedQueryIncludeDisabled) : null;
                 s_cachedQueryGetComponentSlice = iface.CachedQueryGetComponentSlice != 0
                     ? Marshal.GetDelegateForFunctionPointer<CachedQueryGetComponentSlice_Delegate>(iface.CachedQueryGetComponentSlice) : null;
                 s_cachedQueryGetChunkDataV2 = iface.CachedQueryGetChunkDataV2 != 0
@@ -192,6 +198,20 @@ namespace GameEngine.ECS.Internal
             int rc = s_cachedQueryDestroy(queryHandle);
             if (rc != 0)
                 throw new InvalidOperationException($"CachedQueryDestroy failed rc={rc}");
+        }
+
+        /// <summary>
+        /// Makes a cached query visit the entities and the components that are switched off too, from its next reset.
+        /// </summary>
+        public static void IncludeDisabled(ulong queryHandle)
+        {
+            EnsureLoaded();
+            if (s_cachedQueryIncludeDisabled == null)
+                throw new MissingMethodException("ECS ABI CachedQueryIncludeDisabled not available");
+
+            int rc = s_cachedQueryIncludeDisabled(queryHandle);
+            if (rc != 0)
+                throw new InvalidOperationException($"CachedQueryIncludeDisabled failed rc={rc}");
         }
 
         /// <summary>
@@ -323,8 +343,19 @@ namespace GameEngine.ECS.Internal
 
             int rc = s_hasComponent(worldHandle, entity.Bits, componentTypeId, out int has);
             if (rc != 0)
-                throw new InvalidOperationException($"HasComponent failed rc={rc}");
+                throw EntityCallFailed("HasComponent", worldHandle, entity, rc);
             return has != 0;
+        }
+
+        // The error of a call on one entity that the engine refused. InvalidArg is its answer for an entity that is
+        // not alive.
+        private static InvalidOperationException EntityCallFailed(string call, ulong worldHandle, Entity entity, int rc)
+        {
+            if (worldHandle == 0 || rc != (int)NativeResult.InvalidArg)
+                return new InvalidOperationException($"{call} failed rc={rc}");
+            return new InvalidOperationException(entity.IsValid
+                ? $"Entity {entity} was destroyed. Ask IsEntityValid before the call."
+                : "The entity is Entity.None. Pick an entity in the field, or set it in code.");
         }
 
         /// <summary>
@@ -428,7 +459,7 @@ namespace GameEngine.ECS.Internal
 
             int rc = s_setEntityEnabled(worldHandle, entity.Bits, enabled ? 1 : 0);
             if (rc != 0)
-                throw new InvalidOperationException($"SetEntityEnabled failed rc={rc}");
+                throw EntityCallFailed("SetEntityEnabled", worldHandle, entity, rc);
         }
 
         /// <summary>

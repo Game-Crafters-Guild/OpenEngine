@@ -1,6 +1,8 @@
 #include "Rendering/Core/RenderGraph/RGGraph.h"
 
+#include "Rendering/Core/RenderGraph/RGCompiledPlan.h"
 #include "Rendering/Core/RenderGraph/RGScratch.h"
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
 #include <cassert>
@@ -9,8 +11,55 @@
 namespace GameEngine::Rendering::RenderGraph
 {
 
+namespace
+{
+// The declaration call that a declaration key term comes from, so that equal values of two calls
+// mix apart.
+enum class DeclarationCall : uint64_t
+{
+    CreateResource = 1,
+    MarkExternal,
+    MarkImported,
+    SetExportLayout,
+    AddPass,
+    Access,
+    PreventCulling,
+    RequestAsyncCompute,
+    DiscardPassDeclarations,
+    AddOrderingEdge
+};
+
+uint64_t Pack(uint32_t high, uint32_t low)
+{
+    return (static_cast<uint64_t>(high) << 32) | low;
+}
+
+// The call in the top byte of a 32-bit word whose low 24 bits hold small values.
+uint32_t Tag(DeclarationCall call)
+{
+    return static_cast<uint32_t>(call) << 24;
+}
+
+// Mixes one 64-bit term into the declaration key, in call order.
+void Mix(uint64_t& key, uint64_t value)
+{
+    key = Hashing::HashCombine(key, Hashing::SplitMix64(value));
+}
+
+void MixAccess(uint64_t& key, const RGAccessRecord& access)
+{
+    Mix(key, Pack(access.Pass, access.Resource));
+    Mix(key, Pack(Tag(DeclarationCall::Access) | static_cast<uint32_t>(access.Access) << 8 |
+                      static_cast<uint32_t>(access.WritesEveryPixel),
+                  access.Range.BaseMip));
+    Mix(key, Pack(access.Range.MipCount, access.Range.BaseLayer));
+    Mix(key, access.Range.LayerCount);
+}
+} // namespace
+
 RGGraph::RGGraph()
-    : m_Arena("RenderGraph.Frame")
+    : m_Plans(kKeptPlanCount)
+    , m_Arena("RenderGraph.Frame")
 {
     m_Resources.reserve(256);
     m_ResourceExternal.reserve(256);
@@ -19,8 +68,18 @@ RGGraph::RGGraph()
     m_ResourceNeeded.reserve(256);
 }
 
+RGGraph::~RGGraph() = default;
+
 void RGGraph::BeginFrame()
 {
+    m_DeclarationKey = 0;
+    m_MatchedPlan = kInvalidId;
+    m_SubmissionsPlanned = false;
+    m_FinalLayouts.clear();
+    m_SuccessorOffsets.clear();
+    m_Successors.clear();
+    m_SubmissionWaits.clear();
+    m_PlannedAccesses.clear();
     m_Resources.clear();
     m_ResourceExternal.clear();
     m_ResourceImported.clear();
@@ -107,6 +166,15 @@ RGResourceId RGGraph::CreateResource(const RGResourceDesc& desc)
     m_ResourceInitLayout.push_back(RGImageLayout::Undefined);
     m_ResourceExportLayout.push_back(RGImageLayout::Undefined);
     m_ResourceCrossFramePhysical.push_back(0);
+    const uint32_t flags = static_cast<uint32_t>(desc.UsageNotStated) |
+                           static_cast<uint32_t>(desc.SampledInGeneralLayout) << 1 |
+                           static_cast<uint32_t>(desc.OrderingProxy) << 2;
+    Mix(m_DeclarationKey, Pack(Tag(DeclarationCall::CreateResource) | static_cast<uint32_t>(desc.Kind) << 8 | flags,
+                               desc.Format));
+    Mix(m_DeclarationKey, desc.SizeBytes);
+    Mix(m_DeclarationKey, Pack(desc.Width, desc.Height));
+    Mix(m_DeclarationKey, Pack(desc.MipLevels, desc.ArrayLayers));
+    Mix(m_DeclarationKey, Pack(desc.SampleCount, desc.Usage));
     return id;
 }
 
@@ -117,17 +185,20 @@ void RGGraph::SetExportLayout(RGResourceId id, RGImageLayout layout)
     assert((layout == RGImageLayout::ShaderReadOnly || layout == RGImageLayout::General) &&
            "SetExportLayout: unsupported consumer contract");
     m_ResourceExportLayout[id] = layout;
+    Mix(m_DeclarationKey, Pack(Tag(DeclarationCall::SetExportLayout) | static_cast<uint32_t>(layout), id));
 }
 
 void RGGraph::MarkExternal(RGResourceId id)
 {
     assert(id < m_Resources.size() && "MarkExternal: unknown resource");
     m_ResourceExternal[id] = 1;
+    Mix(m_DeclarationKey, Pack(Tag(DeclarationCall::MarkExternal), id));
 }
 
 void RGGraph::MarkImported(RGResourceId id, RGImageLayout initialLayout)
 {
     assert(id < m_Resources.size() && "MarkImported: unknown resource");
+    Mix(m_DeclarationKey, Pack(Tag(DeclarationCall::MarkImported) | static_cast<uint32_t>(initialLayout), id));
     m_ResourceImported[id] = 1;
     m_ResourceInitLayout[id] = initialLayout;
     m_ResourceExternal[id] = 1; // imported resources are sinks/sources -> not culled
@@ -136,7 +207,6 @@ void RGGraph::MarkImported(RGResourceId id, RGImageLayout initialLayout)
 void RGGraph::SetCrossFramePhysical(RGResourceId id, uint64_t physical)
 {
     assert(id < m_Resources.size() && "SetCrossFramePhysical: unknown resource");
-    assert(m_ResourceImported[id] != 0 && "SetCrossFramePhysical: imported resources only");
     m_ResourceCrossFramePhysical[id] = physical;
 }
 
@@ -147,6 +217,8 @@ RGPassId RGGraph::AddPass(const RGPassDesc& desc)
     rec.Desc = desc;
     rec.Desc.Name = CopyName(desc.Name);
     m_Passes.push_back(rec);
+    Mix(m_DeclarationKey, Pack(Tag(DeclarationCall::AddPass) | static_cast<uint32_t>(desc.Queue), desc.ViewId));
+    Mix(m_DeclarationKey, static_cast<uint32_t>(desc.Phase));
     return id;
 }
 
@@ -156,6 +228,7 @@ void RGGraph::Read(RGPassId pass, RGResourceId resource, RGAccess access, RGRang
     assert(resource < m_Resources.size() && "Read: unknown resource");
     assert(!IsWrite(access) && "Read: access is a write kind");
     m_Accesses.push_back(RGAccessRecord{pass, resource, access, range});
+    MixAccess(m_DeclarationKey, m_Accesses.back());
     m_PassAccValid = false; // CSR index covers a snapshot; new accesses invalidate it
 }
 
@@ -165,6 +238,7 @@ void RGGraph::Write(RGPassId pass, RGResourceId resource, RGAccess access, RGRan
     assert(resource < m_Resources.size() && "Write: unknown resource");
     assert(IsWrite(access) && "Write: access is a read kind");
     m_Accesses.push_back(RGAccessRecord{pass, resource, access, range});
+    MixAccess(m_DeclarationKey, m_Accesses.back());
     m_PassAccValid = false; // CSR index covers a snapshot; new accesses invalidate it
 }
 
@@ -175,6 +249,7 @@ void RGGraph::WriteEveryPixel(RGPassId pass, RGResourceId resource)
     assert(m_Resources[resource].Kind == RGResourceKind::Texture && m_Resources[resource].MipLevels == 1 &&
            m_Resources[resource].ArrayLayers == 1 && "WriteEveryPixel: needs a one-mip, one-layer texture");
     m_Accesses.push_back(RGAccessRecord{pass, resource, RGAccess::ColorAttachment, RGRange::All(), true});
+    MixAccess(m_DeclarationKey, m_Accesses.back());
     m_PassAccValid = false; // CSR index covers a snapshot; new accesses invalidate it
 }
 
@@ -182,6 +257,16 @@ void RGGraph::PreventCulling(RGPassId pass)
 {
     assert(pass < m_Passes.size() && "PreventCulling: unknown pass");
     m_Passes[pass].PreventCull = true;
+    Mix(m_DeclarationKey, Pack(Tag(DeclarationCall::PreventCulling), pass));
+}
+
+void RGGraph::RequestAsyncCompute(RGPassId pass)
+{
+    assert(pass < m_Passes.size() && "RequestAsyncCompute: unknown pass");
+    assert(m_Passes[pass].Desc.Queue == RGQueue::Compute &&
+           "RequestAsyncCompute: only a compute pass can ask for the compute queue");
+    m_Passes[pass].RequestsAsyncCompute = true;
+    Mix(m_DeclarationKey, Pack(Tag(DeclarationCall::RequestAsyncCompute), pass));
 }
 
 void RGGraph::DiscardPassDeclarations(RGPassId pass)
@@ -190,6 +275,7 @@ void RGGraph::DiscardPassDeclarations(RGPassId pass)
     std::erase_if(m_Accesses, [pass](const RGAccessRecord& a) { return a.Pass == pass; });
     m_PassAccValid = false;
     m_Passes[pass].PreventCull = false;
+    Mix(m_DeclarationKey, Pack(Tag(DeclarationCall::DiscardPassDeclarations), pass));
 }
 
 void RGGraph::AddOrderingEdge(RGPassId before, RGPassId after)
@@ -197,10 +283,12 @@ void RGGraph::AddOrderingEdge(RGPassId before, RGPassId after)
     assert(before < m_Passes.size() && after < m_Passes.size() &&
            "AddOrderingEdge: unknown pass");
     m_OrderingEdges.emplace_back(before, after);
+    Mix(m_DeclarationKey, Pack(Tag(DeclarationCall::AddOrderingEdge) | before, after));
 }
 
 void RGGraph::Compile()
 {
+    m_SubmissionsPlanned = false;
     const size_t passCount = m_Passes.size();
     const size_t resCount = m_Resources.size();
 

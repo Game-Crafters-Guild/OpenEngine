@@ -1,5 +1,6 @@
 #include "Terrain/TerrainInView/TerrainGroundWatch.h"
 
+#include "Components/Spline/SplineComponent.h"
 #include "Components/Terrain/Terrain.h"
 #include "Components/Terrain/TerrainModifierVolume.h"
 #include "ECS/World.h"
@@ -74,6 +75,7 @@ bool TerrainGroundWatch::IsGroundChange(const EditorChangeNotifications::Compone
         return false;
     return event.componentType == ECS::GetComponentTypeId<Components::Terrain>() ||
            event.componentType == ECS::GetComponentTypeId<Components::TerrainModifierVolume>() ||
+           event.componentType == ECS::GetComponentTypeId<Components::SplineComponent>() ||
            TerrainECS::IsTerrainEffectComponent(event.componentType);
 }
 

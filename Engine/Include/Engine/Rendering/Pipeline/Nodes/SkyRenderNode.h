@@ -82,8 +82,8 @@ class SkyRenderNode final : public IRenderPipelineNode
                               uint64_t paramsOffset) const;
     // Declares the sky irradiance table's dispatch into a readback slot when the atmosphere changed.
     void DeclareSkyIrradianceTable(const PipelineDeclareContext& ctx, Rendering::SkyRenderer& renderer,
-                                   const Rendering::SkySettings& settings, Rendering::RenderGraph::RGTexture trans,
-                                   Rendering::RenderGraph::RGTexture multiscatter);
+                                   const Rendering::AtmosphereParametersGPU& scattering, uint64_t atmosphereDigest,
+                                   Rendering::RenderGraph::RGTexture trans, Rendering::RenderGraph::RGTexture multiscatter);
     // Declares the single-workgroup horizon ring mean compute pass when the backdrop changed.
     // cameraSkyViewDigest: the digest the camera sky-view LUT must hold for the pass to commit its key;
     // none for a backdrop that is not that LUT.

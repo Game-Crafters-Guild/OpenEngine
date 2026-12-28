@@ -44,7 +44,9 @@ layout(std140, set = 0, binding = GE_ENV_DATA_BINDING) uniform EnvDataUBO {
     // xyz = the sector of the box center (integers stored as float), w unused. One block serves every
     // view of the frame, so each view subtracts its own render origin (GE_LocalReflectionToView).
     vec4 localReflectionSector;
-    // xyz = the sky bake eye's unit up, +Y on a flat world: the cubes' ground lies under it. w unused.
+    // xyz = the sky bake eye's unit up, +Y on a flat world: the cubes' ground lies under it. w is 1 where an
+    // environment source has content, at any iblIntensity, else 0: a color that stands in for the environment
+    // shows only at 0.
     vec4 iblUp;
 #if defined(GE_SKY_LIGHT_BY_HEIGHT)
     // GE_SkyLightAt reads the sky light fields.

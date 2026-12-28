@@ -1,6 +1,6 @@
 ---
 title: ECS component hook ownership
-description: Persistent and scoped ownership of ECS add, set, and remove hooks, the removal-notification contract on entity destruction, and hook lifetime across native module reloads.
+description: Persistent and scoped ownership of ECS add, set, and remove hooks, what a hook can change, the removal-notification contract on entity destruction, and hook lifetime across native module reloads.
 sidebar:
   order: 10
 ---
@@ -48,6 +48,66 @@ invocation. Do not reset from inside a hook or from a World-owned object destruc
 called during `Clear()`. Reset detaches a callable. It does not invoke cleanup.
 Drain resources before detaching their cleanup hook. The supported concurrency
 exception is resetting an external scope while its World is being destroyed.
+
+## What a hook can change
+
+A hook runs while its world is locked. It can change the component that it gets, and it can change another world. A
+change of its own world at once is refused: the request throws `std::logic_error` before it takes the lock, and the
+message names the component of the hook and says what to do. The request does nothing. This holds also when the change
+comes from a hook of another world that the first hook changed.
+
+| Hook | An immediate change of its world | A deferred change of its world |
+| --- | --- | --- |
+| Add, Set | Throws. | Allowed while the queue of the thread has room. `ProcessCommands()` applies it, the call that runs now or the next one. |
+| Remove, when only the component is removed | Throws. | Allowed, as for Add and Set. |
+| Remove, when the entity is destroyed | Throws. | Allowed, as for Add and Set, for each other entity and for a new one. It is applied after the destruction. For the entity itself, a removal or a destroy does nothing and an add throws. |
+| Remove, when the world is cleared or destroyed | Throws. | Nothing is queued. An add to the entity of the hook throws, and so does a new entity. Each other request does nothing. |
+| Remove, when the editor deletes the entity | Throws. | Not made, with a warning in the log when the other entity is alive. An undo brings back only what was deleted. |
+| Capture | Throws. | Throws. |
+
+An immediate change is each structural request: create, add, remove or set a component, enable, destroy, set or remove a
+singleton, `Clear()`, `ProcessCommands()`, `DeserializeWorld()`, hook or lifecycle registration, and bulk mode. A
+deferred change is `World::AddComponent`, `World::RemoveComponent`, `World::DestroyEntity`, or a command buffer.
+
+For example, a character takes its health bar away. This hook works when the component is removed, and when the
+character is destroyed at once, through the queue or in a set. The Remove hooks of the health bar can queue more
+changes:
+
+```cpp title="Destroy the health bar with the character"
+void TakeHealthBarAway(HasHealthBar& link)
+{
+    s_World->DestroyEntity(link.Bar); // the world of the game, kept when the hook is registered
+}
+
+world.RegisterOnRemove<HasHealthBar>(&TakeHealthBarAway);
+```
+
+A Remove hook does not know whether the entity stays, and an add to an entity that is destroyed is an error in the log.
+So when the change adds a component to the same entity, make it in a system. Enable the lifecycle events of the
+component before systems run, and read `World::GetRemoved`. It gives each entity that lost the component in the last
+frame:
+
+```cpp title="Change the world after a removal"
+world.EnableLifecycleEvents<Shield>(); // once, when the world is set up
+
+for (EntityHandle entity : world.GetRemoved<Shield>()) // each frame, in a system
+{
+    if (world.IsValid(entity)) // a destroyed entity is in the list too
+        world.AddComponent(entity, Vulnerable{});
+}
+```
+
+A Capture hook runs when the engine copies a component, for example for an undo step or a copy of the entity. It
+changes only the copy that it gets. When the copy goes to another world, that world is locked too: a change of it from
+the hook does not return.
+
+Reads are not checked. A read that takes the world lock, such as `World::GetComponent`, does not return from a hook.
+Use the component that the hook gets.
+
+An exception that leaves a hook goes to the caller of the change, and the component stays on the entity. For a
+deferred change the caller is `ProcessCommands()`. When the exception leaves an Add hook, `World::GetAdded` does not
+list the component, and `World::GetStructuralChangeVersion` does not count it. Entity destruction is different: see the
+next section.
 
 ## Entity destruction and removal notifications
 
@@ -104,9 +164,10 @@ pointers afterwards because removed rows can move other entities.
 Hooks run on the destroying thread under the exclusive world lock. From inside a
 hook on that thread, destroying the current entity again through any entry point
 (or any entity while `Clear()` or destruction is running) is a harmless no-op.
-Every other same-world structural request (create, add/remove/set component,
+Every other immediate same-world request (create, add/remove/set component,
 destroy another entity, `Clear()`, `ProcessCommands()`, hook or lifecycle
 registration, bulk mode) throws `std::logic_error` before it would take the lock.
+[What a hook can change](#what-a-hook-can-change) has the deferred ones.
 The notification isolation then logs it and the owner's destruction still
 completes. Same-world reads are not guarded and are outside the contract. Other
 worlds may be mutated. A nested destruction scope restores the outer one when it
@@ -117,8 +178,10 @@ The scope lives in thread-local storage of the ECS copy inside Engine.dll, which
 every product binary reaches through the import library. `World` gains no
 member for it.
 
-Component-only removal (`RemoveComponent*`) keeps its existing behavior: a
-throwing hook propagates and the component stays.
+Component-only removal (`RemoveComponent*`) is different in three points. An
+exception that leaves the hook goes to the caller, and the component stays. The
+hook can queue a change of its own entity too. The entity stays, so an immediate
+request to destroy it is refused and is not a no-op.
 
 This guarantees ECS finalization, not the cleanup a hook owns: a hook that
 throws has abandoned whatever it had not yet released, and the log line says so.
@@ -162,14 +225,15 @@ after a successful load, outside that abort path.
 The Editor defers native reload before starting user systems. Exiting play stops
 those systems before restoring the scene snapshot and flushing deferred reloads.
 A play-only owner therefore subscribes in `OnStart`, drains resources in
-`OnDestroy`, then resets its subscription. The Editor retains its World between
-play sessions, so World destruction alone cannot establish this boundary.
+`OnDestroy`, and keeps its subscription in a member. The Editor retains its World
+between play sessions, so World destruction alone cannot establish this boundary.
 
-The current user-system adapters are non-owning: clearing their registry does
-not delete them. An explicit reset in `OnDestroy` is still required even when the
-subscription is a C++ member. If resource teardown fails before reset, the hook
-and its DLL pin remain. Embedders replacing modules outside the Editor lifecycle
-must arrange their own teardown. `LoadModule` does not start or stop systems.
+The object of a system ends with the play session: the engine calls `OnDestroy`,
+then the destructor. A `ScopedSubscription` that is a member removes its hook in
+the destructor, after `OnDestroy` drained the resources. When a module is replaced
+while a world runs its systems, `LoadModule` ends those systems in the same way
+before it maps the new build. See
+[The life of a system](./native-user-systems.mdx#the-life-of-a-system).
 
 ## Verification
 
@@ -186,6 +250,10 @@ global allocation functions) covers notification isolation on every destroy
 path, capacity preparation under allocation failure, the reentry rules, the
 independent-world and competing-thread cases, destruction of the World, and set
 destruction (order, duplicates, stale handles, snapshot, reservation failure).
+
+`Tests/ECS/ComponentHookWriteTests.cpp` covers what a hook can change: the
+refusal in each hook kind, the deferred change from an Add, a Set and a Remove
+hook, also when the entity is destroyed, and the refusal that leaves a Remove hook.
 
 The focused selection is `RemovalHookLifetime.*:HookTest.*:ComponentHookSubscription.*`. An SDK consumer must additionally verify that the
 engine registry sees callbacks compiled in the consumer, resource cleanup occurs

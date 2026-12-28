@@ -43,6 +43,7 @@ async Task DownloadAndApply(Uri uri)
 |---|---|
 | `ModelApi.GetExtras` | Any thread, while the engine runs: a reload replaces a model's extras whole, and a read sees the extras before it or after it. |
 | `AnimatorApi.PollEvents` | The engine's threads: the main thread, or a system's update on whichever thread the scheduler runs it. Refused on a thread of your own, with a message naming `MainThread.Post`. |
+| `AnimatorApi.GetBoneWorldTransform`, `BoneSocketApi.Hold` and `Release`, `HierarchyApi.SetParent` and `CutTransformHistory` | The main thread outside any job body: each one reads what the animation wave writes, or changes the world's structure at once. Refused on any other thread, with a message naming `MainThread.Post`. |
 | The element-type registration and reload verdict (`GE_UI_RegisterElementType`, `GE_UI_NotifyReloadCompleted`) | Only inside a registration window (`GE_UI_RequestTypeRegistrationWindow`), on the thread running it. The C# element types make both calls there for you. |
 | The element-type unload sweep (`GE_UI_OrphanElementTypes`) | The main thread outside any job body: the hot reload's own unload. |
 

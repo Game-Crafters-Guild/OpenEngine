@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include "InspectorRegistry.h"
+#include "Inspectors/EditWindows/EntityEditWindows.h"
 #include "Terrain/TerrainInspector.h"
 
 #include "Components/Terrain/TerrainGrass.h"
@@ -25,6 +26,8 @@
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
 #include "UIElementSearch.h"
+#include "UndoRedo/UndoRedoService.h"
+#include "UndoStepAt.h"
 
 #include <cstdint>
 #include <optional>
@@ -106,11 +109,14 @@ protected:
         ctx.Parent = &parent;
         ctx.World = &world;
         ctx.Entity = entity;
+        ctx.Undo = &undo;
         ctx.OpenColorPickerWindow = [this](std::uint32_t argb, float, ColorPickerCallbacks callbacks)
         {
             openedArgb = argb;
-            picker = std::move(callbacks);
+            Editor::EditWindowScope* scope = callbacks.scope;
+            picker = scope->Bind(std::move(callbacks));
         };
+        editWindows.Serve(ctx);
         ctx.RequestInspectorRefresh = [this] { ++refreshes; };
         (*inspector)(ctx);
     }
@@ -128,6 +134,8 @@ protected:
 
     ECS::World world{nullptr};
     ECS::EntityHandle entity{};
+    Editor::UndoRedoService undo;
+    Editor::EntityEditWindows editWindows;
     UIElement parent{"div"};
     std::optional<ColorPickerCallbacks> picker;
     std::uint32_t openedArgb = 0;
@@ -165,6 +173,42 @@ TEST_F(TerrainGrassRootColorRowTest, CancelAfterAPreviewLeavesTheRootAuto)
     picker->onCancel();
     EXPECT_EQ(RootColor(), Components::kTerrainGrassAutoRootColor)
         << "cancel wrote the displayed colour back and turned Auto into an authored root";
+}
+
+TEST_F(TerrainGrassRootColorRowTest, APickIsOneUndoStep)
+{
+    Build(TerrainGrass{});
+    ASSERT_NO_FATAL_FAILURE(OpenRootPicker(kAutoCaption));
+    picker->onValueChanging(kAuthoredRoot, 1.0f);
+    picker->onApply(kPickedRoot, 1.0f);
+    ASSERT_EQ(undo.GetUndoCount(), 1u);
+    EXPECT_STREQ(Editor::UndoStepAt(undo, 0).GetName(), "Change Root Color");
+    undo.Undo();
+    EXPECT_EQ(RootColor(), Components::kTerrainGrassAutoRootColor);
+    undo.Redo();
+    EXPECT_EQ(RootColor(), kPickedRoot);
+}
+
+// Play begins while the picker shows a color that nobody applied. Play records the open edit first, so the color is a
+// step of the history. A picker that ends in another way takes its preview back.
+TEST_F(TerrainGrassRootColorRowTest, APreviewIsAStepOrGoesWhenThePickerIsClosed)
+{
+    Build(TerrainGrass{});
+    ASSERT_NO_FATAL_FAILURE(OpenRootPicker(kAutoCaption));
+    picker->onValueChanging(kPickedRoot, 1.0f);
+    undo.CommitPendingEdit(); // PlayModeManager::EnterPlayMode
+    editWindows.Update(/*isInPlay*/ true);
+    picker.reset(); // the closed window
+    EXPECT_EQ(RootColor(), kPickedRoot);
+    ASSERT_EQ(undo.GetUndoCount(), 1u);
+    undo.Undo();
+    ASSERT_EQ(RootColor(), Components::kTerrainGrassAutoRootColor);
+
+    ASSERT_NO_FATAL_FAILURE(OpenRootPicker(kAutoCaption));
+    picker->onValueChanging(kPickedRoot, 1.0f);
+    editWindows.Update(/*isInPlay*/ false);
+    picker.reset();
+    EXPECT_EQ(RootColor(), Components::kTerrainGrassAutoRootColor) << "a preview without a step stays in the scene";
 }
 
 TEST_F(TerrainGrassRootColorRowTest, TheAutoButtonClearsAnAuthoredRoot)

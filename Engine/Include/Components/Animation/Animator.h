@@ -50,7 +50,7 @@ enum class AnimatorPlaybackCommand : uint8
     Pause,
     Stop,
     // Internal deferred start: preserve authored seek/section/blend settings
-    // while the explicit clip source finishes loading. Not a SceneIO field.
+    // while the clip source loads or the models are bound. Not a SceneIO field.
     Autoplay
 };
 
@@ -107,7 +107,7 @@ struct Animator
     bool loop = true;
     bool deterministic = false;
     bool resetOnSave = true;
-    // Graph source: extract bone-0 delta, zero the pose root, and drive
+    // Graph source: extract the bone-0 travel, put the pose root at its rest, and drive
     // CharacterController (or Transform) this tick in entity-local space.
     bool rootMotionLocal = false;
     AnimatorPlaybackSource source = AnimatorPlaybackSource::Clip;
@@ -294,7 +294,9 @@ struct Animator
     void Seek(float32 timeSeconds)
     {
         seekTimeSeconds = timeSeconds;
-        pendingCommand = AnimatorPlaybackCommand::Seek;
+        // A start that waits for its clip or its model begins at this time, one with a section at the section's start.
+        if (pendingCommand != AnimatorPlaybackCommand::Autoplay)
+            pendingCommand = AnimatorPlaybackCommand::Seek;
     }
 
     void Pause()

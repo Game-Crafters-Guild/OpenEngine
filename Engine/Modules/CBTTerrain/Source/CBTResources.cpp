@@ -113,6 +113,7 @@ bool CBTResources::Initialize(IDevice& device, const CBTKernelSet& kernelSet, ui
         m_Buffers[i] = h;
         m_PersistentBytes += spec.bytes;
     }
+    RebuildDataBarriers();
 
     // C3 draw resources. Identity index buffer (index[i] = i, 3*P u32 = 12 MiB at the
     // 1M pool — it scales with the pool, not with the live set) and the one-element
@@ -408,6 +409,18 @@ Rendering::DescriptorSetHandle CBTResources::GetDescriptorSet(uint32_t frameCoun
         return {};
     const uint32_t frameSet = m_FrameSets > 1u ? CBTFrameRingSlot(frameCounter) : 0u;
     return m_Sets[static_cast<size_t>(frameSet) * perFrame + index];
+}
+
+void CBTResources::RebuildDataBarriers()
+{
+    m_DataBarriers.clear();
+    m_DataBarriers.reserve(kCBTBindingCount - 1u);
+    for (uint32_t i = 0; i < kCBTBindingCount; ++i)
+    {
+        if (static_cast<CBTBinding>(i) != CBTBinding::IndirectDispatch)
+            m_DataBarriers.push_back(ResourceBarrier::CreateBufferBarrier(
+                m_Buffers[i], ResourceState::UnorderedAccess, ResourceState::UnorderedAccess));
+    }
 }
 
 void CBTResources::WriteDescriptorSet()
@@ -935,6 +948,7 @@ void CBTResources::Shutdown()
     m_RefusedCullViewStreams = 0u;
     m_PersistentBytes = 0;
     m_ReadbackSize = 0;
+    m_DataBarriers.clear();
     m_Sets.clear();
     m_KernelSetBindings.clear();
     m_UnframedSubmitPending = false;
@@ -948,6 +962,7 @@ void CBTResources::ReprovisionAfterDeviceRebuild()
     // rebuild teardown, so calling Destroy* here would re-enter destruction on dead
     // handles. Nulling m_Device additionally makes the Shutdown() that Initialize()
     // runs first a no-op, so the re-bring-up cannot resurrect that path.
+    m_DataBarriers.clear();
     m_Sets.clear();
     m_KernelSetBindings.clear();
     m_UnframedSubmitPending = false;
@@ -1036,6 +1051,7 @@ bool CBTResources::ProvisionCullViewStreams(uint32_t views)
     BufferHandle& streams = m_Buffers[static_cast<uint32_t>(CBTBinding::IndicesVisible)];
     m_Device->DestroyBuffer(streams);
     streams = next;
+    RebuildDataBarriers();
     m_PersistentBytes += streamBytes * (views - m_CullViewStreams);
     m_CullViewStreams = views;
     WriteDescriptorSet();

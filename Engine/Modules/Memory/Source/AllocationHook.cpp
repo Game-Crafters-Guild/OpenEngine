@@ -5,3 +5,5 @@
 // which the native SDK's user-module entry source includes as well.
 
 #include "Memory/AllocationHook.inl"
+
+#include "HookedDefaultResource.inl"

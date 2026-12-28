@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -131,22 +132,34 @@ TEST(VolumetricCloudsNoiseOrigin, KeepsTheBitsOfTheBaseOverTheSectorRange)
     }
 }
 
-// The march's cloud parameter block (set 0, binding 4) has the C++ struct's layout, as the shipped package
-// reflects it: the size and the offsets of the noise origin members, which nothing else keeps in step.
-TEST(VolumetricCloudsNoiseOrigin, TheMarchBlockHasTheLayoutOfTheStruct)
+// The cloud parameter block that a shipped package reflects has the C++ struct's layout: the offsets of `expected`, and
+// no more bytes than the struct. A pass may declare only the first members.
+void ExpectBlockOfTheStruct(const char* shaderPkg, uint32_t bindingIndex,
+                            std::span<const std::pair<const char*, size_t>> expected, size_t& outSize)
 {
     using namespace GameEngine::Rendering;
     ShaderPackage package{};
     std::string error;
-    ASSERT_TRUE(LoadShaderPkg("Shaders/volumetric_clouds_march.shaderpkg", ShaderSourceKind::SpirV, package, &error))
-        << error;
+    ASSERT_TRUE(LoadShaderPkg(shaderPkg, ShaderSourceKind::SpirV, package, &error)) << error;
     const BlockLayout* block = nullptr;
     for (const DescriptorSetMeta& set : package.meta.Sets)
         for (const DescriptorBindingMeta& binding : set.Bindings)
-            if (set.Set == 0u && binding.Binding == 4u && binding.Block)
+            if (set.Set == 0u && binding.Binding == bindingIndex && binding.Block)
                 block = &*binding.Block;
-    ASSERT_NE(block, nullptr) << "the march has no block at set 0, binding 4";
-    EXPECT_EQ(block->Size, sizeof(VolumetricCloudsParamsUBO));
+    ASSERT_NE(block, nullptr) << shaderPkg << " has no block at set 0, binding " << bindingIndex;
+    outSize = block->Size;
+    EXPECT_LE(block->Size, sizeof(VolumetricCloudsParamsUBO)) << shaderPkg;
+    for (const auto& [name, offset] : expected)
+    {
+        const auto member = std::find_if(block->Members.begin(), block->Members.end(),
+                                         [name](const Member& candidate) { return candidate.Name == name; });
+        ASSERT_NE(member, block->Members.end()) << shaderPkg << ": " << name;
+        EXPECT_EQ(member->Offset, offset) << shaderPkg << ": " << name;
+    }
+}
+
+TEST(VolumetricCloudsNoiseOrigin, TheBlocksOfTheMarchAndTheShadowHaveTheLayoutOfTheStruct)
+{
     const std::pair<const char*, size_t> expected[] = {
         {"historyWeight", offsetof(VolumetricCloudsParamsUBO, historyWeight)},
         {"shapeOriginX", offsetof(VolumetricCloudsParamsUBO, shapeOriginX)},
@@ -155,12 +168,35 @@ TEST(VolumetricCloudsNoiseOrigin, TheMarchBlockHasTheLayoutOfTheStruct)
         {"detailOriginX", offsetof(VolumetricCloudsParamsUBO, detailOriginX)},
         {"detailOriginY", offsetof(VolumetricCloudsParamsUBO, detailOriginY)},
         {"detailOriginZ", offsetof(VolumetricCloudsParamsUBO, detailOriginZ)},
+        {"multipleScattering", offsetof(VolumetricCloudsParamsUBO, multipleScattering)},
+        {"skyLighting", offsetof(VolumetricCloudsParamsUBO, skyLighting)},
+        {"marchPhase", offsetof(VolumetricCloudsParamsUBO, marchPhase)},
     };
-    for (const auto& [name, offset] : expected)
-    {
-        const auto member = std::find_if(block->Members.begin(), block->Members.end(),
-                                         [name](const Member& candidate) { return candidate.Name == name; });
-        ASSERT_NE(member, block->Members.end()) << name;
-        EXPECT_EQ(member->Offset, offset) << name;
-    }
+    size_t size = 0;
+    ExpectBlockOfTheStruct("Shaders/volumetric_clouds_march.shaderpkg", 4u, expected, size);
+    ExpectBlockOfTheStruct("Shaders/volumetric_clouds_shadow.shaderpkg", 3u, expected, size);
+}
+
+TEST(VolumetricCloudsNoiseOrigin, TheResolveBlockHasTheLayoutOfTheStruct)
+{
+    const std::pair<const char*, size_t> expected[] = {
+        {"historyWeight", offsetof(VolumetricCloudsParamsUBO, historyWeight)},
+        {"marchPhase", offsetof(VolumetricCloudsParamsUBO, marchPhase)},
+    };
+    size_t size = 0;
+    ExpectBlockOfTheStruct("Shaders/volumetric_clouds_resolve.shaderpkg", 3u, expected, size);
+}
+
+// The composite reads the last member, so its block is the whole struct.
+TEST(VolumetricCloudsNoiseOrigin, TheCompositeBlockHasTheLayoutOfTheStruct)
+{
+    const std::pair<const char*, size_t> expected[] = {
+        {"thickness", offsetof(VolumetricCloudsParamsUBO, thickness)},
+        {"sunColorR", offsetof(VolumetricCloudsParamsUBO, sunColorR)},
+        {"skyLighting", offsetof(VolumetricCloudsParamsUBO, skyLighting)},
+        {"iblUp", offsetof(VolumetricCloudsParamsUBO, iblUp)},
+    };
+    size_t size = 0;
+    ExpectBlockOfTheStruct("Shaders/volumetric_clouds_composite.shaderpkg", 2u, expected, size);
+    EXPECT_EQ(size, sizeof(VolumetricCloudsParamsUBO));
 }

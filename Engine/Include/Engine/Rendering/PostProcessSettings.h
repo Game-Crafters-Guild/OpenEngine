@@ -78,6 +78,16 @@ enum class PostProcessViewOutput : int32
     NoLook = 1, // exposed scene-linear with no display transform; HDR rolls it into the headroom
 };
 
+/// The most a view may spend on screen-space reflections. Low, Medium and High are the ray densities of
+/// Components::SssrSampleQuality; a volume that asks for less keeps its own.
+enum class ScreenSpaceReflectionsLimit : uint8
+{
+    Off = 0,
+    Low = 1,
+    Medium = 2,
+    High = 3,
+};
+
 // Resolved per-frame post-process state after blending all active PostProcessVolume entities.
 // Look is stored as int32 to avoid a cross-namespace include in this header; the values are
 // Components::Look's (0 = Neutral, 1 = Filmic, 2 = Photographic).
@@ -533,18 +543,24 @@ struct PostProcessSettings
     float32 CloudsDarknessThreshold = 0.2f;
     float32 CloudsPhaseForward = 0.83f;
     float32 CloudsPhaseBack = 0.3f;
-    float32 CloudsPhaseBase = 0.8f;
+    float32 CloudsPhaseBase = 0.4f;
     float32 CloudsPhaseFactor = 0.15f;
+    float32 CloudsMultipleScattering = 1.0f;
+    float32 CloudsSkyLighting = 1.0f;
+    float32 CloudsShadowStrength = 0.0f; // 0 = the clouds cast no shadow on the world
+    float32 CloudsShadowDistance = 4000.0f;
     float32 CloudsTimeScale = 1.0f;
     float32 CloudsBaseSpeed = 1.0f;
     float32 CloudsDetailSpeed = 2.0f;
     float32 CloudsHistoryWeight = 0.85f;
 
-    // Screen-space GTAO (AmbientOcclusion node). Intensity == 0 disables the
-    // effect (the node skips its dispatch and the world pass sees the no-op fallback).
-    float32 AOIntensity = 0.0f;
-    float32 AORadius    = 1.5f;
-    float32 AOThickness = 1.0f;
+    // Screen-space GTAO (AmbientOcclusion node). AOIntensity == 0 leaves volume-authored AO off,
+    // while an enabled DDGI volume runs GTAO at default strength unless overridden via
+    // AOAuthoredWeight (0 = unauthored, 1 = authored; blended in SettingsBlendGroup::AmbientOcclusion).
+    float32 AOIntensity      = 0.0f;
+    float32 AORadius         = 1.5f;
+    float32 AOThickness      = 1.0f;
+    float32 AOAuthoredWeight = 0.0f;
 
     // Stochastic screen-space reflections (ScreenSpaceReflectionsNode). Surface
     // roughness comes from the Forward+ material MRT, so no roughness member
@@ -637,6 +653,9 @@ struct PostProcessSettings
     bool IsCrtActive(float32 epsilon = 1.0f / 1024.0f) const;
     bool IsFastBlurActive(float32 epsilon = 1.0f / 1024.0f) const;
     bool IsDofActive(float32 epsilon = 1.0f / 1024.0f) const;
+    // The diameter of the largest blur circle of the camera's lens between 2 m and the horizon, as a part of the
+    // picture's height (PhysicalCocMeters in ffx_dof_prepare.comp).
+    float32 LargestLensBlur() const;
     bool IsHeatDistortionActive(float32 epsilon = 1.0f / 1024.0f) const;
     bool IsHeightFogActive(float32 epsilon = 1.0f / 1024.0f) const;
     // The height fog runs and takes its colour from the sky (it reads the sky backdrop).
@@ -644,8 +663,12 @@ struct PostProcessSettings
     bool IsVolumetricFogActive(float32 epsilon = 1.0f / 1024.0f) const;
     bool IsAtmosphericCloudActive(float32 epsilon = 1.0f / 1024.0f) const;
     bool IsVolumetricCloudsActive(float32 epsilon = 1.0f / 1024.0f) const;
+    /// The clouds draw and cast shadows on the world.
+    bool IsVolumetricCloudsShadowActive(float32 epsilon = 1.0f / 1024.0f) const;
     bool IsAOActive(float32 epsilon = 1.0f / 1024.0f) const;
     bool IsSSSRActive(float32 epsilon = 1.0f / 1024.0f) const;
+    /// Lowers the ray density to the limit. Off leaves the reflections inactive. It never raises a value.
+    void LimitReflections(ScreenSpaceReflectionsLimit limit);
     bool IsAutoExposureActive() const { return AutoExposureActive; }
 
     // Try to write the field matching `name` to the push constant writer.
@@ -690,6 +713,10 @@ PostProcessSettings BlendPostProcessSettings(const PostProcessSettings& a,
 // use this instead of hand-kept per-field copy lists.
 void CopySettingsGroup(PostProcessSettings& dst, const PostProcessSettings& src,
                        GameEngine::Rendering::SettingsBlendGroup group);
+
+/// True when a view draws volumetric fog: `settings` give the fog a density, or the view has a local fog volume
+/// (RenderServices::GetEffectiveVolumetricFogVolumes).
+bool DrawsVolumetricFog(const PostProcessSettings& settings, bool hasLocalVolumes);
 
 VolumetricFogSettings ToVolumetricFogSettings(const PostProcessSettings& settings);
 

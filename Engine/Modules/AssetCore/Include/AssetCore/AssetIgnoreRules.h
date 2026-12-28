@@ -88,6 +88,10 @@ struct AssetIgnoreRules
     // `packageRoot` (a project's own scripts) or a `sourceRoot` beside the folder.
     void IgnorePackageTestsFolder(const std::filesystem::path& sourceRoot, const std::filesystem::path& packageRoot);
 
+    // The folder that IgnorePackageTestsFolder adds: relative to `sourceRoot`, case-folded and with no
+    // trailing slash. Empty where that function does nothing.
+    static std::string PackageTestsFolder(const std::filesystem::path& sourceRoot, const std::filesystem::path& packageRoot);
+
     // Tests a canonical relative path (forward slashes, no leading slash).
     bool ShouldIgnoreCanonicalRelativePath(std::string_view canonicalRel) const;
 

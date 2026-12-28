@@ -55,11 +55,11 @@ struct ListenerState
     Mathematics::Vector3 Velocity; ///< World units per second, for the pitch shift of a moving listener.
 };
 
-// Distance attenuation curve of a spatialized voice; each maps to the miniaudio
-// model of the same name.
+// Distance attenuation curve of a spatialized voice. Every model keeps the pan by direction,
+// the doppler and the voice volume.
 enum class AudioAttenuationModel : std::uint8_t
 {
-    None = 0,    // no distance attenuation
+    None = 0,    // no distance attenuation: gain 1 at every distance
     Inverse,     // 1/d-shaped falloff (default)
     Linear,      // straight ramp between minDistance and maxDistance
     Exponential, // (d / minDistance)^-rolloff
@@ -79,9 +79,9 @@ enum class AudioAttenuationModel : std::uint8_t
  *  minDistance must be finite and above 0 (Inverse and Exponential divide by it, and
  *  near 0 the voice is inaudible from the first unit out): SetFalloff ignores a falloff
  *  without one, and a voice started with one takes the default, each with a warning.
- *  Otherwise a voice sanitizes the values it is given: a NaN maxDistance or a non-finite
- *  rolloff takes its default, maxDistance is raised to at least minDistance, and rolloff
- *  to at least 0. */
+ *  Otherwise a voice sanitizes the values it is given: an unknown model, a NaN maxDistance or
+ *  a non-finite rolloff takes its default, maxDistance is raised to at least minDistance, and
+ *  rolloff to at least 0. */
 struct AudioFalloff
 {
     AudioAttenuationModel model = AudioAttenuationModel::Inverse;
@@ -101,6 +101,16 @@ struct PlayOptions
     bool spatialized = false;
     AudioBusId bus = 0;
     AudioFalloff falloff{}; // spatialized voices only
+};
+
+/// The load status of a clip, from AudioSystem::GetClipLoadStatus.
+struct AudioClipLoadStatus
+{
+    /// Rises each time the clip's data is filled (a load, a recovery, a hot reload) and each time
+    /// the clip becomes Failed. A changed count means that the clip can be tried again.
+    std::uint32_t LoadCount = 0;
+    /// True when the clip is loaded and no looping voice of it ended for want of frames.
+    bool CanPlay = false;
 };
 
 } // namespace GameEngine::Audio

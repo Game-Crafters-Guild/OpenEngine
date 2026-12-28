@@ -25,7 +25,7 @@
 #include "Mathematics/WorldPosition.h"
 #include "Rendering/Core/Device.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <cstring>
 #include <string>
@@ -165,7 +165,7 @@ void ExpectDrawnAsTheFileGives(GameEngine::ECS::World& world,
 // x = 1 and x = 4, rendering the same GPU mesh.
 TEST(ModelEntityFactoryPlacements, EveryPlacementSpawnsAnEntityAtItsTransform)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     GameEngine::Engine::Renderer::RenderServices rs;
@@ -201,11 +201,41 @@ TEST(ModelEntityFactoryPlacements, EveryPlacementSpawnsAnEntityAtItsTransform)
     device->Shutdown();
 }
 
+// A Name holds 63 bytes and ends at the end of a character: for the root, a placement and an unnamed camera.
+TEST(ModelEntityFactoryPlacements, ALongModelNameIsCutBetweenCharacters)
+{
+    auto device = MakeHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    GameEngine::Engine::Renderer::RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device.get()));
+    GameEngine::ECS::World world;
+
+    GameEngine::ModelAsset model(GameEngine::GUID::Generate(), "shared.gltf");
+    model.SetMeshesForTest(OneMesh(SharedTriangle(1.0f, 0.0f, 4.0f, 0.0f)));
+    model.SetImportedCamerasForTest({GameEngine::ImportedCameraData{}});
+
+    const std::string longest(62, 'm');
+    const auto result = GameEngine::Engine::Renderer::ModelEntityFactory::CreateFromModel(
+        rs, world, model, GameEngine::GUID::Generate(), longest + "\xC3\xA9");
+    ASSERT_TRUE(result.rootEntity.IsValid());
+    int names = 0;
+    world.Query<GameEngine::ECS::Read<GameEngine::Components::Name>>().Each(
+        [&](const GameEngine::Components::Name& name)
+        {
+            ++names;
+            EXPECT_EQ(name.View(), longest);
+        });
+    EXPECT_EQ(names, 4) << "the root, two placements and the camera";
+
+    device->Shutdown();
+}
+
 // The placements' nodes are imported scene entities (an FBX's helper nodes): each
 // mesh entity sits below its node's entity with the node-relative transform.
 TEST(ModelEntityFactoryPlacements, APlacementBelowAnImportedNodeTakesItsLocalTransform)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     GameEngine::Engine::Renderer::RenderServices rs;
@@ -259,7 +289,7 @@ TEST(ModelEntityFactoryPlacements, APlacementBelowAnImportedNodeTakesItsLocalTra
 // model-space matrix, which holds the shear of a turned child under a parent of unequal scale.
 TEST(ModelEntityFactoryPlacements, AShearedNodeMatrixKeepsItsShapeBelowTheRoot)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     GameEngine::Engine::Renderer::RenderServices rs;
@@ -293,7 +323,7 @@ TEST(ModelEntityFactoryPlacements, AShearedNodeMatrixKeepsItsShapeBelowTheRoot)
 // node entities hold the file's local matrices, so the chain composes to the file's sheared matrix.
 TEST(ModelEntityFactoryPlacements, AShearedNodeMatrixKeepsItsShapeBelowImportedNodes)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     GameEngine::Engine::Renderer::RenderServices rs;

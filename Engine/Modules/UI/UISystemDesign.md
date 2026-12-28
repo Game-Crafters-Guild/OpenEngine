@@ -1,6 +1,4 @@
-# UI System Design (Draft 0.1)
-
-Author: Augment Agent
+# UI system design
 
 ## User guide
 For practical usage and API examples, see [docs/ui/ui-api-guide.mdx](../../../docs/ui/ui-api-guide.mdx).

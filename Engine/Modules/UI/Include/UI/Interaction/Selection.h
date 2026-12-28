@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <functional>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace GameEngine::UI::Interaction
@@ -18,7 +19,12 @@ struct ISelectionModel
     virtual ItemId GetAnchor() const = 0;
     virtual void SetAnchor(ItemId id) = 0;
 
+    // Whether the selection can hold the item. False for 0.
+    virtual bool IsSelectable(ItemId id) const = 0;
     virtual bool IsSelected(ItemId id) const = 0;
+    // Whether a view draws the item as selected. An anchor that cannot be selected is drawn so while nothing is
+    // selected, because the keyboard stands on it.
+    virtual bool IsHighlighted(ItemId id) const = 0;
     virtual std::vector<ItemId> GetSelection() const = 0; // stable order not guaranteed
 
     virtual void Clear() = 0;
@@ -36,6 +42,10 @@ struct ISelectionModel
 class SelectionModel final : public ISelectionModel
 {
   public:
+    // An item for which `isSelectable` returns false is never part of the selection, however a view or a command
+    // picks it. It can be the anchor. Without the function each item is selectable.
+    explicit SelectionModel(std::function<bool(ItemId)> isSelectable = {}) : m_IsSelectable(std::move(isSelectable)) {}
+
     ItemId GetAnchor() const override { return m_Anchor; }
     void SetAnchor(ItemId id) override
     {
@@ -45,7 +55,12 @@ class SelectionModel final : public ISelectionModel
         NotifyChanged();
     }
 
+    bool IsSelectable(ItemId id) const override { return id != 0 && (!m_IsSelectable || m_IsSelectable(id)); }
     bool IsSelected(ItemId id) const override { return m_SelectedSet.find(id) != m_SelectedSet.end(); }
+    bool IsHighlighted(ItemId id) const override
+    {
+        return IsSelected(id) || (id != 0 && id == m_Anchor && m_SelectedSet.empty() && !IsSelectable(id));
+    }
 
     std::vector<ItemId> GetSelection() const override
     {
@@ -68,7 +83,7 @@ class SelectionModel final : public ISelectionModel
     void SetSingle(ItemId id) override
     {
         m_SelectedSet.clear();
-        if (id != 0)
+        if (IsSelectable(id))
             m_SelectedSet.insert(id);
         m_Anchor = id;
         NotifyChanged();
@@ -76,7 +91,7 @@ class SelectionModel final : public ISelectionModel
 
     void Toggle(ItemId id) override
     {
-        if (id == 0)
+        if (!IsSelectable(id))
             return;
         auto it = m_SelectedSet.find(id);
         if (it == m_SelectedSet.end())
@@ -98,7 +113,7 @@ class SelectionModel final : public ISelectionModel
         m_SelectedSet.clear();
         for (ItemId id : ids)
         {
-            if (id != 0)
+            if (IsSelectable(id))
                 m_SelectedSet.insert(id);
         }
         m_Anchor = anchor;
@@ -116,7 +131,51 @@ class SelectionModel final : public ISelectionModel
 
     std::unordered_set<ItemId> m_SelectedSet;
     ItemId m_Anchor = 0;
+    std::function<bool(ItemId)> m_IsSelectable;
     std::function<void()> m_OnChanged;
 };
+
+/// The index in `items`, a view's data provider, at which a Shift range to the index `to` starts: that of the anchor,
+/// else of the item `current`, else `to`. A search by id, because a new order or folder gives an index to another item.
+/// An anchor that cannot be selected counts only while the view has a `current` item: the ".." row has one id in each
+/// folder.
+template <typename Items>
+int FindRangeStart(const Items& items, const ISelectionModel& selection, ItemId current, int to)
+{
+    const ItemId anchor = selection.GetAnchor();
+    int start = to;
+    for (int index = 0, count = items.GetItemCount(); index < count; ++index)
+    {
+        const ItemId id = items.GetItemId(index);
+        if (id == 0)
+            continue;
+        if (id == anchor && (current != 0 || selection.IsSelectable(id)))
+            return index;
+        if (id == current)
+            start = index;
+    }
+    return start;
+}
+
+/// The item that Enter opens in a view of `items`, the view's data provider: `current` when the view draws it as
+/// selected, else the anchor, else the first selected item. 0 when the view draws no item as selected.
+template <typename Items>
+ItemId FindItemToOpen(const Items& items, const ISelectionModel& selection, ItemId current)
+{
+    if (selection.IsHighlighted(current))
+        return current;
+    ItemId first = 0;
+    for (int index = 0, count = items.GetItemCount(); index < count; ++index)
+    {
+        const ItemId id = items.GetItemId(index);
+        if (!selection.IsHighlighted(id))
+            continue;
+        if (id == selection.GetAnchor())
+            return id;
+        if (first == 0)
+            first = id;
+    }
+    return first;
+}
 } // namespace GameEngine::UI::Interaction
 

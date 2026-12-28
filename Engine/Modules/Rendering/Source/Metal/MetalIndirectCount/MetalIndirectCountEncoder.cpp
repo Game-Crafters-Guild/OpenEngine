@@ -11,6 +11,25 @@ namespace GameEngine
 namespace Rendering
 {
 
+namespace
+{
+MetalIndirectCountSegment MakeSegment(const MetalIndirectCountEncoder::Draw& draw, uint32_t firstRecord, uint32_t count)
+{
+    MetalIndirectCountSegment segment{};
+    segment.RecordsAddress = draw.Records->buffer->gpuAddress() + draw.RecordsOffset +
+                             static_cast<uint64_t>(firstRecord) * draw.RecordStride;
+    segment.CountAddress = draw.Count->buffer->gpuAddress() + draw.CountOffset;
+    segment.IndexBufferAddress = draw.Indices->gpuAddress();
+    segment.MaxDrawCount = draw.MaxDrawCount;
+    segment.FirstRecord = firstRecord;
+    segment.CommandCount = count;
+    segment.RecordStride = draw.RecordStride;
+    segment.IndexType = static_cast<uint32_t>(draw.IndexType);
+    segment.PrimitiveType = static_cast<uint32_t>(draw.PrimitiveType);
+    return segment;
+}
+} // namespace
+
 MetalIndirectCountEncoder::MetalIndirectCountEncoder(MetalDevice& device)
     : m_Device(device), m_Resources(device.GetIndirectCountResources())
 {
@@ -42,6 +61,7 @@ void MetalIndirectCountEncoder::BeginCommandBuffer()
     ReleaseArena();
     m_State = TranslationState::None;
     m_Segments.clear();
+    m_TranslationRecordSlots = 0;
     m_TranslationWholeDraws = 0;
     m_SkippedDraws = 0;
     m_SkippedRecordSlots = 0;
@@ -87,7 +107,9 @@ void MetalIndirectCountEncoder::CloseTranslation()
         }
         std::memcpy(m_Translation.Data, &translation, sizeof(translation));
     }
+    m_Resources->NotePassRecordSlots(m_TranslationRecordSlots);
     m_Segments.clear();
+    m_TranslationRecordSlots = 0;
     m_TranslationWholeDraws = 0;
     m_State = TranslationState::None;
 }
@@ -104,7 +126,7 @@ void MetalIndirectCountEncoder::PrepareRenderPass(MTL::CommandBuffer* commandBuf
 
 void MetalIndirectCountEncoder::EncodeTranslation(MTL::CommandBuffer* commandBuffer, MTL::Fence* producerFence)
 {
-    if (m_Resources == nullptr || !m_Resources->IsAvailable() || m_TranslatedFence == nullptr ||
+    if (m_Resources == nullptr || m_TranslatedFence == nullptr ||
         m_ConsumedFence == nullptr)
     {
         return;
@@ -117,6 +139,10 @@ void MetalIndirectCountEncoder::EncodeTranslation(MTL::CommandBuffer* commandBuf
     if (m_Arena == nullptr)
     {
         m_Arena = m_Resources->AcquireArena();
+        if (m_Arena == nullptr)
+        {
+            return;
+        }
     }
     else
     {
@@ -124,6 +150,7 @@ void MetalIndirectCountEncoder::EncodeTranslation(MTL::CommandBuffer* commandBuf
         // translation waits on m_ConsumedFence below before it writes.
         m_Arena->ReuseCommands();
     }
+    m_Arena->ReserveCommands(m_Resources->GetMostPassRecordSlots());
     m_Translation = m_Arena->AllocateUpload(sizeof(MetalIndirectCountTranslation));
     if (m_Translation.Buffer == nullptr)
     {
@@ -187,20 +214,25 @@ void MetalIndirectCountEncoder::EncodeDraw(MTL::RenderCommandEncoder* encoder, c
         m_EncoderExecutedCommands = true;
     }
     m_State = TranslationState::Sealed;
+    m_TranslationRecordSlots += draw.MaxDrawCount;
     // One execute per page-sized run of records; the translation writes each
     // run's range, so runs past the count execute nothing.
     uint32_t firstRecord = 0;
     while (firstRecord < draw.MaxDrawCount)
     {
-        // Records from firstRecord on run nothing when Metal refuses memory;
-        // the runs already encoded still draw.
         const MetalIndirectCommandArena::CommandRange commands =
             m_Arena->AllocateCommands(draw.MaxDrawCount - firstRecord);
         if (commands.CommandBuffer == nullptr)
         {
-            CountSkippedDraw(draw.MaxDrawCount - firstRecord);
-            return;
+            if (!EncodeRecordDraws(encoder, draw, firstRecord, draw.MaxDrawCount - firstRecord))
+            {
+                CountSkippedDraw(draw.MaxDrawCount - firstRecord);
+                return;
+            }
+            break;
         }
+        // Records from firstRecord on run nothing when Metal refuses memory;
+        // the runs already encoded still draw.
         const MetalIndirectCommandArena::UploadRange range =
             m_Arena->AllocateUpload(sizeof(MTL::IndirectCommandBufferExecutionRange));
         if (range.Buffer == nullptr)
@@ -212,20 +244,10 @@ void MetalIndirectCountEncoder::EncodeDraw(MTL::RenderCommandEncoder* encoder, c
         const MTL::IndirectCommandBufferExecutionRange emptyRange{commands.FirstCommand, 0};
         std::memcpy(range.Data, &emptyRange, sizeof(emptyRange));
 
-        MetalIndirectCountSegment segment{};
+        MetalIndirectCountSegment segment = MakeSegment(draw, firstRecord, commands.CommandCount);
         segment.CommandBuffer = commands.CommandBuffer->gpuResourceID();
-        segment.RecordsAddress = draw.Records->buffer->gpuAddress() + draw.RecordsOffset +
-                                 static_cast<uint64_t>(firstRecord) * draw.RecordStride;
-        segment.CountAddress = draw.Count->buffer->gpuAddress() + draw.CountOffset;
-        segment.IndexBufferAddress = draw.Indices->gpuAddress();
         segment.RangeAddress = range.GpuAddress;
         segment.FirstCommand = commands.FirstCommand;
-        segment.MaxDrawCount = draw.MaxDrawCount;
-        segment.FirstRecord = firstRecord;
-        segment.CommandCount = commands.CommandCount;
-        segment.RecordStride = draw.RecordStride;
-        segment.IndexType = static_cast<uint32_t>(draw.IndexType);
-        segment.PrimitiveType = static_cast<uint32_t>(draw.PrimitiveType);
         m_Segments.push_back(segment);
 
         encoder->executeCommandsInBuffer(commands.CommandBuffer, range.Buffer, range.Offset);
@@ -235,6 +257,28 @@ void MetalIndirectCountEncoder::EncodeDraw(MTL::RenderCommandEncoder* encoder, c
     {
         ++m_TranslationWholeDraws;
     }
+}
+
+bool MetalIndirectCountEncoder::EncodeRecordDraws(MTL::RenderCommandEncoder* encoder, const Draw& draw,
+                                                  uint32_t firstRecord, uint32_t count)
+{
+    constexpr size_t kArgumentsStride = sizeof(MTL::DrawIndexedPrimitivesIndirectArguments);
+    const MetalIndirectCommandArena::UploadRange arguments = m_Arena->AllocateUpload(count * kArgumentsStride);
+    if (arguments.Buffer == nullptr)
+    {
+        return false;
+    }
+    // Overwritten by the translation; draws of nothing until then.
+    std::memset(arguments.Data, 0, count * kArgumentsStride);
+    MetalIndirectCountSegment segment = MakeSegment(draw, firstRecord, count);
+    segment.ArgumentsAddress = arguments.GpuAddress;
+    m_Segments.push_back(segment);
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        encoder->drawIndexedPrimitives(draw.PrimitiveType, draw.IndexType, draw.Indices, 0, arguments.Buffer,
+                                       arguments.Offset + i * kArgumentsStride);
+    }
+    return true;
 }
 
 void MetalIndirectCountEncoder::EndRenderEncoder(MTL::RenderCommandEncoder* encoder)
@@ -261,6 +305,7 @@ void MetalIndirectCountEncoder::FinishCommandBuffer(MTL::CommandBuffer* commandB
     }
     if (m_Arena != nullptr)
     {
+        m_Arena->BindResidency(commandBuffer);
         // The handler keeps the pool alive past a device shutdown that races the command buffer's completion. It goes
         // to Metal as a block: the std::function overload would allocate its captures at each submit.
         std::shared_ptr<MetalIndirectCountResources> resources = m_Resources;

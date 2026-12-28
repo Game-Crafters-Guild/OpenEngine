@@ -1,6 +1,7 @@
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/MatrixOps.h"
 #include "Scene/SceneSchemaRegistry.h"
+#include "Scene/ReflectionSceneSchema.h"
 #include "Scene/AssetManagerSceneResolver.h"
 #include "Scene/SceneDoc.h"
 #include "Scene/SceneValue.h"
@@ -41,6 +42,7 @@
 #include "Components/Transform.h"
 #include "Components/Video/VideoTextureComponent.h"
 #include "Core/Engine.h"
+#include "ECS/Component/ComponentFieldRegistry.h"
 #include "ECS/Components.h"
 #include "ECS/ECSTemplates.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
@@ -51,6 +53,7 @@
 #include "Logger/Logger.h"
 #include "PluginAPI/EnginePlugin.h"
 #include "Scene/DrivenFields.h"
+#include "Scene/LostPartParent.h"
 #include "Scene/SceneIO.h" // TryResolveResourceIdToAssetReference
 #include "Spline/SplineData.h"
 #include "SplineECS/SplineService.h"
@@ -68,6 +71,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -76,6 +80,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace GameEngine::Scene
 {
@@ -85,8 +90,12 @@ class NameSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "Name"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override { return ECS::GetComponentTypeId<Components::Name>(); }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override;
+
+    // An empty Name is no Name: a load fills it from the scene id.
+    bool IsSavedState(const ECS::World& world, ECS::EntityHandle entity) const override;
 
     bool ApplyProperty(ECS::World& world,
                        ECS::EntityHandle entity,
@@ -103,6 +112,10 @@ class TransformSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "Transform"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::Transform>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override;
 
@@ -128,6 +141,9 @@ class TransformSchema final : public ISceneComponentSchema
     std::vector<std::size_t> FindLinesRefusedByKey(std::span<const std::pair<std::string_view, std::string_view>> props,
                                                    std::string* outError) const override;
 
+    // Rotation and scale come from the basis, so an edit of one of them can move the last digits of the other.
+    bool IsSameFieldValue(std::string_view property, std::string_view left, std::string_view right) const override;
+
     // Rotation and scale, or basis: the two forms of the basis.
     std::span<const std::string_view> GetFormFields() const override;
 
@@ -139,13 +155,26 @@ class HierarchyOrderSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "HierarchyOrder"; }
-
-    void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
+    ECS::ComponentTypeId GetOwnedComponentType() const override
     {
-        const auto* o = world.GetComponent<Components::HierarchyOrder>(entity);
-        if (!o)
-            return;
-        outLines.push_back(std::string("HierarchyOrder.order = ") + std::to_string(o->order));
+        return ECS::GetComponentTypeId<Components::HierarchyOrder>();
+    }
+
+    // A save writes the place that it counted (SceneWriteContext::PlacesToWrite), not the one in the component.
+    bool LinesFollowComponentBytes() const override { return false; }
+
+    void Serialize(const ECS::World& world, ECS::EntityHandle entity, const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
+    {
+        std::optional<std::int32_t> place;
+        if (ctx.PlacesToWrite)
+        {
+            if (const auto written = ctx.PlacesToWrite->find(entity); written != ctx.PlacesToWrite->end())
+                place = written->second;
+        }
+        else if (const auto* held = world.GetComponent<Components::HierarchyOrder>(entity))
+            place = held->order;
+        if (place)
+            outLines.push_back("HierarchyOrder.order = " + std::to_string(*place));
     }
 
     bool ApplyProperty(ECS::World& world,
@@ -183,6 +212,10 @@ class MeshRendererSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "MeshRenderer"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::MeshRenderer>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override;
 
@@ -205,6 +238,10 @@ class MorphTargetWeightsSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "MorphTargetWeights"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::MorphTargetWeights>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override;
 
@@ -223,6 +260,10 @@ class PhysicsWorldSettingsSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "PhysicsWorldSettingsComponent"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::PhysicsWorldSettingsComponent>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override;
 
@@ -241,6 +282,10 @@ class PhysicsBodySchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "PhysicsBody"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::PhysicsBody>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override;
 
@@ -259,6 +304,10 @@ class CharacterControllerSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "CharacterController"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::CharacterController>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override;
 
@@ -277,6 +326,10 @@ class PhysicsColliderSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "PhysicsCollider"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::PhysicsCollider>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override;
 
@@ -295,8 +348,15 @@ class PhysicsColliderOwnerSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "PhysicsColliderOwner"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::PhysicsColliderOwner>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override;
+
+    // The owner names entities by handle, which a load cannot restore: a save writes no owner.
+    bool IsSavedState(const ECS::World&, ECS::EntityHandle) const override { return false; }
 
     bool ApplyProperty(ECS::World& world,
                        ECS::EntityHandle entity,
@@ -313,6 +373,10 @@ class BoxColliderShapeSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "BoxColliderShape"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::BoxColliderShape>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override;
 
@@ -331,6 +395,10 @@ class SphereColliderShapeSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "SphereColliderShape"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::SphereColliderShape>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override;
 
@@ -349,6 +417,10 @@ class CapsuleColliderShapeSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "CapsuleColliderShape"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::CapsuleColliderShape>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override;
 
@@ -367,6 +439,10 @@ class PlaneColliderShapeSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "PlaneColliderShape"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::PlaneColliderShape>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override;
 
@@ -384,14 +460,17 @@ class PlaneColliderShapeSchema final : public ISceneComponentSchema
 void NameSchema::Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const
 {
     const auto* n = world.GetComponent<Components::Name>(entity);
-    // Skip empty values: an empty Name is equivalent to no Name as far as the
-    // editor hierarchy is concerned (the load path's auto-fallback fills it
-    // from the scene id), and emitting `Name.value = ""` clutters scene
-    // diffs. Default IsPresent treats this as "absent", which lets generic
-    // schema-driven walks see the right state without a custom override.
+    // An empty Name is no Name: a load fills it from the scene id, and an empty `Name.value` line clutters scene
+    // diffs. IsSavedState gives the same answer, so IsPresent treats it as absent.
     if (!n || n->value[0] == '\0')
         return;
     outLines.push_back(std::string("Name.value = ") + FormatQuoted(n->View()));
+}
+
+bool NameSchema::IsSavedState(const ECS::World& world, ECS::EntityHandle entity) const
+{
+    const auto* n = world.GetComponent<Components::Name>(entity);
+    return n && n->value[0] != '\0';
 }
 
 bool NameSchema::ApplyProperty(ECS::World& world,
@@ -406,19 +485,9 @@ bool NameSchema::ApplyProperty(ECS::World& world,
         return ReportUnknownField(ctx, GetComponentName(), property, outError);
     }
     std::string s;
-    if (!ParseQuotedString(value, s))
-    {
-        if (outError)
-            *outError = "Name.value must be a quoted string";
+    if (!ParseQuotedString(value, s, outError))
         return false;
-    }
-    Components::Name nm{};
-    std::memset(nm.value, 0, sizeof(nm.value));
-    const size_t maxCopy = sizeof(nm.value) - 1;
-    const size_t toCopy = std::min(maxCopy, s.size());
-    std::memcpy(nm.value, s.data(), toCopy);
-    nm.value[toCopy] = '\0';
-    world.AddComponentImmediate(entity, nm);
+    world.AddComponentImmediate(entity, Components::MakeName(s));
     return true;
 }
 
@@ -648,6 +717,44 @@ std::span<const std::string_view> TransformSchema::GetFormFields() const
     return kTransformFormFields;
 }
 
+// Whether `left` and `right` differ by no more than the rounding of a Transform's rotation and scale, for a value that
+// is computed at the size `magnitude`. One edit of the rotation moves a scale by at most 2 units in the last place, and
+// 1000 edits by at most 61 (measured with random rotations, and scales from 0.001 to 1000).
+static bool DiffersByRoundingOnly(float left, float right, float magnitude)
+{
+    constexpr float kMaxUnits = 64.0f;
+    return std::abs(left - right) <= kMaxUnits * std::numeric_limits<float>::epsilon() * magnitude;
+}
+
+bool TransformSchema::IsSameFieldValue(std::string_view property, std::string_view left, std::string_view right) const
+{
+    if (left == right)
+        return true;
+    if (property == "scale")
+    {
+        // Each axis is the length of its own basis column.
+        Float3 a;
+        Float3 b;
+        return ParseFloat3(left, a) && ParseFloat3(right, b) &&
+               DiffersByRoundingOnly(a.X, b.X, std::max(a.X, b.X)) &&
+               DiffersByRoundingOnly(a.Y, b.Y, std::max(a.Y, b.Y)) &&
+               DiffersByRoundingOnly(a.Z, b.Z, std::max(a.Z, b.Z));
+    }
+    if (property == "rotation")
+    {
+        // The four numbers are computed together, for a quaternion of the length 1. Rounding can also change all four
+        // signs, at a half turn or a turn by 120 degrees: that is the same rotation.
+        Float4 a;
+        Float4 b;
+        if (!ParseFloat4(left, a) || !ParseFloat4(right, b))
+            return false;
+        const float sign = a.X * b.X + a.Y * b.Y + a.Z * b.Z + a.W * b.W < 0.0f ? -1.0f : 1.0f;
+        return DiffersByRoundingOnly(a.X, sign * b.X, 1.0f) && DiffersByRoundingOnly(a.Y, sign * b.Y, 1.0f) &&
+               DiffersByRoundingOnly(a.Z, sign * b.Z, 1.0f) && DiffersByRoundingOnly(a.W, sign * b.W, 1.0f);
+    }
+    return false;
+}
+
 bool TransformSchema::AddDefault(ECS::World& world, ECS::EntityHandle entity, std::string* outError) const
 {
     (void)outError;
@@ -829,6 +936,17 @@ static bool ParseShadowCasting(std::string_view value, Components::ShadowCasting
     return false;
 }
 
+// True when a line gave a renderer that draws a mesh another model or another submesh. A built-in shape has no submesh.
+static bool DrawsAnotherMesh(const Components::MeshRenderer& before, const Components::MeshRenderer& after)
+{
+    if (before.meshGpuHandleId == 0)
+        return false;
+    if (before.modelAssetGuid != after.modelAssetGuid)
+        return true;
+    return (before.meshId != after.meshId || before.MeshNameId != after.MeshNameId) &&
+           !Engine::Renderer::PrimitiveGenerator::IsPrimitive(after.modelAssetGuid.ToGuid());
+}
+
 bool MeshRendererSchema::ApplyProperty(ECS::World& world,
                                        ECS::EntityHandle entity,
                                        const SceneReadContext& ctx,
@@ -838,6 +956,7 @@ bool MeshRendererSchema::ApplyProperty(ECS::World& world,
 {
     Components::MeshRenderer mr{};
     CopyStoredComponent(mr, world.GetComponent<Components::MeshRenderer>(entity));
+    const Components::MeshRenderer before = mr;
 
     // NOTE: SceneIO lowercases property names. Keep comparisons lowercase for robustness.
     if (property == "meshid")
@@ -899,10 +1018,10 @@ bool MeshRendererSchema::ApplyProperty(ECS::World& world,
 
         // Populate LocalBounds for the primitive so spatial queries
         // (picking, culling, AI LOS, audio occlusion) see real bounds
-        // instead of relying on per-system fallback rules. Only set if
-        // the entity doesn't already have a LocalBounds (preserve any
-        // earlier scene-file overrides).
-        if (!world.GetComponent<Components::LocalBounds>(entity))
+        // instead of relying on per-system fallback rules. Keep the bounds
+        // of an earlier line of the scene file, but not those of another
+        // mesh that the entity drew.
+        if (DrawsAnotherMesh(before, mr) || !world.GetComponent<Components::LocalBounds>(entity))
         {
             world.AddComponentImmediate(entity,
                                         Engine::Renderer::PrimitiveGenerator::MakePrimitiveLocalBounds(rsPtr, primGuid));
@@ -1028,6 +1147,13 @@ bool MeshRendererSchema::ApplyProperty(ECS::World& world,
         return ReportUnknownField(ctx, GetComponentName(), property, outError);
     }
 
+    // The bind takes only a renderer with no handle, and it gives bounds only to an entity that has none.
+    if (property != "meshprimitive" && DrawsAnotherMesh(before, mr))
+    {
+        mr.meshGpuHandleId = 0;
+        world.RemoveComponentImmediate<Components::LocalBounds>(entity);
+    }
+
     world.AddComponentImmediate(entity, mr);
     return true;
 }
@@ -1096,7 +1222,6 @@ bool MorphTargetWeightsSchema::ApplyProperty(ECS::World& world,
             return false;
         morph.weights[index] = weight;
         morph.weightCount = std::max(morph.weightCount, index + 1u);
-        ++morph.version;
     }
     else
     {
@@ -1274,8 +1399,9 @@ bool PhysicsBodySchema::ApplyProperty(ECS::World& world,
     Components::PhysicsBody b{};
     CopyStoredComponent(b, world.GetComponent<Components::PhysicsBody>(entity));
 
-    // A scene stores authoring data only; the handles are the physics world's.
-    Components::ClearPhysicsBodyRuntimeState(b);
+    // The object owns its body in the physics world. PhysicsInitSystem builds the body again from the new values and
+    // destroys the old one, so the handles stay.
+    b.initialized = false;
 
     if (property == "motiontype")
     {
@@ -1668,6 +1794,21 @@ bool PhysicsColliderOwnerSchema::Remove(ECS::World& world, ECS::EntityHandle ent
     return true;
 }
 
+// A copy names the copied body only when `body` is in the type's field table. Hidden from the Inspector.
+constexpr ECS::FieldInfo kPhysicsColliderOwnerFields[] = {
+    {"body", offsetof(Components::PhysicsColliderOwner, body), sizeof(Components::PhysicsColliderOwner::body),
+     ECS::FieldTypeId::EntityHandle, 0, ECS::FieldFlags::Hidden},
+};
+
+bool RegisterPhysicsColliderOwnerFields()
+{
+    ECS::ComponentFieldRegistry::Register(ECS::GetComponentTypeId<Components::PhysicsColliderOwner>(),
+                                          kPhysicsColliderOwnerFields);
+    return true;
+}
+
+[[maybe_unused]] const bool kPhysicsColliderOwnerFieldsRegistered = RegisterPhysicsColliderOwnerFields();
+
 void BoxColliderShapeSchema::Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const
 {
     const auto* c = world.GetComponent<Components::BoxColliderShape>(entity);
@@ -1922,17 +2063,18 @@ class DisabledSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "Disabled"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override { return ECS::GetComponentTypeId<ECS::Disabled>(); }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
-        if (!world.GetComponent<ECS::Disabled>(entity))
-            return;
-        outLines.push_back("Disabled.present = true");
+        if (IsSavedState(world, entity))
+            outLines.push_back("Disabled.present = true");
     }
 
-    bool IsPresent(const ECS::World& world, ECS::EntityHandle entity) const override
+    // The load switches an object off when its parent is not there. The file keeps the switch that it has.
+    bool IsSavedState(const ECS::World& world, ECS::EntityHandle entity) const override
     {
-        return world.GetComponent<ECS::Disabled>(entity) != nullptr;
+        return IsOffInFile(world, entity);
     }
 
     bool ApplyProperty(ECS::World& world,
@@ -2439,10 +2581,69 @@ StarPropertyResult ApplyStarProperty(Components::SkyEnvironment& c, std::string_
     return StarPropertyResult::Applied;
 }
 
+// An aerosol preset by its name (Rendering::kSkyAerosolPresetNames), matched without regard to ASCII case.
+bool ParseAerosolPreset(std::string_view value, Rendering::SkyAerosolPreset& out, std::string* outError)
+{
+    std::string raw(value);
+    std::string quoted;
+    if (ParseQuotedString(value, quoted))
+        raw = quoted;
+    const std::string lowered = ToLowerAscii(raw);
+    for (uint8_t i = 0; i < Rendering::kSkyAerosolPresetCount; ++i)
+    {
+        if (lowered == ToLowerAscii(Rendering::kSkyAerosolPresetNames[i]))
+        {
+            out = static_cast<Rendering::SkyAerosolPreset>(i);
+            return true;
+        }
+    }
+    if (outError)
+    {
+        *outError = "'" + raw + "' is not an aerosol preset; rendering CrispDay. Valid presets: "
+                    "Pristine, CrispDay, TypicalDay, Hazy, Custom.";
+    }
+    return false;
+}
+
+enum class AerosolPropertyResult
+{
+    NotAnAerosolProperty,
+    Applied,
+    Failed,
+};
+
+AerosolPropertyResult ApplyAerosolProperty(Components::SkyEnvironment& c, std::string_view property,
+                                           std::string_view value, std::string* outError)
+{
+    if (property == "aerosolpreset")
+    {
+        if (!ParseAerosolPreset(value, c.AerosolPreset, outError))
+            return AerosolPropertyResult::Failed;
+        if (c.AerosolPreset != Rendering::SkyAerosolPreset::Custom)
+            c.AerosolOpticalDepth = Rendering::SkyAerosolOpticalDepthForPreset(c.AerosolPreset);
+        return AerosolPropertyResult::Applied;
+    }
+    if (property == "aerosolopticaldepth")
+    {
+        if (!ParseClampedFloat(value, c.AerosolOpticalDepth, Rendering::SkyAerosol::kMinOpticalDepth,
+                               Rendering::SkyAerosol::kMaxOpticalDepth, outError))
+            return AerosolPropertyResult::Failed;
+        return AerosolPropertyResult::Applied;
+    }
+    return AerosolPropertyResult::NotAnAerosolProperty;
+}
+
 class SkyEnvironmentSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "SkyEnvironment"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::SkyEnvironment>();
+    }
+
+    // The sun light line names an entity.
+    bool LinesFollowComponentBytes() const override { return false; }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -2464,6 +2665,10 @@ class SkyEnvironmentSchema final : public ISceneComponentSchema
         outLines.push_back(std::string("SkyEnvironment.AnimateTimeOfDay = ") + (c->AnimateTimeOfDay ? "true" : "false"));
         outLines.push_back(std::string("SkyEnvironment.TimeOfDayCycleSeconds = ") + FormatFloat(c->TimeOfDayCycleSeconds));
         outLines.push_back(std::string("SkyEnvironment.SkyExposureTrim = ") + FormatFloat(c->SkyExposureTrim));
+        outLines.push_back(std::string("SkyEnvironment.AerosolPreset = ") +
+                           std::string(Rendering::SkyAerosolPresetName(c->AerosolPreset)));
+        if (c->AerosolPreset == Rendering::SkyAerosolPreset::Custom || ctx.WriteEveryField)
+            outLines.push_back(std::string("SkyEnvironment.AerosolOpticalDepth = ") + FormatFloat(c->AerosolOpticalDepth));
         outLines.push_back(std::string("SkyEnvironment.IblIntensity = ") + FormatFloat(c->IblIntensity));
         outLines.push_back(std::string("SkyEnvironment.IblLowerHemisphereDarkness = ") + FormatFloat(c->IblLowerHemisphereDarkness));
         outLines.push_back(std::string("SkyEnvironment.IblHeightCorrection = ") + (c->IblHeightCorrection ? "true" : "false"));
@@ -2477,10 +2682,8 @@ class SkyEnvironmentSchema final : public ISceneComponentSchema
         outLines.push_back(std::string("SkyEnvironment.GradientSkyIntensity = ") + FormatFloat(c->GradientSkyIntensity));
         outLines.push_back(std::string("SkyEnvironment.BelowHorizonMode = ") + std::to_string(static_cast<uint32_t>(c->BelowHorizonMode)));
         outLines.push_back(std::string("SkyEnvironment.GroundHazeStrength = ") + FormatFloat(c->GroundHazeStrength));
-        if (std::string sunLightRef = FormatEntityReferenceForSave(ctx, c->SunLight); !sunLightRef.empty())
+        if (std::string sunLightRef = FormatEntityFieldForSave(ctx, c->SunLight); !sunLightRef.empty())
             outLines.push_back(std::string("SkyEnvironment.SunLight = ") + sunLightRef);
-        else if (!c->SunLight.IsValid() && ctx.WriteEveryField)
-            outLines.push_back("SkyEnvironment.SunLight = \"\"");
         outLines.push_back(std::string("SkyEnvironment.TimeOfDayDrivesSunLight = ") + (c->TimeOfDayDrivesSunLight ? "true" : "false"));
         outLines.push_back(std::string("SkyEnvironment.DriveSunColor = ") + (c->DriveSunColor ? "true" : "false"));
         outLines.push_back(std::string("SkyEnvironment.SunIlluminanceSource = ") +
@@ -2594,6 +2797,15 @@ class SkyEnvironmentSchema final : public ISceneComponentSchema
     {
         Components::SkyEnvironment c{};
         CopyStoredComponent(c, world.GetComponent<Components::SkyEnvironment>(entity));
+
+        if (const AerosolPropertyResult aerosol = ApplyAerosolProperty(c, property, value, outError);
+            aerosol != AerosolPropertyResult::NotAnAerosolProperty)
+        {
+            if (aerosol == AerosolPropertyResult::Failed)
+                return false;
+            world.AddComponentImmediate(entity, c);
+            return true;
+        }
 
         if (property == "timeofdayhours")
         {
@@ -3623,6 +3835,10 @@ class AmbientLightSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "AmbientLight"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::AmbientLight>();
+    }
 
     void Serialize(const ECS::World& world,
                    ECS::EntityHandle entity,
@@ -3757,6 +3973,10 @@ class SkyboxSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "Skybox"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::Skybox>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -3779,19 +3999,9 @@ class SkyboxSchema final : public ISceneComponentSchema
         const bool hasPath = c->HDRIPath[0] != '\0';
         if (hasGuid || hasPath || ctx.WriteEveryField)
         {
-            GUID g = GUID::Null();
-            if (hasGuid)
-            {
-                try
-                {
-                    g = GUID(std::string(c->GetHDRIAssetGuid()));
-                }
-                catch (...)
-                {
-                }
-            }
+            const GUID guid = hasGuid ? GUID(std::string(c->GetHDRIAssetGuid())) : GUID::Null();
             outLines.push_back(std::string("Skybox.HDRI = ") +
-                               FormatAssetReferenceForSave(ctx, g, c->GetHDRIPath()));
+                               FormatAssetReferenceForSave(ctx, guid, c->GetHDRIPath()));
         }
     }
 
@@ -3828,24 +4038,16 @@ class SkyboxSchema final : public ISceneComponentSchema
         else if (property == "resolution")
         {
             std::string s;
-            if (!ParseQuotedString(value, s))
-            {
-                if (outError)
-                    *outError = "Skybox.Resolution must be a quoted string";
+            if (!ParseQuotedString(value, s, outError))
                 return false;
-            }
             std::memset(c.Resolution, 0, sizeof(c.Resolution));
             std::memcpy(c.Resolution, s.data(), std::min(sizeof(c.Resolution) - 1, s.size()));
         }
         else if (property == "sourceslug")
         {
             std::string s;
-            if (!ParseQuotedString(value, s))
-            {
-                if (outError)
-                    *outError = "Skybox.SourceSlug must be a quoted string";
+            if (!ParseQuotedString(value, s, outError))
                 return false;
-            }
             std::memset(c.SourceSlug, 0, sizeof(c.SourceSlug));
             std::memcpy(c.SourceSlug, s.data(), std::min(sizeof(c.SourceSlug) - 1, s.size()));
         }
@@ -3854,12 +4056,8 @@ class SkyboxSchema final : public ISceneComponentSchema
             // Legacy split form — accept for back-compat with scenes saved
             // before HDRI consolidation. New saves emit `Skybox.HDRI` instead.
             std::string s;
-            if (!ParseQuotedString(value, s))
-            {
-                if (outError)
-                    *outError = "Skybox.HDRIAssetGuid must be a quoted string";
+            if (!ParseQuotedString(value, s, outError))
                 return false;
-            }
             std::memset(c.HDRIAssetGuid, 0, sizeof(c.HDRIAssetGuid));
             std::memcpy(c.HDRIAssetGuid, s.data(), std::min(sizeof(c.HDRIAssetGuid) - 1, s.size()));
         }
@@ -3867,12 +4065,8 @@ class SkyboxSchema final : public ISceneComponentSchema
         {
             // Legacy split form — see hdriassetguid above.
             std::string s;
-            if (!ParseQuotedString(value, s))
-            {
-                if (outError)
-                    *outError = "Skybox.HDRIPath must be a quoted string";
+            if (!ParseQuotedString(value, s, outError))
                 return false;
-            }
             std::memset(c.HDRIPath, 0, sizeof(c.HDRIPath));
             std::memcpy(c.HDRIPath, s.data(), std::min(sizeof(c.HDRIPath) - 1, s.size()));
         }
@@ -3938,18 +4132,11 @@ class SkyboxSchema final : public ISceneComponentSchema
         const auto* c = world.GetComponent<Components::Skybox>(entity);
         if (!c || !visitor || c->HDRIAssetGuid[0] == '\0')
             return;
-        GUID g = GUID::Null();
-        try
-        {
-            g = GUID(std::string(c->GetHDRIAssetGuid()));
-        }
-        catch (...)
-        {
-        }
-        if (!g.IsNull())
+        const GUID guid(std::string(c->GetHDRIAssetGuid()));
+        if (!guid.IsNull())
         {
             const std::string_view path = c->GetHDRIPath();
-            visitor(g, AssetType::Texture, path, "hdri");
+            visitor(guid, AssetType::Texture, path, "hdri");
         }
     }
 
@@ -3985,6 +4172,10 @@ class CameraSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "Camera"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::Camera>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -4334,6 +4525,7 @@ class LightSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "Light"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override { return ECS::GetComponentTypeId<Components::Light>(); }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -4917,8 +5109,7 @@ static bool ApplyAnimatorProperty(ECS::World& world, ECS::EntityHandle entity,
     if (!ParseAnimatorProperty(c, ctx, component, property, value, outError)) return false;
     if (sourceProperty && (property != "clipsourcemodelguid" || !c.clipSourceModelGuid.IsNull()))
     {
-        // SceneIO diagnoses a failed group by retrying individual properties.
-        // Do not let that fallback install half of an invalid source pair.
+        // One line alone is half of a source. Only a block installs the pair (ApplyProperties).
         if (outError) *outError = "Animator: embedded model/index assignments must be applied together";
         return false;
     }
@@ -4930,6 +5121,10 @@ class AnimatorSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "Animator"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::Animator>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -5042,10 +5237,18 @@ class AnimatorSchema final : public ISceneComponentSchema
         Components::Animator staged{};
         CopyStoredComponent(staged, world.GetComponent<Components::Animator>(entity));
         bool source = false, clip = false;
-        for (const auto& [name, value] : props)
+        std::size_t clipLine = props.empty() ? 0 : props.size() - 1; // the last line that sets the clip or its source
+        std::size_t sourceLine = clipLine;                           // the last line that sets the source
+        for (std::size_t i = 0; i < props.size(); ++i)
         {
-            source |= name == "clipsourcemodelguid" || name == "clipsourceanimationindex";
+            const std::string_view name = props[i].first;
+            const bool setsSource = name == "clipsourcemodelguid" || name == "clipsourceanimationindex";
+            source |= setsSource;
             clip |= name == "clipguid";
+            if (setsSource || name == "clipguid")
+                clipLine = i;
+            if (setsSource)
+                sourceLine = i;
         }
         if (source && !clip) staged.clipGuid.Clear();
         if (clip && !source) staged.ClearClipSource();
@@ -5059,7 +5262,11 @@ class AnimatorSchema final : public ISceneComponentSchema
         }
         if (!CompleteAnimatorClipSource(staged, outError))
         {
-            if (outFailedIndex) *outFailedIndex = props.empty() ? 0 : props.size() - 1;
+            // Half of a source never applies, so its line is the refused one and a clip beside it stays.
+            const bool halfSource =
+                staged.clipSourceModelGuid.IsNull() != (staged.clipSourceAnimationIndex == UINT32_MAX);
+            if (outFailedIndex)
+                *outFailedIndex = halfSource ? sourceLine : clipLine;
             return false;
         }
         world.AddComponentImmediate(entity, staged);
@@ -5210,35 +5417,6 @@ class GameLogicGraphRefSchema final : public ISceneComponentSchema
     }
 };
 
-// Legacy alias: loads scenes saved with the old "ModelAnimationPlayback" name.
-class ModelAnimationPlaybackLegacySchema final : public ISceneComponentSchema
-{
-  public:
-    std::string_view GetComponentName() const override { return "ModelAnimationPlayback"; }
-    void Serialize(const ECS::World&, ECS::EntityHandle, const SceneWriteContext&, std::vector<std::string>&) const override {}
-
-    bool ApplyProperty(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,
-                       std::string_view property, std::string_view value,
-                       std::string* outError) const override
-    {
-        return ApplyAnimatorProperty(world, entity, ctx, GetComponentName(), property, value, outError);
-    }
-
-    bool AddDefault(ECS::World& world, ECS::EntityHandle entity, std::string* /*outError*/) const override
-    {
-        if (world.GetComponent<Components::Animator>(entity))
-            return true;
-        world.AddComponentImmediate(entity, Components::Animator{});
-        return true;
-    }
-
-    bool Remove(ECS::World& world, ECS::EntityHandle entity) const override
-    {
-        world.RemoveComponentImmediate<Components::Animator>(entity);
-        return true;
-    }
-};
-
 class ValueCurveSchema final : public ISceneComponentSchema
 {
   public:
@@ -5257,13 +5435,14 @@ class ValueCurveSchema final : public ISceneComponentSchema
 
     static bool TryParseShapeMode(std::string_view name, Components::ValueCurveShapeMode& out)
     {
-        const std::string raw = ToLowerAscii(UnquoteValue(name));
-        if (raw == "keycurve" || raw == "keys" || raw == "curve" || raw == "mathcurve")
+        const std::string raw = UnquoteValue(name);
+        if (EqualsIgnoreCase(raw, "keycurve") || EqualsIgnoreCase(raw, "keys") || EqualsIgnoreCase(raw, "curve") ||
+            EqualsIgnoreCase(raw, "mathcurve"))
         {
             out = Components::ValueCurveShapeMode::KeyCurve;
             return true;
         }
-        if (raw == "cubicbezier" || raw == "bezier" || raw == "cubic")
+        if (EqualsIgnoreCase(raw, "cubicbezier") || EqualsIgnoreCase(raw, "bezier") || EqualsIgnoreCase(raw, "cubic"))
         {
             out = Components::ValueCurveShapeMode::CubicBezier;
             return true;
@@ -5307,93 +5486,61 @@ class ValueCurveSchema final : public ISceneComponentSchema
         return false;
     }
 
-    static std::string_view ToTargetName(Components::ValueCurveTarget target)
+    static std::span<const ECS::EnumNameValue> ReflectedTargetEnumNames()
     {
-        using Target = Components::ValueCurveTarget;
-        switch (target)
-        {
-        case Target::None:
-            return "none";
-        case Target::TransformPositionX:
-            return "transformPositionX";
-        case Target::TransformPositionY:
-            return "transformPositionY";
-        case Target::TransformPositionZ:
-            return "transformPositionZ";
-        case Target::TransformScaleX:
-            return "transformScaleX";
-        case Target::TransformScaleY:
-            return "transformScaleY";
-        case Target::TransformScaleZ:
-            return "transformScaleZ";
-        case Target::LightIntensity:
-            return "lightIntensity";
-        case Target::PostProcessWeight:
-            return "postProcessWeight";
-        default:
-            return "none";
-        }
+        const ECS::FieldInfo* field =
+            ECS::ComponentFieldRegistry::FindField(ECS::GetComponentTypeId<Components::ValueCurve>(), "Target");
+        return field ? field->EnumNames : std::span<const ECS::EnumNameValue>{};
     }
 
-    static bool TryParseTarget(std::string_view name, Components::ValueCurveTarget& out)
+    // Saved scene spelling: the reflected enumerator name with its first ASCII letter lowered.
+    static std::string ToSavedTargetName(std::string_view enumeratorName)
     {
-        using Target = Components::ValueCurveTarget;
-        if (name == "none")
+        if (enumeratorName.empty())
+            return {};
+        std::string saved(enumeratorName);
+        saved[0] = ToLowerAscii(enumeratorName.substr(0, 1))[0];
+        return saved;
+    }
+
+    // Saved name of `target`; a value outside the reflected ValueCurve::Target enum saves as "none".
+    static std::string ToTargetName(Components::ValueCurveTarget target)
+    {
+        const auto rawTarget = static_cast<std::int64_t>(target);
+        for (const ECS::EnumNameValue& entry : ReflectedTargetEnumNames())
         {
-            out = Target::None;
-            return true;
+            if (entry.Value == rawTarget)
+                return ToSavedTargetName(entry.Name);
         }
-        if (name == "transformpositionx")
+        return "none";
+    }
+
+    // Enumerator matching `name` ignoring ASCII case, or nullopt when absent.
+    static std::optional<Components::ValueCurveTarget> FindTargetValue(std::string_view name)
+    {
+        for (const ECS::EnumNameValue& entry : ReflectedTargetEnumNames())
         {
-            out = Target::TransformPositionX;
-            return true;
+            if (EqualsIgnoreCase(name, entry.Name))
+                return static_cast<Components::ValueCurveTarget>(entry.Value);
         }
-        if (name == "transformpositiony")
-        {
-            out = Target::TransformPositionY;
-            return true;
-        }
-        if (name == "transformpositionz")
-        {
-            out = Target::TransformPositionZ;
-            return true;
-        }
-        if (name == "transformscalex")
-        {
-            out = Target::TransformScaleX;
-            return true;
-        }
-        if (name == "transformscaley")
-        {
-            out = Target::TransformScaleY;
-            return true;
-        }
-        if (name == "transformscalez")
-        {
-            out = Target::TransformScaleZ;
-            return true;
-        }
-        if (name == "lightintensity")
-        {
-            out = Target::LightIntensity;
-            return true;
-        }
-        if (name == "postprocessweight")
-        {
-            out = Target::PostProcessWeight;
-            return true;
-        }
-        if (name == "postprocessexposure")
-        {
-            // Exposure moved off the volume onto the camera; the old curve target no longer exists.
-            // Migrate legacy scenes to an inert target rather than failing the load.
-            out = Target::None;
-            return true;
-        }
-        return false;
+        return std::nullopt;
+    }
+
+    static std::string FormatUnknownTargetError()
+    {
+        const std::span<const ECS::EnumNameValue> enumNames = ReflectedTargetEnumNames();
+        std::vector<std::string> names;
+        names.reserve(enumNames.size());
+        for (const ECS::EnumNameValue& entry : enumNames)
+            names.push_back(ToSavedTargetName(entry.Name));
+        return "ValueCurve.target must be one of: " + Join(names, ", ");
     }
 
     std::string_view GetComponentName() const override { return "ValueCurve"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::ValueCurve>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -5412,7 +5559,7 @@ class ValueCurveSchema final : public ISceneComponentSchema
         outLines.push_back((prefix + "loop = ") + (c->Loop ? "true" : "false"));
         outLines.push_back((prefix + "pingPong = ") + (c->PingPong ? "true" : "false"));
         outLines.push_back((prefix + "applyToTarget = ") + (c->ApplyToTarget ? "true" : "false"));
-        outLines.push_back((prefix + "target = ") + std::string(ToTargetName(c->Target)));
+        outLines.push_back((prefix + "target = ") + ToTargetName(c->Target));
         outLines.push_back((prefix + "durationSeconds = ") + FormatFloat(c->DurationSeconds));
         outLines.push_back((prefix + "startValue = ") + FormatFloat(c->StartValue));
         outLines.push_back((prefix + "endValue = ") + FormatFloat(c->EndValue));
@@ -5472,13 +5619,15 @@ class ValueCurveSchema final : public ISceneComponentSchema
         }
         else if (property == "target")
         {
-            const std::string raw = ToLowerAscii(UnquoteValue(value));
-            if (!TryParseTarget(raw, c.Target))
+            const std::string raw = UnquoteValue(value);
+            const std::optional<Components::ValueCurveTarget> parsedTarget = FindTargetValue(raw);
+            if (!parsedTarget)
             {
                 if (outError)
-                    *outError = "ValueCurve.target must be a known target name";
+                    *outError = FormatUnknownTargetError();
                 return false;
             }
+            c.Target = *parsedTarget;
         }
         else if (property == "durationseconds")
         {
@@ -5573,8 +5722,7 @@ class ValueCurveSchema final : public ISceneComponentSchema
         }
         else if (property == "curve")
         {
-            const std::string raw = ToLowerAscii(UnquoteValue(value));
-            if (raw == "custom")
+            if (EqualsIgnoreCase(UnquoteValue(value), "custom"))
             {
                 c.ShapeMode = Components::ValueCurveShapeMode::CubicBezier;
                 c.UseBuiltinEasing = false;
@@ -5656,6 +5804,10 @@ class PostProcessVolumeSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "PostProcessVolume"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::PostProcessVolume>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -5993,6 +6145,10 @@ class WindVolumeSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "WindVolume"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::WindVolume>();
+    }
 
     void Serialize(const ECS::World& world,
                    ECS::EntityHandle entity,
@@ -6017,6 +6173,16 @@ class WindVolumeSchema final : public ISceneComponentSchema
         outLines.push_back("WindVolume.turbulence = " + FormatFloat(c->Turbulence));
         outLines.push_back("WindVolume.gustFrequency = " + FormatFloat(c->GustFrequency));
         outLines.push_back("WindVolume.gustScale = " + FormatFloat(c->GustScale));
+        outLines.push_back("WindVolume.gustSeed = " + FormatFloat(c->GustSeed));
+        outLines.push_back("WindVolume.layerCount = " + std::to_string(c->LayerCount));
+        for (uint32 index = 0; index < Components::kMaxWindVolumeLayers; ++index)
+        {
+            const auto& layer = c->Layers[index];
+            const std::string prefix = "WindVolume.layers" + std::to_string(index);
+            outLines.push_back(prefix + ".height = " + FormatFloat(layer.Height));
+            outLines.push_back(prefix + ".blowsToward = " + FormatFloat(layer.BlowsToward));
+            outLines.push_back(prefix + ".speed = " + FormatFloat(layer.Speed));
+        }
     }
 
     bool ApplyProperty(ECS::World& world,
@@ -6029,6 +6195,11 @@ class WindVolumeSchema final : public ISceneComponentSchema
         Components::WindVolume c{};
         CopyStoredComponent(c, world.GetComponent<Components::WindVolume>(entity));
 
+        if (property == "gustseed" || property == "layercount" || property.starts_with("layers"))
+        {
+            const ReflectionSceneSchema schema(ECS::GetComponentTypeId<Components::WindVolume>(), "WindVolume");
+            return schema.ApplyProperty(world, entity, ctx, property, value, outError);
+        }
         if (property == "isglobal")
         {
             if (!ParseBool(value, c.IsGlobal, outError))
@@ -6160,6 +6331,20 @@ class BloomEffectSchema final : public ISceneComponentSchema
 
   public:
     std::string_view GetComponentName() const override { return "BloomEffect"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::BloomEffect>();
+    }
+
+    void EnumerateAssetReferences(const ECS::World& world, ECS::EntityHandle entity,
+                                  const AssetRefVisitor& visitor) const override
+    {
+        const auto* c = world.GetComponent<Components::BloomEffect>(entity);
+        if (!c || !visitor || c->LensDirtTexture.IsNull())
+            return;
+
+        visitor(c->LensDirtTexture.ToGuid(), AssetType::Texture, std::string_view{}, "lensdirttexture");
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -6434,6 +6619,20 @@ class CubeLutEffectSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "CubeLutEffect"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::CubeLutEffect>();
+    }
+
+    void EnumerateAssetReferences(const ECS::World& world, ECS::EntityHandle entity,
+                                  const AssetRefVisitor& visitor) const override
+    {
+        const auto* c = world.GetComponent<Components::CubeLutEffect>(entity);
+        if (!c || !visitor || c->LutAssetGuid.IsNull())
+            return;
+
+        visitor(c->LutAssetGuid.ToGuid(), AssetType::CubeLut, std::string_view{}, "lutasset");
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -6517,6 +6716,10 @@ class HeightFogEffectSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "HeightFogEffect"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::HeightFogEffect>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -6991,6 +7194,10 @@ class AtmosphericCloudLayerSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "AtmosphericCloudLayer"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::AtmosphericCloudLayer>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -7150,6 +7357,10 @@ class VolumetricCloudsSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "VolumetricClouds"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::VolumetricClouds>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -7180,6 +7391,11 @@ class VolumetricCloudsSchema final : public ISceneComponentSchema
         outLines.push_back(std::string("VolumetricClouds.backScattering = ") + FormatFloat(c->BackScattering));
         outLines.push_back(std::string("VolumetricClouds.baseBrightness = ") + FormatFloat(c->BaseBrightness));
         outLines.push_back(std::string("VolumetricClouds.phaseFactor = ") + FormatFloat(c->PhaseFactor));
+        outLines.push_back(std::string("VolumetricClouds.multipleScattering = ") + FormatFloat(c->MultipleScattering));
+        outLines.push_back(std::string("VolumetricClouds.skyLighting = ") + FormatFloat(c->SkyLighting));
+        outLines.push_back(std::string("VolumetricClouds.castShadows = ") + (c->CastShadows ? "true" : "false"));
+        outLines.push_back(std::string("VolumetricClouds.shadowStrength = ") + FormatFloat(c->ShadowStrength));
+        outLines.push_back(std::string("VolumetricClouds.shadowDistance = ") + FormatFloat(c->ShadowDistance));
         outLines.push_back(std::string("VolumetricClouds.timeScale = ") + FormatFloat(c->TimeScale));
         outLines.push_back(std::string("VolumetricClouds.baseSpeed = ") + FormatFloat(c->BaseSpeed));
         outLines.push_back(std::string("VolumetricClouds.detailSpeed = ") + FormatFloat(c->DetailSpeed));
@@ -7339,6 +7555,31 @@ class VolumetricCloudsSchema final : public ISceneComponentSchema
             if (!ParseFloat(value, c.PhaseFactor, outError))
                 return false;
         }
+        else if (property == "multiplescattering")
+        {
+            if (!ParseFloat(value, c.MultipleScattering, outError))
+                return false;
+        }
+        else if (property == "skylighting")
+        {
+            if (!ParseFloat(value, c.SkyLighting, outError))
+                return false;
+        }
+        else if (property == "castshadows")
+        {
+            if (!ParseBool(value, c.CastShadows, outError))
+                return false;
+        }
+        else if (property == "shadowstrength")
+        {
+            if (!ParseFloat(value, c.ShadowStrength, outError))
+                return false;
+        }
+        else if (property == "shadowdistance")
+        {
+            if (!ParseFloat(value, c.ShadowDistance, outError))
+                return false;
+        }
         else if (property == "timescale")
         {
             if (!ParseFloat(value, c.TimeScale, outError))
@@ -7387,6 +7628,10 @@ class VolumetricFogEffectSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "VolumetricFogEffect"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::VolumetricFogEffect>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -7834,6 +8079,10 @@ class SkinnedMeshRendererSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "SkinnedMeshRenderer"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::SkinnedMeshRenderer>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -7909,6 +8158,10 @@ class AudioListenerSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "AudioListener"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::AudioListener>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -7972,6 +8225,10 @@ class LODGroupSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "LODGroup"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::LODGroup>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -8021,6 +8278,10 @@ class VideoTextureSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "VideoTextureComponent"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::VideoTextureComponent>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -8052,23 +8313,15 @@ class VideoTextureSchema final : public ISceneComponentSchema
         if (property == "videopath")
         {
             std::string s;
-            if (!ParseQuotedString(value, s))
-            {
-                if (outError)
-                    *outError = "VideoTextureComponent.videoPath must be a quoted string";
+            if (!ParseQuotedString(value, s, outError))
                 return false;
-            }
             copyString(c.videoPath, sizeof(c.videoPath), s);
         }
         else if (property == "uniformname")
         {
             std::string s;
-            if (!ParseQuotedString(value, s))
-            {
-                if (outError)
-                    *outError = "VideoTextureComponent.uniformName must be a quoted string";
+            if (!ParseQuotedString(value, s, outError))
                 return false;
-            }
             // Scenes saved before the component defaulted to a real material
             // slot name carry "uBaseColor", which no slot resolver recognises.
             // Migrate to the canonical base-color slot on load; the next save
@@ -8226,6 +8479,10 @@ class SplineComponentSchema final : public ISceneComponentSchema
     {
         return ECS::GetComponentTypeId<Components::SplineComponent>();
     }
+
+    // SplineService holds the type, the closed switch and the points. Two splines with equal bytes have one handle, so
+    // they are one spline, and LinesFollowComponentBytes stays true.
+    bool KeepsValuesInStore() const override { return true; }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -8440,15 +8697,7 @@ class SplineComponentSchema final : public ISceneComponentSchema
 
     bool Remove(ECS::World& world, ECS::EntityHandle entity) const override
     {
-        if (const auto* c = world.GetComponent<Components::SplineComponent>(entity))
-        {
-            if (auto* svc = SplineECS::SplineService::TryGet())
-            {
-                SplineECS::SplineHandle h{c->SplineDataIndex, c->SplineDataGeneration};
-                if (svc->IsValid(h))
-                    svc->DestroySpline(h);
-            }
-        }
+        // The world's remove hook frees the points (SplineECS::SplineService::RegisterWorldHooks).
         world.RemoveComponentImmediate<Components::SplineComponent>(entity);
         return true;
     }
@@ -8591,7 +8840,6 @@ void RegisterBuiltInSceneSchemas()
     SceneSchemaRegistry::Register(std::make_unique<AnimatorSchema>());
     SceneSchemaRegistry::Register(std::make_unique<GameLogicGraphRefSchema>());
     SceneSchemaRegistry::Register(std::make_unique<ValueCurveSchema>());
-    SceneSchemaRegistry::Register(std::make_unique<ModelAnimationPlaybackLegacySchema>());
     SceneSchemaRegistry::Register(std::make_unique<SkinnedMeshRendererSchema>());
     SceneSchemaRegistry::Register(std::make_unique<AudioListenerSchema>());
     SceneSchemaRegistry::Register(std::make_unique<LODGroupSchema>());

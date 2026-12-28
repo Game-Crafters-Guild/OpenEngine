@@ -1,6 +1,5 @@
 #include "Prefabs/PrefabService.h"
 
-#include "Editor/Hierarchy/HierarchyOrdering.h"
 #include "SceneView/SceneViewNoticeOverlay.h"
 
 #include "Assets/AssetManager.h"
@@ -10,7 +9,6 @@
 #include "Scene/PrefabAuthoring.h"
 
 #include <format>
-#include <span>
 
 namespace GameEngine::Editor
 {
@@ -40,8 +38,6 @@ ECS::EntityHandle PrefabService::Place(ECS::World& world, const std::filesystem:
         ShowSceneViewNotice(std::format("{} could not be placed. The log names the cause and the fix.", fileName));
         return {};
     }
-    if (!parent.IsValid())
-        AppendUnorderedRootsToHierarchyEnd(world, std::span(&root, 1));
     return root;
 }
 

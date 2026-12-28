@@ -47,12 +47,13 @@ A save writes `Transform.basis` when the cosine of the angle between two columns
 
 - The ECS component holding the **world-space** `Position` and `Basis` of an entity.
 - Required by `Transform`. ECS adds `WorldTransform` automatically when an entity gains a `Transform`, and refuses to remove `WorldTransform` while `Transform` stays on the entity. Remove `Transform` first to remove `WorldTransform`.
-- Owned and maintained **only** by `TransformHierarchySystem` (and possibly physics/animation systems in clearly defined ways).
+- Owned and maintained by `TransformHierarchySystem`, and for an entity that a simulation step moves by `StepPoseBlendSystem`, which draws it between its last two step poses (see [time and the simulation clock](./time-and-the-simulation-clock.mdx)); physics and navigation write the poses of their own entities.
 - Consumers such as:
   - Render extraction / GPUScene upload,
   - World bounds / culling systems,
-  - Physics or gameplay code that needs world-space transforms,
+  - Frame systems and gameplay code that runs once a frame,
   should read from `WorldTransform`, not from `Transform`.
+- A simulation system reads `Transform`, the pose of the last step, and `Components::ComputeWorldPose(world, entity)` for the world pose of a child. `WorldTransform` holds the pose that the frame draws. Inside the steps of a frame it holds the pose from before the frame's first step, so a second step in the frame reads an old pose. A character and a body that physics moves have the pose of the last step there too, see [Which pose to read](./time-and-the-simulation-clock.mdx#which-pose-to-read).
 
 ### Parent
 
@@ -66,7 +67,7 @@ A save writes `Transform.basis` when the cosine of the angle between two columns
 - Run once per frame after local transform writers.
 - Write `WorldTransform`, which every entity with a `Transform` holds from the moment it gains the `Transform` (`Transform` requires it, so no pass adds it later).
 - Resolve every entity **without a `Parent` component** on the flat parallel pass: `WorldTransform = Transform` for changed chunks only, spread across the job system. This holds whether or not hierarchies exist elsewhere in the world, so adding one parented entity never slows the rest of the world down.
-- Keep a cached direct entity-index lookup and parent-to-child topology for the **hierarchy members**: the entities that have a `Parent` component and the roots above them. Rebuild it only after a `Parent` edit or an ECS structural change.
+- Keep a cached direct entity-index lookup and parent-to-child topology for the **hierarchy members**: the entities that have a `Parent` component and the roots above them. Rebuild it only when an entity gains or loses a `Parent` or gets another parent, or when a root with children is destroyed or moves to another place in storage. A component added to or removed from an entity with a `Parent` keeps the topology.
 - On ordinary transform edits:
   1. Use `Changed<Transform>` to skip unchanged chunks of entities with a `Parent`, and compare cached local matrices to find the exact entities that changed.
   2. Add the hierarchy roots whose world matrix the flat pass just changed.
@@ -88,7 +89,7 @@ A still frame costs nothing beyond the changed-chunk checks. Multiple edited ent
 1. **Local-space updaters** run first
    - Movement / animation / gameplay systems that modify `Transform` (local) run **before** the hierarchy system.
 2. **TransformHierarchySystem** runs next
-   - Computes `WorldTransform` for all entities using `Transform` + `Parent`.
+   - Computes `WorldTransform` for all entities using `Transform` + `Parent`; `StepPoseBlendSystem` draws the entities that a simulation step moves, and the hierarchy's late pass composes their children.
 3. **World-space consumers** run after
    - Systems that depend on world-space data (e.g., bounds computation, visibility/culling, GPUScene transform upload, editor gizmo placement) read `WorldTransform`.
 
@@ -111,9 +112,21 @@ Concretely, the order relative to the rendering systems is:
   - When `Parent` changes at runtime, the system recomputes `WorldTransform` using the new hierarchy on the next update.
   - In the editor, this makes drag-and-drop reparenting in the hierarchy immediately visible via child movement.
 
+## Set a parent from a script
+
+A script sets the parent of an entity that exists with `HierarchyApi.SetParent(world, entity, parent, keepWorldPose)`. In native code, the call is `GE_Hierarchy_SetParent` (`Scripting/HierarchyABI.h`), and engine code calls `Components::SetParent` (`Components/HierarchyQueries.h`). The call changes the hierarchy at once, on the main thread.
+
+- With `keepWorldPose`, the entity stays where the last `TransformHierarchySystem` pass put it, and its `Transform` becomes the local pose that holds it there under the new parent.
+- Without it, the `Transform` stays, so the entity takes its place under the new parent.
+- `Entity.None` (0) as the parent moves the entity to the scene root.
+- A parent that is the entity or under it is refused, and so is a parent whose chain holds more than 256 entities before a root, so a script cannot make a cycle.
+
+A move that is a jump, such as a teleport or a reparent without `keepWorldPose`, draws a motion streak for one frame, from the old place to the new one. A jump in a step (`OnFixedUpdate` or a simulation system) also shows as a slide: the frames up to the next step draw the places between the old one and the new one. Call `HierarchyApi.CutTransformHistory(world, root)` (`GE_Hierarchy_CutTransformHistory`) in the step or the frame of the jump: the next frame draws `root` and every entity under it at the new place, with no motion. In a step, `ComponentType<Transform>.Set` applies after the physics step, so a kinematic body that it moves is drawn at its new place one frame later, and with a streak in spite of the call. Move the body with a `ref Transform` in a `[SimulationSystem]` instead. Then make the call in `OnFixedUpdate` of the same step and not inside `Execute`, because the call changes the chunks that `Execute` walks. The cut does not reach physics: a kinematic body under `root` moves by velocity across the jump and can push the bodies on its way. To move a held item between the hands of a character, use [the bone socket calls](../animation/bone-sockets.mdx#hold-drop-and-swap-from-a-script), which also cut the history.
+
 ## Who reads WorldTransform
 
-Render extraction reads `WorldTransform` when it uploads GPUScene rows, and views and
-cameras read it for their world placement. Both observe the propagation order above, so
-a system that wants the world matrix of an entity it just moved must run after
-`TransformHierarchySystem`, not before it.
+Render extraction reads `WorldTransform` when it uploads GPUScene rows, and runs after
+`TransformHierarchySystem`. The editor's Game view and the Player read the active camera's
+`WorldTransform` when they draw the frame, after every system of the frame. A system that
+wants the world matrix of an entity it just moved must run after `TransformHierarchySystem`,
+not before it.

@@ -5,7 +5,10 @@
 //    compute workers; the cap holds under many producers; queued jobs hold no
 //    thread; cancellation releases exactly the slot a job took; handles are
 //    graph dependencies; inline pools run at Submit; the pool's budget caps
-//    the blocking threads; an idle blocking thread holds no registry entry.
+//    the blocking threads; an idle blocking thread holds no registry entry;
+//    waiting on compute tasks, another channel, invalid handles, handles from
+//    a destroyed channel, or handles backed by recycled TaskData (verified in
+//    a fresh process) succeeds.
 //  - JobChannelEnqueueTest (slice S7): Enqueue jobs are never dropped. A
 //    destroyed channel hands its queued Enqueue jobs on to the blocking
 //    threads in order; after the pool's Shutdown() an Enqueue runs on its
@@ -18,10 +21,14 @@
 //    the blocking threads are joined; a Submit or an Enqueue racing Shutdown
 //    between the channel's lock and the blocking threads' FIFO is handed back
 //    to its caller (the Submit cancelled, the Enqueue run there once).
+//  - JobChannelWaitDeathTest: waiting on a task of the same JobChannel asserts
+//    in Debug builds (Submit, Enqueue, refused post-shutdown Enqueue, inline
+//    mode, nested channel execution, and OnComplete callbacks).
 
 #include "JobSystem/JobChannel.h"
 #include "JobSystem/JobCounter.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "TestPlatform.h"
 
 #include <gtest/gtest.h>
 
@@ -29,10 +36,13 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -127,6 +137,100 @@ void Spin(std::chrono::microseconds duration) {
     }
 }
 
+#if GTEST_HAS_DEATH_TEST
+[[noreturn]] void FailFreshProcessCheck(const char* reason) {
+    std::fprintf(stderr, "RecreatedChannelGetsFreshIdentityAndRecycledTaskDataClearsChannelId failed: %s\n", reason);
+    std::fflush(stderr);
+    std::_Exit(1);
+}
+
+// Runs in a fresh process where TaskDataFreelist() starts empty, so recycled
+// channel TaskData are re-acquired by the subsequent compute batch instead of
+// being masked by clean entries from earlier tests.
+[[noreturn]] void ExitAfterVerifyingRecreatedChannelAndRecycledTaskData() {
+    GameEngine::Tests::DisableAbortDialogs();
+    {
+        constexpr const char kName[] = "Test recreated channel";
+        WorkStealingThreadPool pool(1);
+        std::optional<JobChannel> channel;
+        std::vector<TaskHandle> oldHandles;
+
+        // Destroy and reconstruct JobChannel in the same storage with the same name
+        // so address or name reuse would collide without monotonic ChannelIds.
+        for (int i = 0; i < 8; ++i) {
+            channel.emplace(pool, JobChannelDesc{.Name = kName, .MaxRunning = 1});
+            TaskHandle handle = channel->Submit([i] { return i; });
+            handle.Wait();
+            if (!handle.IsCompleted()) {
+                FailFreshProcessCheck("old channel handle did not complete");
+            }
+            oldHandles.push_back(std::move(handle));
+            channel.reset();
+        }
+
+        channel.emplace(pool, JobChannelDesc{.Name = kName, .MaxRunning = 1});
+        std::atomic<int> waitedOld{0};
+        TaskHandle verifyOld = channel->Submit([&oldHandles, &waitedOld] {
+            for (TaskHandle& handle : oldHandles) {
+                handle.Wait();
+                waitedOld.fetch_add(1);
+            }
+        });
+        verifyOld.Wait();
+        if (!verifyOld.IsCompleted() || waitedOld.load() != static_cast<int>(oldHandles.size())) {
+            FailFreshProcessCheck("recreated channel failed to wait on old channel handles");
+        }
+
+        // Recycle channel TaskData back through the freelist and verify subsequent
+        // compute handles do not inherit a stale ChannelId.
+        oldHandles.clear();
+        verifyOld = TaskHandle();
+        {
+            std::vector<TaskHandle> channelBatch;
+            channelBatch.reserve(16);
+            for (int i = 0; i < 16; ++i) {
+                channelBatch.push_back(channel->Submit([] {}));
+            }
+            for (TaskHandle& handle : channelBatch) {
+                handle.Wait();
+                if (!handle.IsCompleted()) {
+                    FailFreshProcessCheck("channel batch handle did not complete");
+                }
+            }
+        }
+        if (!WaitUntil([&] { return pool.GetTaskDataRegistrySizeForTests() == 0u; })) {
+            FailFreshProcessCheck("task data registry did not drain");
+        }
+
+        std::vector<TaskHandle> computeBatch;
+        computeBatch.reserve(16);
+        for (int i = 0; i < 16; ++i) {
+            computeBatch.push_back(pool.Submit([] {}));
+        }
+        for (TaskHandle& handle : computeBatch) {
+            handle.Wait();
+            if (!handle.IsCompleted()) {
+                FailFreshProcessCheck("compute batch handle did not complete");
+            }
+        }
+
+        std::atomic<int> waitedCompute{0};
+        TaskHandle verifyRecycled = channel->Submit([&computeBatch, &waitedCompute] {
+            for (TaskHandle& handle : computeBatch) {
+                handle.Wait();
+                waitedCompute.fetch_add(1);
+            }
+        });
+        verifyRecycled.Wait();
+        if (!verifyRecycled.IsCompleted() || waitedCompute.load() != static_cast<int>(computeBatch.size())) {
+            FailFreshProcessCheck("channel failed to wait on recycled compute handles");
+        }
+    }
+    std::fflush(stderr);
+    std::_Exit(0);
+}
+#endif
+
 } // namespace
 
 // Four parked channel jobs occupy four blocking threads at once on a pool with
@@ -153,12 +257,12 @@ TEST(JobChannelTest, BlockingJobsNeverOccupyCpuWorkers) {
 
     std::atomic<int> forked{0};
     JobCounter counter;
-    const auto forkStart = SteadyClock::now();
     for (int i = 0; i < 8; ++i) {
         pool.Run([&forked] { forked.fetch_add(1); }, counter);
     }
+    // The waiter runs each fork job that no worker has claimed, so this join returns in every case. The pop count
+    // below shows that no worker took a channel job.
     pool.Wait(counter);
-    EXPECT_LT(SteadyClock::now() - forkStart, 1s) << "the fork waited behind the channel jobs";
     EXPECT_EQ(forked.load(), 8);
 
     gate.Open();
@@ -481,7 +585,7 @@ TEST(JobChannelTest, IdleBlockingThreadFlushesItsCleanupShare) {
         handle.Wait();
         EXPECT_TRUE(handle.IsCompleted());
     }
-    EXPECT_TRUE(WaitUntil([&] { return pool.GetTaskDataRegistrySizeForTests() == baseline; }, 2s))
+    EXPECT_TRUE(WaitUntil([&] { return pool.GetTaskDataRegistrySizeForTests() == baseline; }))
         << "the idle blocking thread still holds " << pool.GetTaskDataRegistrySizeForTests() - baseline
         << " registry entries";
 }
@@ -900,5 +1004,180 @@ TEST(JobChannelShutdownTest, ShutdownCancelsEveryQueuedHandleBeforeRunningAQueue
     channels.clear();
     pool.reset();
 }
+
+TEST(JobChannelTest, ChannelJobMayWaitOnComputeTaskAndInvalidHandle) {
+    WorkStealingThreadPool pool(1);
+    JobChannel channel(pool, {.Name = "Test wait compute", .MaxRunning = 1});
+
+    std::atomic<int> seenResult{0};
+    TaskHandle channelJob = channel.Submit([&pool, &seenResult] {
+        TaskHandle invalid;
+        invalid.Wait();
+
+        TaskHandle compute = pool.Submit([] { return 42; });
+        compute.Wait();
+        int value = 0;
+        if (compute.TryGetResult(value)) {
+            seenResult.store(value);
+        }
+    });
+    channelJob.Wait();
+    EXPECT_TRUE(channelJob.IsCompleted());
+    EXPECT_EQ(seenResult.load(), 42);
+
+    // An exception on a refused post-shutdown Enqueue unwinds the caller's
+    // channel scope cleanly, so waiting on a handle of that channel afterwards
+    // on the calling thread does not false-assert.
+    pool.Shutdown();
+    channel.Enqueue([] { throw std::runtime_error("refused enqueue throw"); });
+    channelJob.Wait();
+    EXPECT_TRUE(channelJob.IsCompleted());
+}
+
+TEST(JobChannelTest, ChannelJobMayWaitOnDifferentChannelTask) {
+    constexpr const char kSharedName[] = "Test shared channel name";
+    WorkStealingThreadPool pool(1, /*blockingThreadBudget=*/2);
+    JobChannel first(pool, {.Name = kSharedName, .MaxRunning = 1});
+    JobChannel second(pool, {.Name = kSharedName, .MaxRunning = 1});
+
+    TaskHandle finishedOnSecond = second.Submit([] { return 17; });
+    finishedOnSecond.Wait();
+    ASSERT_TRUE(finishedOnSecond.IsCompleted());
+
+    std::atomic<int> seenLive{0};
+    std::atomic<int> seenFinished{0};
+    TaskHandle waiter = first.Submit([&second, finishedOnSecond, &seenLive, &seenFinished]() mutable {
+        finishedOnSecond.Wait();
+        int finishedValue = 0;
+        if (finishedOnSecond.TryGetResult(finishedValue)) {
+            seenFinished.store(finishedValue);
+        }
+
+        TaskHandle liveOnSecond = second.Submit([] { return 99; });
+        liveOnSecond.Wait();
+        int liveValue = 0;
+        if (liveOnSecond.TryGetResult(liveValue)) {
+            seenLive.store(liveValue);
+        }
+    });
+    waiter.Wait();
+    EXPECT_TRUE(waiter.IsCompleted());
+    EXPECT_EQ(seenFinished.load(), 17);
+    EXPECT_EQ(seenLive.load(), 99);
+}
+
+#if GTEST_HAS_DEATH_TEST
+TEST(JobChannelTest, RecreatedChannelGetsFreshIdentityAndRecycledTaskDataClearsChannelId) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(ExitAfterVerifyingRecreatedChannelAndRecycledTaskData(), testing::ExitedWithCode(0), "");
+}
+#endif
+
+#if GTEST_HAS_DEATH_TEST && !defined(NDEBUG)
+// A channel job waiting on another task of the same JobChannel asserts even
+// when that target has already finished and MaxRunning > 1, matching
+// TaskHandle::Wait's compute-worker assert.
+TEST(JobChannelWaitDeathTest, WaitOnSameChannelTaskAssertsEvenWhenTerminal) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            GameEngine::Tests::DisableAbortDialogs();
+            WorkStealingThreadPool pool(1);
+            JobChannel channel(pool, {.Name = "Test same channel wait", .MaxRunning = 2});
+            TaskHandle done = channel.Submit([] {});
+            done.Wait(); // off the channel: allowed
+            TaskHandle waiter = channel.Submit([done]() mutable { done.Wait(); });
+            waiter.Wait();
+        },
+        "TaskHandle::Wait on a task of the same JobChannel");
+}
+
+TEST(JobChannelWaitDeathTest, EnqueueJobWaitingOnSameChannelTaskAsserts) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            GameEngine::Tests::DisableAbortDialogs();
+            std::atomic<bool> ran{false};
+            WorkStealingThreadPool pool(1);
+            JobChannel channel(pool, {.Name = "Test same channel enqueue wait", .MaxRunning = 1});
+            TaskHandle done = channel.Submit([] {});
+            done.Wait();
+            channel.Enqueue([done, &ran]() mutable {
+                done.Wait();
+                ran.store(true);
+            });
+            (void)WaitUntil([&] { return ran.load(); });
+        },
+        "TaskHandle::Wait on a task of the same JobChannel");
+}
+
+TEST(JobChannelWaitDeathTest, RefusedEnqueueAfterShutdownWaitingOnSameChannelAsserts) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            GameEngine::Tests::DisableAbortDialogs();
+            WorkStealingThreadPool pool(1);
+            JobChannel channel(pool, {.Name = "Test refused enqueue wait", .MaxRunning = 1});
+            TaskHandle done = channel.Submit([] {});
+            done.Wait();
+            pool.Shutdown();
+            channel.Enqueue([done]() mutable { done.Wait(); });
+        },
+        "TaskHandle::Wait on a task of the same JobChannel");
+}
+
+TEST(JobChannelWaitDeathTest, InlinePoolWaitingOnSameChannelTaskAsserts) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            GameEngine::Tests::DisableAbortDialogs();
+            WorkStealingThreadPool pool(0);
+            JobChannel channel(pool, {.Name = "Test inline wait", .MaxRunning = 1});
+            TaskHandle done = channel.Submit([] {});
+            (void)channel.Submit([done]() mutable { done.Wait(); });
+        },
+        "TaskHandle::Wait on a task of the same JobChannel");
+}
+
+TEST(JobChannelWaitDeathTest, NestedDifferentChannelWaitingOnOuterChannelTaskAsserts) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            GameEngine::Tests::DisableAbortDialogs();
+            WorkStealingThreadPool pool(0);
+            JobChannel outer(pool, {.Name = "Test nested outer", .MaxRunning = 1});
+            JobChannel inner(pool, {.Name = "Test nested inner", .MaxRunning = 1});
+            TaskHandle doneOnOuter = outer.Submit([] {});
+            (void)outer.Submit([&inner, doneOnOuter]() mutable {
+                (void)inner.Submit([doneOnOuter]() mutable { doneOnOuter.Wait(); });
+            });
+        },
+        "TaskHandle::Wait on a task of the same JobChannel");
+}
+
+TEST(JobChannelWaitDeathTest, OnCompleteCallbackWaitingOnSameChannelTaskAsserts) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            GameEngine::Tests::DisableAbortDialogs();
+            Gate gate;
+            std::atomic<bool> callbackRan{false};
+            WorkStealingThreadPool pool(1);
+            JobChannel channel(pool, {.Name = "Test same channel callback wait", .MaxRunning = 1});
+            GateOpener opener{gate};
+            TaskHandle done = channel.Submit([] {});
+            done.Wait();
+            TaskHandle holder = channel.Submit([&gate] { gate.Wait(); });
+            holder.OnComplete([done, &callbackRan]() mutable {
+                done.Wait();
+                callbackRan.store(true);
+            });
+            gate.Open();
+            holder.Wait();
+            (void)WaitUntil([&] { return callbackRan.load(); });
+        },
+        "TaskHandle::Wait on a task of the same JobChannel");
+}
+#endif
 
 } // namespace GameEngine::Tests

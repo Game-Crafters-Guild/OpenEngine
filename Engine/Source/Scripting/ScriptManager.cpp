@@ -1,6 +1,7 @@
 #include "Scripting/ScriptManager.h"
 #include "Core/Engine.h"
 #include "JobSystem/JobChannel.h"
+#include "Scripting/ScriptGeneratorFailures.h"
 #include "Scripting/ScriptTargetFramework.h"
 #include "Assets/Packages/PackageNativeCache.h"
 #include "FileSystem/SharedFileRead.h"
@@ -15,12 +16,15 @@
 #include "Jobs/IncrementalCompileHints.h"
 #include "Jobs/WorkspaceId.h"
 #include "Logger/Logger.h"
+#include "Platform/Environment.h"
 #include "Scripting/PathResolver.h"
 #include "Scripting/ScriptPackageRestore.h"
 #include "Scripting/ScriptsProjectFile.h"
+#include "ScriptBuildInputs.h"
 #include "ScriptPackageRestoreInternal.h"
 #include "ScriptsProjectFileInternal.h"
 #include "Scene/KeptComponentResolver.h"
+#include "Types/PathUtils.h"
 #include <algorithm>
 #include <cassert>
 #include <cctype>
@@ -33,8 +37,6 @@
 #include <utility>
 
 #include "Scripting/ScriptingABI.h"
-
-#include <cstdlib>
 
 #ifdef _WIN32
 #include <libloaderapi.h>
@@ -56,12 +58,13 @@ namespace
 // default context and never unloads) and shared by every ScriptManager of the process.
 std::atomic<ScriptManager::ManagedPostDrain> s_ManagedPostDrain{nullptr};
 
-// A compile that lost to a newer file change reports failure with a
-// "superseded" message (see HotReloadTasks / CompileProject); it is the
-// debounce working as designed and must not log as an error.
+// A compile that lost to a newer file change reports failure with a message that
+// starts with "Compilation superseded" (CompileProject, CompileCsUnit); it is the
+// debounce working as designed and must not log as an error. The text of a compile
+// error can hold the word too, so only the start counts.
 bool IsSupersededCompileResult(const ScriptCompilationResult& result)
 {
-    return result.errorMessage.find("superseded") != String::npos;
+    return result.errorMessage.starts_with("Compilation superseded");
 }
 
 // A reload that was refused before it started.
@@ -131,10 +134,34 @@ bool WriteIfContentDiffers(std::span<const uint8> sourceBytes, const std::filesy
     out.write(reinterpret_cast<const char*>(sourceBytes.data()), static_cast<std::streamsize>(sourceBytes.size()));
     if (!out)
     {
-        outError = "cannot write '" + destination.string() + "'";
+        outError = "cannot write '" + PathToNativeUtf8(destination) + "'";
         return false;
     }
     return true;
+}
+
+// Writes `content` unless the file already holds exactly that; false when the write fails.
+bool WriteTextIfChanged(const std::filesystem::path& path, const std::string& content)
+{
+    String existing;
+    if (std::filesystem::exists(path) && ReadFileTextShared(path, existing) && existing == content)
+        return true;
+    std::ofstream of(path, std::ios::binary | std::ios::trunc);
+    if (!of)
+    {
+        Logger::Log::Error("Failed to write the scripts project file '{}'", PathToNativeUtf8(path));
+        return false;
+    }
+    of << content;
+    return static_cast<bool>(of);
+}
+
+std::filesystem::path PackageAssembliesDirectoryFor(const std::filesystem::path& assembliesDirectory, bool editorKind)
+{
+    std::filesystem::path directory = assembliesDirectory / "Packages";
+    if (editorKind)
+        directory /= "Editor";
+    return directory;
 }
 } // namespace
 
@@ -167,15 +194,18 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
     m_ShuttingDown.store(false, std::memory_order_relaxed);
 
     Logger::Log::Info("Initializing Script Manager");
-    Logger::Log::Info("Workspace root: {}", config.workspaceRoot.string());
-    Logger::Log::Info("Scripts directory: {}", config.scriptsRoot.string());
-    Logger::Log::Info("Assemblies directory: {}", config.assembliesRoot.string());
+    Logger::Log::Info("Workspace root: {}", PathToNativeUtf8(config.workspaceRoot));
+    Logger::Log::Info("Scripts directory: {}", PathToNativeUtf8(config.scriptsRoot));
+    Logger::Log::Info("Assemblies directory: {}", PathToNativeUtf8(config.assembliesRoot));
 
-    m_WorkspaceRoot = config.workspaceRoot;
-    m_ScriptsDirectory = config.scriptsRoot;
-    m_AssembliesDirectory = config.assembliesRoot;
-    m_GeneratedProjectRoot = config.generatedProjectRoot;
-    Logger::Log::Info("Generated scripts project: {}", GeneratedProjectPath().string());
+    {
+        std::lock_guard<std::mutex> lock(m_ProjectPathsMutex);
+        m_WorkspaceRoot = config.workspaceRoot;
+        m_ScriptsDirectory = config.scriptsRoot;
+        m_AssembliesDirectory = config.assembliesRoot;
+        m_GeneratedProjectRoot = config.generatedProjectRoot;
+    }
+    Logger::Log::Info("Generated scripts project: {}", PathToNativeUtf8(GeneratedProjectPath()));
     m_AutoProjectGenerationEnabled = config.enableAutoProjectGeneration;
     m_DeferInitialLoad = config.deferInitialLoad;
     m_PrebuiltAssemblyPath = config.prebuiltAssemblyPath;
@@ -184,7 +214,7 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
     // A development run's host names its prebuilt assembly itself (the Player's line).
     if (!m_PrebuiltAssemblyPath.empty() && m_PackagedGame)
         Logger::Log::Info("Packaged mode: prebuilt script assembly '{}' (runtime compilation disabled)",
-                          m_PrebuiltAssemblyPath.string());
+                          PathToNativeUtf8(m_PrebuiltAssemblyPath));
 
     // Prebuilt scripts only is a hard override, not a preference: whatever the rest of
     // the config says, a run on a prebuilt assembly never generates projects,
@@ -228,7 +258,7 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
         std::filesystem::create_directories(m_ScriptsDirectory, ec);
         if (ec)
         {
-            Logger::Log::Warning("Failed to create scripts directory: {} - {}", m_ScriptsDirectory.string(), ec.message());
+            Logger::Log::Warning("Failed to create scripts directory: {} - {}", PathToNativeUtf8(m_ScriptsDirectory), ec.message());
         }
         ec.clear();
     }
@@ -237,7 +267,7 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
         std::filesystem::create_directories(m_AssembliesDirectory, ec);
         if (ec)
         {
-            Logger::Log::Warning("Failed to create scripts assembly directory: {} - {}", m_AssembliesDirectory.string(), ec.message());
+            Logger::Log::Warning("Failed to create scripts assembly directory: {} - {}", PathToNativeUtf8(m_AssembliesDirectory), ec.message());
         }
         ec.clear();
     }
@@ -246,7 +276,7 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
         std::filesystem::create_directories(m_GeneratedProjectRoot, ec);
         if (ec)
         {
-            Logger::Log::Warning("Failed to create generated project directory: {} - {}", m_GeneratedProjectRoot.string(), ec.message());
+            Logger::Log::Warning("Failed to create generated project directory: {} - {}", PathToNativeUtf8(m_GeneratedProjectRoot), ec.message());
         }
     }
 
@@ -265,7 +295,7 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
             "Project scripts directory '{}' overlaps editor scripts directory '{}'. "
             "Project script compilation will be skipped to avoid duplicate hooks. "
             "Use --project to point to a separate project directory.",
-            m_ScriptsDirectory.string(), m_EditorScriptsDirectory.string());
+            PathToNativeUtf8(m_ScriptsDirectory), PathToNativeUtf8(m_EditorScriptsDirectory));
     }
 
     // Startup info: auto-generated project toggle
@@ -275,9 +305,9 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
         RemoveStaleGeneratedProject();
 
     // Log resolved critical paths (exe-relative)
-    Logger::Log::Info("Executable dir: {}", ApplicationPaths::GetExecutableDirectory().string());
-    Logger::Log::Info("Assemblies dir: {}", GetAssembliesDirectory().string());
-    Logger::Log::Info("Scripts root: {}", m_ScriptsDirectory.string());
+    Logger::Log::Info("Executable dir: {}", PathToNativeUtf8(ApplicationPaths::GetExecutableDirectory()));
+    Logger::Log::Info("Assemblies dir: {}", PathToNativeUtf8(GetAssembliesDirectory()));
+    Logger::Log::Info("Scripts root: {}", PathToNativeUtf8(m_ScriptsDirectory));
 
     // Ensure ephemeral auto-generated project exists (idempotent)
     if (m_AutoProjectGenerationEnabled)
@@ -285,7 +315,7 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
         std::filesystem::path autoProjPath;
         if (EnsureAutoProject(autoProjPath))
         {
-            Logger::Log::Info("Startup: ensured auto-generated scripts project at {}", autoProjPath.string());
+            Logger::Log::Info("Startup: ensured auto-generated scripts project at {}", PathToNativeUtf8(autoProjPath));
         }
     }
 
@@ -298,14 +328,6 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
         if (!m_ClrHost.Initialize(runtimeConfig))
         {
             Logger::Log::Warning("Failed to initialize CoreCLR host - C# scripts will not be available");
-        }
-        else
-        {
-            // Initialize CoreBridge (managed, non-collectible) and register callbacks
-            // Do not initialize CoreBridge here. We rely on the unified ABI bootstrap path:
-            // GE_PreloadAssemblyContext/GE_SwapPreloadedContext -> EnsureClrInitialized -> InitializeCoreBridge.
-            // This avoids double initialization and duplicate async project registration threads.
-            // Diagnostics sink registration is performed during EnsureClrInitialized().
         }
     }
     else
@@ -341,6 +363,8 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
                 // keeps its stale DLL off the disk.
                 if (cancelRequested && cancelRequested->load(std::memory_order_relaxed))
                     return {false, "Compilation superseded before start", {}, {"Compilation aborted: superseded by newer change"}};
+                mgr->m_StartedCompiles.fetch_add(1);
+                mgr->m_ScriptAssemblyState.store(ScriptAssemblyState::Building);
                 auto r = mgr->CompileScripts(cancelRequested);
                 CompilationResult cr;
                 cr.success = r.success;
@@ -372,10 +396,12 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
     // one more session before the SetPackageCodeModules prune takes effect.
     if (!m_PrebuiltScriptsOnly && !m_WorkspaceRoot.empty())
     {
+        const PackageResolution resolution = PackageResolver::Resolve(m_WorkspaceRoot);
+        // The build at open can compile before the packages mount. Their C# modules come with the mount, which reloads.
+        StorePackageModules({}, CollectAllPackageDefines(resolution));
         std::error_code packagesEc;
         if (std::filesystem::is_directory(PackageAssembliesDirectory(/*editorKind=*/false), packagesEc))
         {
-            const PackageResolution resolution = PackageResolver::Resolve(m_WorkspaceRoot);
             // editorContext=true yields the superset (runtime + ".Editor"
             // assemblies): dev editor and dev player share ScriptAssemblies/,
             // so the prune must never treat editor-kind outputs as stale.
@@ -391,7 +417,9 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
     }
 
     m_ClrDisabled = config.disableClr;
-    LoadInitialScriptAssembly();
+    // Before the load: the build at open compiles on a worker, and a compile refuses to run before this.
+    m_Initialized = true;
+    const bool lastBuildLoaded = LoadInitialScriptAssembly(m_DeferInitialLoad);
 
     // Drain managed main-thread work queued by the initial load NOW, while we
     // are still on the main thread. The per-frame pump (EngineCore::Update)
@@ -401,7 +429,10 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
     // fallback that reads like an error).
     (void)ProcessMainThreadTasks();
 
-    m_Initialized = true;
+    // After the drain: a pump runs one task at a time while a reload is in progress.
+    if (m_DeferInitialLoad)
+        StartOpenBuild(lastBuildLoaded);
+
     Logger::Log::Info("Script Manager initialized successfully");
     return true;
 }
@@ -413,14 +444,34 @@ void LogDevelopmentScriptsNotLoaded(const std::filesystem::path& assembly, std::
 {
     Logger::Log::Error("C# scripts in '{}' did not load: {}. Open the project in the editor so that it builds "
                        "the scripts again, then start the Player again",
-                       assembly.string(), reason);
+                       PathToNativeUtf8(assembly), reason);
+}
+
+// False for a file that is missing, holds no code, or was built by an older engine: it can name types that the script API
+// no longer has, and then fails when its types are read, and it has the code of the older generator.
+bool IsLoadableScriptsAssembly(const std::filesystem::path& assembly, const std::filesystem::path& engineManagedDirectory)
+{
+    ByteBuffer data;
+    if (!ReadFileBytesShared(assembly, data))
+        return false;
+    const std::string_view view(reinterpret_cast<const char*>(data.Data()), data.Size());
+    if (view.find("ReferenceAssembly") != std::string_view::npos)
+    {
+        Logger::Log::Warning("Found existing Scripts assembly marked as ReferenceAssembly ({} bytes). Will rebuild.", data.Size());
+        return false;
+    }
+    if (ScriptingPaths::IsBuiltByOlderEngine(assembly, engineManagedDirectory))
+    {
+        Logger::Log::Warning("An older engine built the scripts assembly. It is built again.");
+        return false;
+    }
+    return true;
 }
 } // namespace
 
-void ScriptManager::LoadInitialScriptAssembly()
+bool ScriptManager::LoadInitialScriptAssembly(bool buildInBackground)
 {
     const std::filesystem::path engineManagedDir = ScriptingPaths::ResolveEngineManagedDirectory();
-    std::error_code ec;
     if (!m_ClrDisabled && m_PrebuiltScriptsOnly && m_PrebuiltAssemblyPath.empty())
     {
         // Positive packaged signal but nothing staged to load: an incomplete
@@ -442,7 +493,7 @@ void ScriptManager::LoadInitialScriptAssembly()
                 Logger::Log::Error(
                     "Packaged script assembly missing: '{}' — the game's C# scripts will not run "
                     "(the package is incomplete; repackage the game)",
-                    m_PrebuiltAssemblyPath.string());
+                    PathToNativeUtf8(m_PrebuiltAssemblyPath));
             else
                 LogDevelopmentScriptsNotLoaded(m_PrebuiltAssemblyPath, "the file is missing");
             m_ScriptAssemblyState.store(ScriptAssemblyState::Failed);
@@ -450,16 +501,16 @@ void ScriptManager::LoadInitialScriptAssembly()
         else
         {
             // The editor rebuilds a stale assembly; a development Player run can only say so.
-            if (!m_PackagedGame && ScriptingPaths::IsOlderThanScriptingAbi(m_PrebuiltAssemblyPath, engineManagedDir))
+            if (!m_PackagedGame && ScriptingPaths::IsBuiltByOlderEngine(m_PrebuiltAssemblyPath, engineManagedDir))
                 Logger::Log::Warning(
                     "C# scripts in '{}' were built against an older engine and can fail to load. Open the "
                     "project in the editor so that it builds the scripts again, then start the Player again",
-                    m_PrebuiltAssemblyPath.string());
+                    PathToNativeUtf8(m_PrebuiltAssemblyPath));
             if (!LoadScriptAssembly(m_PrebuiltAssemblyPath))
             {
                 if (m_PackagedGame)
                     Logger::Log::Error("Failed to load packaged script assembly '{}' (repackage the game)",
-                                       m_PrebuiltAssemblyPath.string());
+                                       PathToNativeUtf8(m_PrebuiltAssemblyPath));
                 else
                     LogDevelopmentScriptsNotLoaded(m_PrebuiltAssemblyPath, "the load failed");
                 m_ScriptAssemblyState.store(ScriptAssemblyState::Failed);
@@ -468,120 +519,94 @@ void ScriptManager::LoadInitialScriptAssembly()
     }
     else if (!m_ClrDisabled)
     {
-        // Ensure the Editor scripts assembly exists (best-effort) so project scripts can reference it.
-        try
-        {
-            std::filesystem::path editorProj;
-            if (EnsureEditorAutoProject(editorProj))
-            {
-                const std::filesystem::path editorDll = m_EditorAssembliesDirectory / "GameEngine.Editor.dll";
-                bool editorDllMissing = !std::filesystem::exists(editorDll, ec);
-                const bool editorDllStale =
-                    !editorDllMissing && ScriptingPaths::IsOlderThanScriptingAbi(editorDll, engineManagedDir);
-                if (editorDllStale)
-                    Logger::Log::Warning("Editor scripts assembly is older than Scripting.ABI — will rebuild.");
-                if (editorDllMissing || editorDllStale)
-                {
-                    if (!m_DeferInitialLoad)
-                    {
-                        (void)CompileProject(editorProj, nullptr);
-                    }
-                }
-            }
-        }
-        catch (...)
-        {
-            // best-effort only
-        }
+        // Without a last build the reload pipeline loads the first scripts, and it does not start the bridge.
+        // [InitializeOnLoad] methods would then run on a thread-pool thread beside the renderer.
+        const std::filesystem::path coreBridge = ScriptingPaths::ResolveCoreBridgeDll();
+        if (m_ClrHost.IsInitialized() && !coreBridge.empty())
+            (void)m_ClrHost.InitializeCoreBridge(coreBridge);
 
-        // CRITICAL: Load the Scripts assembly during initialization to enable hot-reload
-        std::filesystem::path assemblyPath = GetScriptsAssemblyPath();
-        bool needBuild = true;
-        if (std::filesystem::exists(assemblyPath))
-        {
-            // Robust stub detection: scan for ReferenceAssembly attribute marker instead of size heuristics
-            bool isReferenceStub = false;
-            {
-                ByteBuffer data;
-                if (ReadFileBytesShared(assemblyPath, data))
-                {
-                    const std::string_view view(reinterpret_cast<const char*>(data.Data()), data.Size());
-                    if (view.find("ReferenceAssembly") != std::string_view::npos)
-                    {
-                        isReferenceStub = true;
-                    }
-                }
-            }
-
-            // Check if the Scripts assembly is older than the Scripting ABI it was compiled against.
-            // A stale Scripts.dll can reference types that no longer exist in the ABI, causing
-            // CLR type-load exceptions during reflection (GetTypes/GetExportedTypes).
-            const bool isStale =
-                !isReferenceStub && ScriptingPaths::IsOlderThanScriptingAbi(assemblyPath, engineManagedDir);
-            if (isStale)
-                Logger::Log::Warning("Scripts assembly is older than Scripting.ABI — will rebuild to avoid type mismatches.");
-
-            if (isReferenceStub || isStale)
-            {
-                if (isReferenceStub)
-                {
-                    auto sz = std::filesystem::file_size(assemblyPath, ec);
-                    Logger::Log::Warning("Found existing Scripts assembly marked as ReferenceAssembly ({} bytes). Will rebuild.", ec ? -1 : (long long)sz);
-                }
-            }
-            else
-            {
-                Logger::Log::Debug("🚀 Loading initial Scripts assembly for hot-reload support...");
-                if (LoadScriptAssembly(assemblyPath))
-                {
-                    Logger::Log::Debug("✅ Initial Scripts assembly loaded successfully");
-                    needBuild = false;
-                }
-                else
-                {
-                    Logger::Log::Warning("⚠️ Failed to load initial Scripts assembly - will attempt a rebuild.");
-                }
-            }
-        }
+        // The build in the background compiles the editor scripts too; each start writes their project again for an IDE.
+        std::filesystem::path editorProject;
+        if (buildInBackground)
+            (void)EnsureEditorAutoProject(editorProject);
         else
+            BuildMissingOrOldEditorScripts();
+
+        const std::filesystem::path assemblyPath = GetScriptsAssemblyPath();
+        if (IsLoadableScriptsAssembly(assemblyPath, engineManagedDir))
         {
-            Logger::Log::Debug("ℹ️ Scripts assembly not found - attempting initial build...");
+            if (LoadScriptAssembly(assemblyPath))
+                return true;
+            Logger::Log::Warning("Failed to load initial Scripts assembly - will attempt a rebuild.");
         }
-        if (needBuild)
+        if (buildInBackground)
+            return false;
+        // A project folder that overlaps the editor's is not walked: TriggerInitialBuild skips its build.
+        if (!m_ProjectScriptsOverlap.load(std::memory_order_relaxed) &&
+            !NeedsOpenBuild(assemblyPath, /*lastBuildLoaded=*/false, m_HasLoadedScripts.load()))
         {
-            if (m_DeferInitialLoad)
-            {
-                Logger::Log::Info("Scripts assembly missing/out-of-date; deferring initial build/load to background");
-                QueueDeferredInitialBuildIfNeeded();
-            }
-            else
-            {
-                if (TriggerInitialBuild())
-                {
-                    Logger::Log::Debug("✅ Initial build completed successfully");
-                    // Try to load the newly built assembly
-                    if (std::filesystem::exists(assemblyPath) && LoadScriptAssembly(assemblyPath))
-                    {
-                        Logger::Log::Debug("✅ Initial Scripts assembly loaded after build");
-                    }
-                    else
-                    {
-                        Logger::Log::Warning("⚠️ Failed to load Scripts assembly after initial build");
-                        m_ScriptAssemblyState.store(ScriptAssemblyState::Failed);
-                    }
-                }
-                else
-                {
-                    Logger::Log::Debug("ℹ️ Initial build failed or skipped - assembly will be built on first hot-reload");
-                    m_ScriptAssemblyState.store(ScriptAssemblyState::Failed);
-                }
-            }
+            m_ScriptAssemblyState.store(ScriptAssemblyState::Loaded);
+            return true;
         }
+        if (!TriggerInitialBuild())
+        {
+            Logger::Log::Debug("Initial build failed or skipped - assembly will be built on first hot-reload");
+            m_ScriptAssemblyState.store(ScriptAssemblyState::Failed);
+            return false;
+        }
+        if (!std::filesystem::exists(assemblyPath) || !LoadScriptAssembly(assemblyPath))
+        {
+            Logger::Log::Warning("Failed to load Scripts assembly after initial build");
+            m_ScriptAssemblyState.store(ScriptAssemblyState::Failed);
+            return false;
+        }
+        return true;
     }
     else
     {
         Logger::Log::Info("ScriptManager: CLR disabled by config; skipping initial scripts load/build");
     }
+    return false;
+}
+
+void ScriptManager::StartOpenBuild(bool lastBuildLoaded)
+{
+    // A project folder that overlaps the editor's scripts has no assembly of its own: a run would end as failed.
+    if (m_ClrDisabled || m_ProjectScriptsOverlap.load(std::memory_order_relaxed))
+        return;
+    const std::filesystem::path assembly = GetScriptsAssemblyPath();
+    // The scripts of the project that was open before stay loaded until the assembly of this one replaces them.
+    const bool otherScriptsLoaded = !lastBuildLoaded && m_HasLoadedScripts.load();
+    const auto isNeeded = [this, assembly, lastBuildLoaded, otherScriptsLoaded]
+    { return NeedsOpenBuild(assembly, lastBuildLoaded, otherScriptsLoaded); };
+    std::lock_guard<std::mutex> lock(m_HotReloadStartMutex);
+    SetCurrentAsyncFuture(m_HotReloadPipeline->ExecuteAsync(assembly, isNeeded));
+}
+
+bool ScriptManager::NeedsOpenBuild(const std::filesystem::path& assembly, bool lastBuildLoaded, bool otherScriptsLoaded) const
+{
+    const ScriptBuildInputs inputs = ReadBuildInputs();
+    if (lastBuildLoaded)
+        return !IsBuiltFrom(assembly, inputs);
+    // A project without C# scripts has no assembly, and needs no .NET SDK to play.
+    std::error_code ec;
+    return inputs.SourceCount > 0 || otherScriptsLoaded || std::filesystem::exists(assembly, ec);
+}
+
+ScriptBuildInputs ScriptManager::ReadBuildInputs() const
+{
+    std::vector<std::filesystem::path> files = ScriptRestoreInputFiles(GeneratedProjectPath());
+    // The engine writes these two again when the packages of the project mount, so their write times say nothing.
+    std::erase_if(files, [](const std::filesystem::path& file)
+                  { return file.filename() == ScriptsProjectFile::kEnginePropsFileName ||
+                           file.filename() == ScriptsProjectFile::kEngineTargetsFileName; });
+    files.push_back(ScriptingPaths::ResolveEngineManagedDirectory() / ScriptingPaths::kScriptingAbiAssemblyFileName);
+    std::vector<std::string> defines;
+    {
+        std::lock_guard<std::mutex> lock(m_PackageModulesMutex);
+        defines = m_ProjectPackageDefines;
+    }
+    return ReadScriptBuildInputs(GetScriptsDirectory(), files, defines);
 }
 
 ScriptAssemblyStatus ScriptManager::GetScriptAssemblyStatus() const
@@ -595,13 +620,17 @@ ScriptAssemblyStatus ScriptManager::GetScriptAssemblyStatus() const
 
 void ScriptManager::NotifyScriptAssemblyArrived()
 {
-    QueueMainThreadTask([this]() { ApplyArrivedScriptAssembly(); });
+    m_HasLoadedScripts.store(true);
+    QueueMainThreadTask([this, startedCompiles = m_StartedCompiles.load()]() { ApplyArrivedScriptAssembly(startedCompiles); });
 }
 
-void ScriptManager::ApplyArrivedScriptAssembly()
+void ScriptManager::ApplyArrivedScriptAssembly(uint32 startedCompiles)
 {
     m_ScriptTypeCount.store(m_ClrHost.GetCurrentScriptTypeCount());
-    m_ScriptAssemblyState.store(ScriptAssemblyState::Loaded);
+    // An open keeps the main thread busy, so the build at open can run or have failed before the last build is applied
+    // here. The status belongs to the newer compile.
+    if (m_StartedCompiles.load() == startedCompiles)
+        m_ScriptAssemblyState.store(ScriptAssemblyState::Loaded);
     // A scene that loaded before these types registered kept their components aside.
     if (ECS::World* world = EngineCore::GetInstance().GetPrimaryWorld())
         (void)Scene::ResolveKeptComponents(*world);
@@ -609,7 +638,9 @@ void ScriptManager::ApplyArrivedScriptAssembly()
 
 void ScriptManager::OnHotReloadRunCompleted(const HotReloadPipeline::PipelineStats& stats)
 {
-    if (stats.success)
+    if (stats.result == HotReloadResult::AlreadyCurrent)
+        m_ScriptAssemblyState.store(ScriptAssemblyState::Loaded);
+    else if (stats.success)
         NotifyScriptAssemblyArrived();
     else if (!IsCancellation(stats.result))
         m_ScriptAssemblyState.store(ScriptAssemblyState::Failed);
@@ -617,7 +648,7 @@ void ScriptManager::OnHotReloadRunCompleted(const HotReloadPipeline::PipelineSta
 
 void ScriptManager::SetNativeLibraryPath(const std::filesystem::path& nativeLibraryPath)
 {
-    m_ClrHost.SetNativeLibraryOverride(nativeLibraryPath.string());
+    m_ClrHost.SetNativeLibraryOverride(PathToNativeUtf8(nativeLibraryPath));
 }
 
 bool ScriptManager::RebindProjectScripts(const ScriptsConfig& newConfig)
@@ -628,7 +659,7 @@ bool ScriptManager::RebindProjectScripts(const ScriptsConfig& newConfig)
         return false;
     }
 
-    Logger::Log::Info("ScriptManager: rebinding project scripts to '{}'", newConfig.scriptsRoot.string());
+    Logger::Log::Info("ScriptManager: rebinding project scripts to '{}'", PathToNativeUtf8(newConfig.scriptsRoot));
 
     // 1. Stop watching the old project scripts directory and project file.
     m_ScriptsWatchSubscription.reset();
@@ -639,16 +670,18 @@ bool ScriptManager::RebindProjectScripts(const ScriptsConfig& newConfig)
     {
         CancelAsyncHotReload();
     }
+    ForgetHotReloadOutcome();
 
     // 3. Update project-specific paths. No assembly of the new project is loaded yet.
-    m_ProjectBindGeneration.fetch_add(1);
-    m_InitialLoadAfterRunningBuild.store(false);
     m_ScriptAssemblyState.store(ScriptAssemblyState::NotLoaded);
     m_ScriptTypeCount.store(0);
-    m_WorkspaceRoot = newConfig.workspaceRoot;
-    m_ScriptsDirectory = newConfig.scriptsRoot;
-    m_AssembliesDirectory = newConfig.assembliesRoot;
-    m_GeneratedProjectRoot = newConfig.generatedProjectRoot;
+    {
+        std::lock_guard<std::mutex> lock(m_ProjectPathsMutex);
+        m_WorkspaceRoot = newConfig.workspaceRoot;
+        m_ScriptsDirectory = newConfig.scriptsRoot;
+        m_AssembliesDirectory = newConfig.assembliesRoot;
+        m_GeneratedProjectRoot = newConfig.generatedProjectRoot;
+    }
 
     // 4. Create directories if missing.
     std::error_code ec;
@@ -666,12 +699,15 @@ bool ScriptManager::RebindProjectScripts(const ScriptsConfig& newConfig)
         Logger::Log::Warning(
             "Project scripts directory '{}' overlaps editor scripts directory '{}'. "
             "Project script compilation will be skipped.",
-            m_ScriptsDirectory.string(), m_EditorScriptsDirectory.string());
+            PathToNativeUtf8(m_ScriptsDirectory), PathToNativeUtf8(m_EditorScriptsDirectory));
     }
 
-    // 6. Re-generate .csproj for new location if auto-generation is enabled.
+    // 6. Re-generate .csproj for new location if auto-generation is enabled. The project before leaves no package in it.
     if (!m_PrebuiltScriptsOnly)
+    {
+        StorePackageModules({}, CollectAllPackageDefines(PackageResolver::Resolve(newConfig.workspaceRoot)));
         RemoveStaleGeneratedProject();
+    }
     if (m_AutoProjectGenerationEnabled)
     {
         std::filesystem::path autoProjectPath;
@@ -683,11 +719,15 @@ bool ScriptManager::RebindProjectScripts(const ScriptsConfig& newConfig)
     {
         m_ScriptsWatchSubscription = WatchScriptDirectory(m_ScriptsDirectory);
         m_ScriptsProjectWatchSubscriptions = WatchScriptsProjectFiles();
-        Logger::Log::Info("ScriptManager: project script watcher restarted for '{}'", m_ScriptsDirectory.string());
+        Logger::Log::Info("ScriptManager: project script watcher restarted for '{}'", PathToNativeUtf8(m_ScriptsDirectory));
     }
 
-    // 8. Load the new project's scripts the way Initialize loads the startup project's.
-    LoadInitialScriptAssembly();
+    // 8. Load and build the new project's scripts the way Initialize does for the startup project's. A host that reloads
+    // in the background does not wait here either.
+    const bool buildInBackground = m_DeferInitialLoad || m_AsyncHotReloadEnabled.load();
+    const bool lastBuildLoaded = LoadInitialScriptAssembly(buildInBackground);
+    if (buildInBackground)
+        StartOpenBuild(lastBuildLoaded);
 
     Logger::Log::Info("ScriptManager: project scripts rebound successfully");
     return true;
@@ -765,16 +805,7 @@ void ScriptManager::Shutdown()
         }
     }
 
-    // If we queued the deferred initial build, wait for it to finish before we
-    // tear down state and allow ScriptManager destruction.
-    if (m_DeferredInitialBuildTask.IsValid() && !m_DeferredInitialBuildTask.IsDone())
-    {
-        Logger::Log::Info("Waiting for deferred initial scripts build task to complete...");
-        m_DeferredInitialBuildTask.Wait();
-    }
-    m_DeferredInitialBuildTask = JobSystem::TaskHandle{};
-
-    // Same for every synchronous reload submitted by SubmitSyncHotReload and every compile
+    // Wait for every synchronous reload submitted by SubmitSyncHotReload and every compile
     // queued by RunCompile: a running build pipeline compile calls back into this manager.
     for (JobSystem::TaskHandle& trackedCompileTask : trackedCompileTasks)
         trackedCompileTask.Wait();
@@ -793,9 +824,8 @@ void ScriptManager::Shutdown()
     {
         m_HotReloadPipeline.reset();
     }
-    // Every job of the channel (the deferred initial build, the tracked reloads and
-    // RunCompile jobs, the package-module retry, the pipeline's stages) has been waited
-    // on above; the channel goes before the pool it is registered with.
+    // Every job of the channel (the tracked reloads and RunCompile jobs, the package-module retry, the pipeline's
+    // stages) has been waited on above; the channel goes before the pool it is registered with.
     m_CompileChannel.reset();
 
     // No compile can start any more: stop the compile servers this process launched.
@@ -921,27 +951,39 @@ ScriptCompilationResult ScriptManager::CompileScripts(const std::atomic<bool>* c
         }
     }
 
-    for (const auto& projectPath : projectFiles)
+    ScriptCompilationResult projectResult = CompileProjectScripts(projectFiles, cancelRequested);
+    projectResult.warnings.insert(projectResult.warnings.begin(), overallResult.warnings.begin(),
+                                  overallResult.warnings.end());
+    return projectResult;
+}
+
+// Default to CompileServer; allow opt-out via GE_DISABLE_COMPILE_SERVER.
+static bool DisableCompileServer()
+{
+    return Platform::EnvironmentSwitchEnabled("GE_DISABLE_COMPILE_SERVER", false);
+}
+
+ScriptCompilationResult ScriptManager::CompileProjectScripts(const Vector<std::filesystem::path>& projectFiles,
+                                                             const std::atomic<bool>* cancelRequested)
+{
+    // Read before the compile: when a script changes while the compile runs, the next open compiles again.
+    const ScriptBuildInputs inputs = ReadBuildInputs();
+    const std::filesystem::path assembly = GetScriptsAssemblyPath();
+    ScriptCompilationResult overallResult{true, "", "", {}};
+    for (const std::filesystem::path& projectPath : projectFiles)
     {
-        ScriptCompilationResult result = CompileProject(projectPath, cancelRequested);
+        const ScriptCompilationResult result = CompileProject(projectPath, cancelRequested);
         if (!result.success)
         {
             overallResult.success = false;
             overallResult.errorMessage += result.errorMessage + "\n";
         }
-        overallResult.warnings.insert(overallResult.warnings.end(),
-                                      result.warnings.begin(),
-                                      result.warnings.end());
+        overallResult.warnings.insert(overallResult.warnings.end(), result.warnings.begin(), result.warnings.end());
     }
-
+    // The bound project can change while the compile runs. The inputs then belong to the old one.
+    if (overallResult.success && GetScriptsAssemblyPath() == assembly)
+        RecordBuildInputs(assembly, inputs);
     return overallResult;
-}
-
-// Default to CompileServer; allow opt-out via GE_DISABLE_COMPILE_SERVER=1
-static bool DisableCompileServer()
-{
-    const char* env = std::getenv("GE_DISABLE_COMPILE_SERVER");
-    return env && std::string(env) == "1";
 }
 
 ScriptCompilationResult ScriptManager::CompileProject(const std::filesystem::path& projectPath, const std::atomic<bool>* cancelRequested)
@@ -953,7 +995,7 @@ ScriptCompilationResult ScriptManager::CompileProject(const std::filesystem::pat
 
     if (!IsDotnetSdkAvailable())
     {
-        return {false, "", "dotnet CLI not available", {}};
+        return {false, "", "the .NET SDK was not found. Install it or set DOTNET_ROOT, then start the editor again", {}};
     }
 
     // Superseded before this project's compile started — skip the server
@@ -963,14 +1005,15 @@ ScriptCompilationResult ScriptManager::CompileProject(const std::filesystem::pat
         return {false, "", "Compilation superseded before start", {}};
     }
 
-    Logger::Log::Info("Compiling project: {}", projectPath.string());
+    Logger::Log::Info("Compiling project: {}", PathToNativeUtf8(projectPath));
 
     const bool isEditorProject = (projectPath.filename() == "GameEngine.Editor.csproj");
-    const std::filesystem::path outDir = isEditorProject ? m_EditorAssembliesDirectory : GetAssembliesDirectory();
+    const ProjectPaths paths = SnapshotProjectPaths();
+    const std::filesystem::path outDir = isEditorProject ? m_EditorAssembliesDirectory : paths.AssembliesDirectory;
 
     if (DisableCompileServer())
     {
-        Logger::Log::Info("CompileServer disabled (GE_DISABLE_COMPILE_SERVER=1); using dotnet CLI");
+        Logger::Log::Info("CompileServer disabled via GE_DISABLE_COMPILE_SERVER; using dotnet CLI");
         return ExecuteDotNetBuild(projectPath, outDir);
     }
 
@@ -979,7 +1022,7 @@ ScriptCompilationResult ScriptManager::CompileProject(const std::filesystem::pat
     // Assembly identity for the generated project names; a user-authored csproj
     // keeps the server default (its output still lands as GameEngine.Scripts.dll).
     {
-        const auto file = projectPath.filename().string();
+        const std::string file = PathToUtf8(projectPath.filename());
         if (file == "GameEngine.Scripts.csproj")
             desc.AssemblyName = "GameEngine.Scripts";
         else if (file == "GameEngine.Editor.csproj")
@@ -991,7 +1034,7 @@ ScriptCompilationResult ScriptManager::CompileProject(const std::filesystem::pat
     desc.EngineBinDir = ScriptingPaths::ResolveEngineManagedDirectory();
     // Only user-authored sources from the relevant scripts root (never the
     // csproj dir — obj/bin churn).
-    desc.SourceRoots = {isEditorProject ? m_EditorScriptsDirectory : m_ScriptsDirectory};
+    desc.SourceRoots = {isEditorProject ? m_EditorScriptsDirectory : paths.ScriptsDirectory};
 
     // P1 packages: the PROJECT scripts compile references every package runtime
     // assembly that exists (compiled just before in CompileScripts) and inherits
@@ -1003,7 +1046,8 @@ ScriptCompilationResult ScriptManager::CompileProject(const std::filesystem::pat
     {
         std::lock_guard<std::mutex> lock(m_PackageModulesMutex);
         desc.Defines = m_ProjectPackageDefines;
-        const std::filesystem::path runtimeDir = PackageAssembliesDirectory(/*editorKind=*/false);
+        const std::filesystem::path runtimeDir =
+            PackageAssembliesDirectoryFor(paths.AssembliesDirectory, /*editorKind=*/false);
         for (const PackageCodeModule& module : m_PackageCSharpModules)
         {
             if (module.Kind != PackageModuleRecord::ModuleKind::Runtime)
@@ -1018,7 +1062,7 @@ ScriptCompilationResult ScriptManager::CompileProject(const std::filesystem::pat
     // Dependencies folder the scripts' dependency context loads.
     if (projectPath.filename() == GeneratedProjectPathFor({}).filename())
     {
-        std::string engineBinDir = desc.EngineBinDir.generic_string();
+        std::string engineBinDir = PathToUtf8(desc.EngineBinDir);
         if (!engineBinDir.empty() && engineBinDir.back() != '/')
             engineBinDir += '/';
         const ScriptPackageRestoreResult packages = RestoreScriptPackages(
@@ -1039,20 +1083,21 @@ ScriptCompilationResult ScriptManager::CompileProject(const std::filesystem::pat
 
     const std::string outDllName =
         isEditorProject ? "GameEngine.Editor.dll" : std::string(ScriptingPaths::kScriptsAssemblyFileName);
-    return CompileCsUnit(projectPath, desc, outDir, outDllName, cancelRequested);
+    return CompileCsUnit(projectPath, desc, outDir, outDllName, paths.WorkspaceRoot, cancelRequested);
 }
 
 ScriptCompilationResult ScriptManager::CompileCsUnit(const std::filesystem::path& projectPath,
                                                      const CompileServerRequestDesc& desc,
                                                      const std::filesystem::path& outDir,
                                                      const std::string& outDllName,
+                                                     const std::filesystem::path& workspaceRoot,
                                                      const std::atomic<bool>* cancelRequested)
 {
     // IMPORTANT: The pipe name must be stable per *workspace*, not per-project directory.
     // Otherwise we accidentally spawn multiple compile servers for nested projects
     // (e.g., <exe>/GameEngine.Editor.csproj vs <Workspace>/GameEngine.Scripts.csproj),
     // which causes long connection timeouts and stalls during Editor startup.
-    const std::filesystem::path pipeRoot = m_WorkspaceRoot.empty() ? desc.ProjectRoot : m_WorkspaceRoot;
+    const std::filesystem::path pipeRoot = workspaceRoot.empty() ? desc.ProjectRoot : workspaceRoot;
     const std::string pipeName = ComputeCompileServerPipeName(pipeRoot);
     const std::string json = BuildCompileServerRequestJson(desc);
 
@@ -1073,18 +1118,23 @@ ScriptCompilationResult ScriptManager::CompileCsUnit(const std::filesystem::path
             // CompileServerCompiler::compile — the check and the write
             // share one critical section so a check that narrowly passed
             // cannot land its write after (or torn-interleaved with) the
-            // newer DLL. The shared mutex also serializes the deferred
-            // initial build's write against a concurrent pipeline compile.
+            // newer DLL. The shared mutex also orders this write with a
+            // synchronous compile on another thread.
             std::lock_guard<std::mutex> writeLock(Jobs::AssemblyOutputWriteMutex());
 
             if (cancelRequested && cancelRequested->load(std::memory_order_relaxed))
             {
-                return {false, outDir.string(), "Compilation superseded; output write skipped", {}};
+                return {false, PathToNativeUtf8(outDir), "Compilation superseded; output write skipped", {}};
             }
 
             std::filesystem::create_directories(outDir);
             std::ofstream of(outDir / outDllName, std::ios::binary);
             of.write(reinterpret_cast<const char*>(resp.AssemblyBytes.data()), (std::streamsize)resp.AssemblyBytes.size());
+            of.close();
+            if (!of)
+                return {false, PathToNativeUtf8(outDir),
+                        "cannot write '" + PathToNativeUtf8(outDir / outDllName) +
+                            "'. Close the program that uses it, then save a script again", {}};
             // Emit PDB if present
             if (!resp.PdbBytes.empty())
             {
@@ -1093,19 +1143,22 @@ ScriptCompilationResult ScriptManager::CompileCsUnit(const std::filesystem::path
                 std::ofstream pf(pdbPath, std::ios::binary);
                 pf.write(reinterpret_cast<const char*>(resp.PdbBytes.data()), (std::streamsize)resp.PdbBytes.size());
             }
-            return {true, outDir.string(), "", {}};
+            return {true, PathToNativeUtf8(outDir), "", {}};
         }
         Logger::Log::Error("CompileServer returned success but no AssemblyBytes; treating as failure.");
-        return {false, outDir.string(), "CompileServer returned empty assembly bytes", {}};
+        return {false, PathToNativeUtf8(outDir), "CompileServer returned empty assembly bytes", {}};
     }
+
+    // The server answered, so nothing falls back. The client has logged each error, so the message holds the first one.
+    if (!resp.Errors.empty())
+        return {false, PathToNativeUtf8(outDir), DescribeCompileError(resp.Errors.front(), workspaceRoot), {}};
 
     CompileServerClient::NoteFallback();
     if (EditorIPC::IsEnabled())
     {
         EditorIPC::NotifyCompileServerFallbackOnce();
     }
-    const char* allowEnv = std::getenv("GE_ALLOW_CLI_FALLBACK");
-    if (allowEnv && std::string(allowEnv) == "1")
+    if (Platform::EnvironmentSwitchEnabled("GE_ALLOW_CLI_FALLBACK", false))
     {
         // dotnet writes the output DLL itself and cannot be gated
         // mid-build, so a supersede that landed during the failed server
@@ -1114,14 +1167,14 @@ ScriptCompilationResult ScriptManager::CompileCsUnit(const std::filesystem::path
         {
             return {false, "", "Compilation superseded; CLI fallback skipped", {}};
         }
-        Logger::Log::Warning("CompileServer attempt failed; falling back to CLI (GE_ALLOW_CLI_FALLBACK=1)");
+        Logger::Log::Warning("CompileServer attempt failed; falling back to CLI (GE_ALLOW_CLI_FALLBACK is enabled)");
         return ExecuteDotNetBuild(projectPath, outDir);
     }
 
-    Logger::Log::Error("CompileServer attempt failed; CLI fallback disabled. Set GE_ALLOW_CLI_FALLBACK=1 to enable CLI fallback.");
+    Logger::Log::Error("CompileServer attempt failed; CLI fallback disabled. Set GE_ALLOW_CLI_FALLBACK=1 to build with the dotnet CLI instead.");
     ScriptCompilationResult res;
     res.success = false;
-    res.outputPath = outDir.string();
+    res.outputPath = PathToNativeUtf8(outDir);
     res.errorMessage = "CompileServer failed and CLI fallback disabled";
     return res;
 }
@@ -1135,15 +1188,8 @@ void ScriptManager::SetPackageCodeModules(std::vector<PackageCodeModule> modules
         if (module.Lang == PackageModuleRecord::ModuleLang::CSharp && ResolvePrebuiltPackageAssembly(module))
             csharpModules.push_back(std::move(module));
     }
-    {
-        std::lock_guard<std::mutex> lock(m_PackageModulesMutex);
-        m_PackageCSharpModules = std::move(csharpModules);
-        m_ProjectPackageDefines = std::move(projectDefines);
-        Logger::Log::Info("ScriptManager: {} package C# module(s) registered for compilation",
-                          m_PackageCSharpModules.size());
-    }
-    m_PackageCodeModulesRevision.fetch_add(1, std::memory_order_release);
-    RewatchPackageModuleRoots();
+    Logger::Log::Info("ScriptManager: {} package C# module(s) registered for compilation", csharpModules.size());
+    StorePackageModules(std::move(csharpModules), std::move(projectDefines));
     // Prune stale assemblies first so the regenerated project never references
     // outputs the current package resolution no longer produces.
     PrunePackageAssemblies();
@@ -1151,6 +1197,18 @@ void ScriptManager::SetPackageCodeModules(std::vector<PackageCodeModule> modules
     // consumers (live compiles pass references per compile-server request).
     // Outside the mutex: EnsureAutoProject re-locks it to read the module set.
     (void)RefreshGeneratedProject();
+}
+
+void ScriptManager::StorePackageModules(std::vector<PackageCodeModule> csharpModules,
+                                        std::vector<std::string> projectDefines)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_PackageModulesMutex);
+        m_PackageCSharpModules = std::move(csharpModules);
+        m_ProjectPackageDefines = std::move(projectDefines);
+    }
+    m_PackageCodeModulesRevision.fetch_add(1, std::memory_order_release);
+    RewatchPackageModuleRoots();
 }
 
 bool ScriptManager::ResolvePrebuiltPackageAssembly(const PackageCodeModule& module) const
@@ -1167,7 +1225,7 @@ bool ScriptManager::ResolvePrebuiltPackageAssembly(const PackageCodeModule& modu
         if (shipsDll)
             Logger::Log::Info("[Packages] C# module '{}' has sources, so it compiles; the declared prebuilt "
                               "assembly '{}' is not used",
-                              module.AssemblyName, declaredDll.string());
+                              module.AssemblyName, PathToNativeUtf8(declaredDll));
         return true;
     }
 
@@ -1178,8 +1236,8 @@ bool ScriptManager::ResolvePrebuiltPackageAssembly(const PackageCodeModule& modu
             "[Packages] package '{}' declares prebuilt assembly '{}' for its C# module and the file is missing: "
             "put {} in that directory, add the module's .cs sources, or remove the package.json modules[] entry "
             "with \"lang\": \"CSharp\", \"kind\": \"{}\", \"prebuilt\": \"{}\"",
-            module.PackageName, declaredDll.string(), dllName, editorKind ? "Editor" : "Runtime",
-            module.PrebuiltDir.lexically_relative(module.PackageRootDir).generic_string());
+            module.PackageName, PathToNativeUtf8(declaredDll), dllName, editorKind ? "Editor" : "Runtime",
+            PathToUtf8(module.PrebuiltDir.lexically_relative(module.PackageRootDir)));
         return false;
     }
 
@@ -1194,7 +1252,7 @@ bool ScriptManager::ResolvePrebuiltPackageAssembly(const PackageCodeModule& modu
     {
         Logger::Log::Error("[Packages] cannot read prebuilt assembly '{}' of package '{}'; check that the file is "
                            "readable",
-                           declaredDll.string(), module.PackageName);
+                           PathToNativeUtf8(declaredDll), module.PackageName);
         return false;
     }
     // Refused here rather than by the script domain's load, which cannot name
@@ -1205,9 +1263,9 @@ bool ScriptManager::ResolvePrebuiltPackageAssembly(const PackageCodeModule& modu
             "[Packages] package '{}' declares prebuilt assembly '{}' and it is not a .NET assembly: rebuild it as "
             "a {} class library named {}, or remove the package.json modules[] entry with \"lang\": \"CSharp\", "
             "\"kind\": \"{}\", \"prebuilt\": \"{}\"",
-            module.PackageName, declaredDll.string(), kScriptTargetFramework, module.AssemblyName,
+            module.PackageName, PathToNativeUtf8(declaredDll), kScriptTargetFramework, module.AssemblyName,
             editorKind ? "Editor" : "Runtime",
-            module.PrebuiltDir.lexically_relative(module.PackageRootDir).generic_string());
+            PathToUtf8(module.PrebuiltDir.lexically_relative(module.PackageRootDir)));
         return false;
     }
 
@@ -1216,7 +1274,7 @@ bool ScriptManager::ResolvePrebuiltPackageAssembly(const PackageCodeModule& modu
     ByteBuffer pdbBytes;
     const bool shipsPdb = std::filesystem::is_regular_file(declaredPdb, ec);
     if (shipsPdb && !ReadFileBytesShared(declaredPdb, pdbBytes))
-        error = "cannot read '" + declaredPdb.string() + "'";
+        error = "cannot read '" + PathToNativeUtf8(declaredPdb) + "'";
     {
         // The same output gate a compile writes under: the copy never
         // interleaves with a compile landing the same file.
@@ -1230,11 +1288,11 @@ bool ScriptManager::ResolvePrebuiltPackageAssembly(const PackageCodeModule& modu
         {
             Logger::Log::Error("[Packages] cannot use prebuilt assembly '{}' of package '{}': {}; check that the "
                                "file is readable and that '{}' is writable",
-                               declaredDll.string(), module.PackageName, error, outDir.string());
+                               PathToNativeUtf8(declaredDll), module.PackageName, error, PathToNativeUtf8(outDir));
             return false;
         }
     }
-    Logger::Log::Info("[Packages] using prebuilt assembly {} from {}", dllName, module.PrebuiltDir.string());
+    Logger::Log::Info("[Packages] using prebuilt assembly {} from {}", dllName, PathToNativeUtf8(module.PrebuiltDir));
     return true;
 }
 
@@ -1328,32 +1386,29 @@ void ScriptManager::PrunePackageAssemblies(const std::unordered_set<std::string>
             if (!entry.is_regular_file(ec))
                 continue;
             const std::filesystem::path& p = entry.path();
-            std::string ext = p.extension().string();
+            std::string ext = PathToUtf8(p.extension());
             for (char& c : ext)
                 c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (ext != ".dll" && ext != ".pdb")
                 continue;
-            if (expectedAssemblyNames.count(p.stem().string()) != 0)
+            if (expectedAssemblyNames.count(PathToUtf8(p.stem())) != 0)
                 continue;
             std::error_code rmEc;
             std::filesystem::remove(p, rmEc);
             if (rmEc)
                 Logger::Log::Warning("[Packages] failed to prune stale package assembly '{}': {}",
-                                     p.string(), rmEc.message());
+                                     PathToNativeUtf8(p), rmEc.message());
             else
                 Logger::Log::Info("[Packages] pruned stale package assembly '{}' — no resolved "
                                   "package produces it",
-                                  p.string());
+                                  PathToNativeUtf8(p));
         }
     }
 }
 
 std::filesystem::path ScriptManager::PackageAssembliesDirectory(bool editorKind) const
 {
-    std::filesystem::path dir = GetAssembliesDirectory() / "Packages";
-    if (editorKind)
-        dir /= "Editor";
-    return dir;
+    return PackageAssembliesDirectoryFor(GetAssembliesDirectory(), editorKind);
 }
 
 std::vector<std::filesystem::path> ScriptManager::PackageDependencyAssemblyPaths(
@@ -1379,7 +1434,7 @@ bool ScriptManager::EnsurePackageModuleProject(const PackageCodeModule& module,
         if (module.UsesManagedNativeCache && !RetainPackageNativeCache(module.CacheDir, *m_CompileChannel))
         {
             Logger::Log::Error("[Packages] cannot lease managed native cache '{}' for C# module '{}'",
-                               module.CacheDir.string(), module.AssemblyName);
+                               PathToNativeUtf8(module.CacheDir), module.AssemblyName);
             return false;
         }
         // CacheDir routes derived data away from immutable git package cache
@@ -1393,7 +1448,7 @@ bool ScriptManager::EnsurePackageModuleProject(const PackageCodeModule& module,
         if (ec)
         {
             Logger::Log::Error("[Packages] cannot create script project dir '{}': {}",
-                               projectDir.string(), ec.message());
+                               PathToNativeUtf8(projectDir), ec.message());
             return false;
         }
         outProjectPath = projectDir / (module.AssemblyName + ".csproj");
@@ -1404,21 +1459,7 @@ bool ScriptManager::EnsurePackageModuleProject(const PackageCodeModule& module,
             ScriptingPaths::ResolveEngineManagedDirectory(),
             PackageDependencyAssemblyPaths(module.DependencyAssemblies));
 
-        if (std::filesystem::exists(outProjectPath, ec))
-        {
-            String existingContent;
-            if (ReadFileTextShared(outProjectPath, existingContent) && existingContent == newContent)
-                return true;
-        }
-
-        std::ofstream of(outProjectPath, std::ios::trunc);
-        if (!of)
-        {
-            Logger::Log::Error("[Packages] failed to write generated project '{}'", outProjectPath.string());
-            return false;
-        }
-        of << newContent;
-        return true;
+        return WriteTextIfChanged(outProjectPath, newContent);
     }
     catch (const std::exception& e)
     {
@@ -1493,7 +1534,7 @@ void ScriptManager::CompilePackageModules(const std::atomic<bool>* cancelRequest
         const auto compileStart = std::chrono::steady_clock::now();
         const ScriptCompilationResult result = CompileCsUnit(
             projectPath, desc, PackageAssembliesDirectory(editorKind), module.AssemblyName + ".dll",
-            cancelRequested);
+            SnapshotProjectPaths().WorkspaceRoot, cancelRequested);
         const auto roundTrip =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - compileStart);
         if (!result.success)
@@ -1518,7 +1559,7 @@ void ScriptManager::CompilePackageModules(const std::atomic<bool>* cancelRequest
                 Logger::Log::Error(
                     "[Packages] STALE package assembly in use: '{}' is the previous session's "
                     "build and will keep loading until '{}' recompiles successfully",
-                    staleDll.string(), module.AssemblyName);
+                    PathToNativeUtf8(staleDll), module.AssemblyName);
             }
             failedPackages.insert(module.PackageName);
             continue;
@@ -1583,17 +1624,17 @@ bool ScriptManager::LoadScriptAssembly(const std::filesystem::path& assemblyPath
         return false;
     }
 
-    Logger::Log::Info("🚀 Loading script assembly: {}", assemblyPath.string());
+    Logger::Log::Info("Loading script assembly: {}", PathToNativeUtf8(assemblyPath));
 
     // Unified path: Preload + Swap via CoreBridge UCOs to avoid GE_* ABI re-entrancy
     if (!m_ClrHost.PreloadAndSwapFromPath(assemblyPath))
     {
-        Logger::Log::Error("Failed to preload/swap script assembly via CoreBridge: {}", assemblyPath.string());
+        Logger::Log::Error("Failed to preload/swap script assembly via CoreBridge: {}", PathToNativeUtf8(assemblyPath));
         return false;
     }
 
     m_LoadedAssemblies.push_back(assemblyPath);
-    Logger::Log::Info("✅ Successfully loaded script assembly: {}", assemblyPath.filename().string());
+    Logger::Log::Info("Successfully loaded script assembly: {}", PathToUtf8(assemblyPath.filename()));
     NotifyScriptAssemblyArrived();
     return true;
 }
@@ -1605,25 +1646,18 @@ bool ScriptManager::ReloadScriptAssemblies()
     // PERFORMANCE OPTIMIZATION: Use async hot-reload for <50ms main thread blocking
     if (m_AsyncHotReloadEnabled)
     {
-        // SAFETY: Prevent multiple simultaneous hot-reload operations
-        if (IsAsyncHotReloadInProgress())
-        {
-            Logger::Log::Warning("Async hot-reload already in progress, ignoring request");
-            return false;
-        }
-
-        Logger::Log::Debug("🚀 Using ASYNC hot-reload for <50ms main thread blocking target");
+        // A reload that runs already is superseded: it can have read the packages before the change that this request is for.
+        Logger::Log::Debug("Using ASYNC hot-reload for <50ms main thread blocking target");
 
         // Get assembly path
         std::filesystem::path assemblyPath = GetScriptsAssemblyPath();
 
         // Start async hot-reload (non-blocking)
-        StartTrackedHotReload(assemblyPath.string());
+        StartTrackedHotReload(assemblyPath);
 
         // PERFORMANCE: Don't wait for compilation - return immediately
         // The async pipeline will handle compilation in background
-        Logger::Log::Debug("✅ Async hot-reload started - compilation running in background");
-        Logger::Log::Debug("🎯 Main thread blocking: <1ms (target: <50ms) - PERFORMANCE TARGET MET!");
+        Logger::Log::Debug("Async hot-reload started - compilation running in background");
 
         return true; // Return immediately for async operation
     }
@@ -1651,28 +1685,28 @@ bool ScriptManager::RecompileAndReload()
 
     // PERFORMANCE OPTIMIZATION: Measure main thread blocking time for <50ms target
     auto mainThreadBlockStart = std::chrono::high_resolution_clock::now();
-    Logger::Log::Info("🚀 Starting hot-reload process");
+    Logger::Log::Info("Starting hot-reload process");
 
     // Step 1: Build first, then swap domain; do NOT unload first
     auto unloadStart = std::chrono::high_resolution_clock::now();
     bool hadLoadedAssembly = m_ClrHost.IsAssemblyLoaded();
     if (hadLoadedAssembly)
     {
-        Logger::Log::Info("ℹ️ Existing assembly is loaded; will swap after successful build/load of new domain");
+        Logger::Log::Info("Existing assembly is loaded; will swap after successful build/load of new domain");
     }
     else
     {
-        Logger::Log::Info("ℹ️ No assembly currently loaded - proceeding with initial load");
+        Logger::Log::Info("No assembly currently loaded - proceeding with initial load");
     }
     auto unloadEnd = std::chrono::high_resolution_clock::now();
     auto unloadTime = std::chrono::duration_cast<std::chrono::milliseconds>(unloadEnd - unloadStart);
 
     // Step 2: Get assembly path
     std::filesystem::path assemblyPath = GetScriptsAssemblyPath();
-    Logger::Log::Info("🎯 Target assembly: {}", assemblyPath.string());
+    Logger::Log::Info("Target assembly: {}", PathToNativeUtf8(assemblyPath));
 
     // Step 3: Compile on the calling thread; RecompileAndReloadAsync is the non-blocking entry point.
-    Logger::Log::Info("🔧 Starting compilation...");
+    Logger::Log::Info("Starting compilation...");
     auto compilationStart = std::chrono::high_resolution_clock::now();
     const ScriptCompilationResult compilationResult = CompileScripts(nullptr);
     auto compilationEnd = std::chrono::high_resolution_clock::now();
@@ -1689,18 +1723,18 @@ bool ScriptManager::RecompileAndReload()
         }
         return false;
     }
-    Logger::Log::Info("✅ Compilation completed in {}ms", compilationTime.count());
+    Logger::Log::Info("Compilation completed in {}ms", compilationTime.count());
 
     // Step 4: Verify the compiled assembly exists
     if (!std::filesystem::exists(assemblyPath))
     {
-        Logger::Log::Error("Compiled assembly not found: {}", assemblyPath.string());
+        Logger::Log::Error("Compiled assembly not found: {}", PathToNativeUtf8(assemblyPath));
         m_ScriptAssemblyState.store(ScriptAssemblyState::Failed);
         return false;
     }
 
     // Step 5: Assembly loading (direct path)
-    Logger::Log::Debug("🔄 Starting assembly loading...");
+    Logger::Log::Debug("Starting assembly loading...");
     auto loadStart = std::chrono::high_resolution_clock::now();
 
     // Use simplified loading approach to bypass CoreCLR issues
@@ -1714,14 +1748,14 @@ bool ScriptManager::RecompileAndReload()
     // PERFORMANCE VALIDATION: Check <1ms target
     if (totalMainThreadTime.count() < 1)
     {
-        Logger::Log::Debug("✅ PERFORMANCE TARGET MET: Main thread blocked for {}ms (<1ms)", totalMainThreadTime.count());
+        Logger::Log::Debug("PERFORMANCE TARGET MET: Main thread blocked for {}ms (<1ms)", totalMainThreadTime.count());
     }
     else
     {
-        Logger::Log::Warning("⚠️ PERFORMANCE TARGET MISSED: Main thread blocked for {}ms (target: <1ms)", totalMainThreadTime.count());
+        Logger::Log::Warning("PERFORMANCE TARGET MISSED: Main thread blocked for {}ms (target: <1ms)", totalMainThreadTime.count());
     }
 
-    Logger::Log::Debug("📊 Performance breakdown: Unload={}ms, Compilation={}ms, Loading={}ms, Total={}ms",
+    Logger::Log::Debug("Performance breakdown: Unload={}ms, Compilation={}ms, Loading={}ms, Total={}ms",
                        unloadTime.count(), compilationTime.count(), loadTime.count(), totalMainThreadTime.count());
 
     if (!loadSuccess)
@@ -1733,7 +1767,7 @@ bool ScriptManager::RecompileAndReload()
 
     // Step 6: No explicit unload is needed; the old context is scheduled for cleanup by managed code.
 
-    Logger::Log::Info("✅ Hot-reload process completed successfully!");
+    Logger::Log::Info("Hot-reload process completed successfully!");
     return true;
 }
 
@@ -1743,7 +1777,7 @@ bool ScriptManager::LoadScriptAssemblyFromPath(const std::filesystem::path& asse
     // This bypasses the CoreCLR ComponentEntryPoint issues while maintaining functionality
 
     auto loadStart = std::chrono::high_resolution_clock::now();
-    Logger::Log::Debug("🔄 Starting assembly loading: {}", assemblyPath.filename().string());
+    Logger::Log::Debug("Starting assembly loading: {}", PathToUtf8(assemblyPath.filename()));
 
     // Use CoreBridge UCOs: Preload + Swap (no GE_* ABI, no re-entrancy)
     bool success = m_ClrHost.PreloadAndSwapFromPath(assemblyPath);
@@ -1753,7 +1787,7 @@ bool ScriptManager::LoadScriptAssemblyFromPath(const std::filesystem::path& asse
 
     if (success)
     {
-        Logger::Log::Debug("✅ Assembly loading completed in {}ms", loadTime.count());
+        Logger::Log::Debug("Assembly loading completed in {}ms", loadTime.count());
 
         // Track the loaded assembly
         m_LoadedAssemblies.push_back(assemblyPath);
@@ -1762,16 +1796,16 @@ bool ScriptManager::LoadScriptAssemblyFromPath(const std::filesystem::path& asse
         // PERFORMANCE: Check if loading time meets target
         if (loadTime.count() < 25)
         { // Reserve 25ms for loading, 25ms for other operations
-            Logger::Log::Debug("🎯 Assembly loading PERFORMANCE TARGET MET: {}ms (<25ms)", loadTime.count());
+            Logger::Log::Debug("Assembly loading PERFORMANCE TARGET MET: {}ms (<25ms)", loadTime.count());
         }
         else
         {
-            Logger::Log::Warning("⚠️ Assembly loading performance target missed: {}ms (target: <25ms)", loadTime.count());
+            Logger::Log::Warning("Assembly loading performance target missed: {}ms (target: <25ms)", loadTime.count());
         }
     }
     else
     {
-        Logger::Log::Error("❌ Assembly loading failed in {}ms", loadTime.count());
+        Logger::Log::Error("Assembly loading failed in {}ms", loadTime.count());
     }
 
     return success;
@@ -1821,22 +1855,22 @@ bool ScriptManager::TriggerInitialBuild()
             Logger::Log::Warning("Failed to auto-generate scripts project - skipping initial build");
             return false;
         }
-        Logger::Log::Info("Startup: Using auto-generated scripts project: {}", projectPath.string());
+        Logger::Log::Info("Startup: Using auto-generated scripts project: {}", PathToNativeUtf8(projectPath));
     }
     else
     {
         // A user-authored project under the scripts root replaces the generated one.
         projectPath = projectFiles[0];
-        Logger::Log::Info("Startup: Using user-defined scripts project: {}", projectPath.string());
+        Logger::Log::Info("Startup: Using user-defined scripts project: {}", PathToNativeUtf8(projectPath));
     }
-    Logger::Log::Info("Building project: {}", projectPath.string());
+    Logger::Log::Info("Building project: {}", PathToNativeUtf8(projectPath));
 
     try
     {
-        ScriptCompilationResult result = CompileProject(projectPath, nullptr);
+        const ScriptCompilationResult result = CompileProjectScripts({projectPath}, nullptr);
         if (result.success)
         {
-            Logger::Log::Info("✅ Initial build completed successfully");
+            Logger::Log::Info("Initial build completed successfully");
             return true;
         }
         else
@@ -1852,115 +1886,20 @@ bool ScriptManager::TriggerInitialBuild()
     }
 }
 
-void ScriptManager::QueueDeferredInitialBuildIfNeeded()
-{
-    if (m_ShuttingDown.load(std::memory_order_relaxed))
-    {
-        return;
-    }
-
-    if (!m_DeferInitialLoad)
-    {
-        return;
-    }
-
-    if (!m_CompileChannel)
-    {
-        Logger::Log::Warning("Deferred initial scripts build requested but JobSystem is not available");
-        return;
-    }
-
-    // One build at a time; a request refused while one runs is picked up by its completion below.
-    m_ScriptAssemblyState.store(ScriptAssemblyState::Building);
-    bool expected = false;
-    if (!m_DeferredInitialBuildQueued.compare_exchange_strong(expected, true))
-    {
-        m_InitialLoadAfterRunningBuild.store(true);
-        return;
-    }
-    const uint64 bindGeneration = m_ProjectBindGeneration.load();
-
-    // Fire-and-forget: compile on the compile channel, then queue the load on the
-    // main thread. This keeps the Editor responsive even on first run / clean builds.
-    m_DeferredInitialBuildTask = m_CompileChannel->Submit([this, bindGeneration]()
-                        {
-        try
-        {
-            // Ensure the Editor assembly exists first so project scripts can reference it.
-            try
-            {
-                std::filesystem::path editorProj;
-                if (EnsureEditorAutoProject(editorProj))
-                {
-                    std::error_code ec;
-                    const std::filesystem::path editorDll = m_EditorAssembliesDirectory / "GameEngine.Editor.dll";
-                    if (!std::filesystem::exists(editorDll, ec))
-                    {
-                        (void)CompileProject(editorProj, nullptr);
-                    }
-                }
-            }
-            catch (...)
-            {
-                // best-effort; proceed to scripts build
-            }
-
-            // Build project scripts (may auto-generate a .csproj).
-            (void)TriggerInitialBuild();
-
-            // Load the newly built Scripts assembly on the main thread.
-            QueueMainThreadTask([this, bindGeneration]()
-                                {
-                m_DeferredInitialBuildQueued.store(false);
-                const bool loadRefusedMeanwhile = m_InitialLoadAfterRunningBuild.exchange(false);
-                if (bindGeneration != m_ProjectBindGeneration.load())
-                {
-                    // The project changed while this built. Its rebind loaded the bound project's
-                    // assembly itself unless it needed a build this one's run refused: only then
-                    // load or build the bound project now.
-                    if (loadRefusedMeanwhile)
-                        LoadInitialScriptAssembly();
-                    return;
-                }
-                const std::filesystem::path assemblyPath = GetScriptsAssemblyPath();
-                std::error_code ec;
-                if (!std::filesystem::exists(assemblyPath, ec))
-                {
-                    Logger::Log::Warning("Deferred initial scripts build finished but assembly was not found at {}", assemblyPath.string());
-                    m_ScriptAssemblyState.store(ScriptAssemblyState::Failed);
-                    return;
-                }
-
-                if (!LoadScriptAssembly(assemblyPath))
-                {
-                    Logger::Log::Warning("Deferred initial scripts load failed for {}", assemblyPath.string());
-                    m_ScriptAssemblyState.store(ScriptAssemblyState::Failed);
-                } });
-        }
-        catch (const std::exception& e)
-        {
-            Logger::Log::Warning("Deferred initial scripts build failed: {}", e.what());
-        }
-        catch (...)
-        {
-            Logger::Log::Warning("Deferred initial scripts build failed: unknown exception");
-        } });
-}
-
-std::future<HotReloadPipeline::PipelineStats> ScriptManager::RecompileAndReloadAsync(const String& assemblyPath)
+std::future<HotReloadPipeline::PipelineStats> ScriptManager::RecompileAndReloadAsync(const std::filesystem::path& assemblyPath)
 {
     std::lock_guard<std::mutex> lock(m_HotReloadStartMutex);
     return StartHotReload(assemblyPath);
 }
 
-void ScriptManager::StartTrackedHotReload(const String& assemblyPath)
+void ScriptManager::StartTrackedHotReload(const std::filesystem::path& assemblyPath)
 {
     // Published under the start mutex, so Shutdown collects this future after it.
     std::lock_guard<std::mutex> lock(m_HotReloadStartMutex);
     SetCurrentAsyncFuture(StartHotReload(assemblyPath));
 }
 
-std::future<HotReloadPipeline::PipelineStats> ScriptManager::StartHotReload(const String& assemblyPath)
+std::future<HotReloadPipeline::PipelineStats> ScriptManager::StartHotReload(const std::filesystem::path& assemblyPath)
 {
     if (!m_Initialized)
     {
@@ -2067,7 +2006,7 @@ bool ScriptManager::IsAsyncHotReloadInProgress() const
             m_LastAsyncHotReloadError =
                 stats.success ? String{} : (stats.errorMessage.empty() ? String("the C# compile failed") : stats.errorMessage);
         }
-        Logger::Log::Info("🎯 Async hot-reload completed: {}",
+        Logger::Log::Info("Async hot-reload completed: {}",
                           stats.success ? "SUCCESS" : (cancelled ? "CANCELLED" : "FAILED"));
         if (!stats.success)
         {
@@ -2098,6 +2037,13 @@ void ScriptManager::SetCurrentAsyncFuture(std::future<HotReloadPipeline::Pipelin
     std::swap(m_CurrentAsyncFuture, future);
 }
 
+void ScriptManager::ForgetHotReloadOutcome()
+{
+    SetCurrentAsyncFuture({});
+    std::lock_guard<std::mutex> lock(m_CurrentAsyncFutureMutex);
+    m_LastAsyncHotReloadError.clear();
+}
+
 String ScriptManager::GetLastAsyncHotReloadError() const
 {
     std::lock_guard<std::mutex> lock(m_CurrentAsyncFutureMutex);
@@ -2126,6 +2072,10 @@ String ScriptManager::GetAsyncHotReloadStatus() const
     }
 
     float progress = m_HotReloadPipeline->GetProgress();
+    if (progress < 0.25f && m_ScriptAssemblyState.load() != ScriptAssemblyState::Building)
+    {
+        return "Checking for changed scripts...";
+    }
     if (progress < 0.25f)
     {
         return "Compiling scripts... (" + std::to_string(int(progress * 100)) + "%)";
@@ -2411,16 +2361,27 @@ void ScriptManager::SetAsyncHotReloadEnabled(bool enabled)
     }
 }
 
+ScriptManager::ProjectPaths ScriptManager::SnapshotProjectPaths() const
+{
+    std::lock_guard<std::mutex> lock(m_ProjectPathsMutex);
+    return {m_WorkspaceRoot, m_ScriptsDirectory, m_AssembliesDirectory, m_GeneratedProjectRoot};
+}
+
+std::filesystem::path ScriptManager::GetScriptsDirectory() const
+{
+    std::lock_guard<std::mutex> lock(m_ProjectPathsMutex);
+    return m_ScriptsDirectory;
+}
+
 std::filesystem::path ScriptManager::GetAssembliesDirectory() const
 {
-    // Set from ScriptsConfig by Initialize and reassigned by RebindProjectScripts on the main
-    // thread; read here without a lock.
+    std::lock_guard<std::mutex> lock(m_ProjectPathsMutex);
     return m_AssembliesDirectory;
 }
 
 std::filesystem::path ScriptManager::GetScriptsAssemblyPath() const
 {
-    return m_AssembliesDirectory / ScriptingPaths::kScriptsAssemblyFileName;
+    return GetAssembliesDirectory() / ScriptingPaths::kScriptsAssemblyFileName;
 }
 
 namespace
@@ -2476,7 +2437,7 @@ std::string AnchorGeneratedPath(const std::filesystem::path& target,
         useRelative = IsPathUnder(target, anchorRoot) && IsPathUnder(projectDir, anchorRoot);
     }
     outIsRelative = useRelative;
-    std::string out = useRelative ? rel.generic_string() : target.generic_string();
+    std::string out = PathToUtf8(useRelative ? rel : target);
     if (!out.empty() && out.back() != '/')
         out += '/';
     return out;
@@ -2497,19 +2458,21 @@ void ReportStaleEngineBinDir(const std::string& existingContent,
     if (previous.empty() || previous == liveEngineBinDir)
         return;
     std::error_code ec;
+    // The props hold UTF-8 text; text that is not UTF-8 names no folder.
+    const std::optional<std::filesystem::path> previousPath = PathFromUtf8IfValid(previous);
     if (!previous.empty() && previous.front() != '$' &&
-        !std::filesystem::exists(std::filesystem::path(previous), ec))
+        (!previousPath || !std::filesystem::exists(*previousPath, ec)))
     {
         Logger::Log::Error(
             "Generated project '{}' pointed at missing EngineBinDir '{}' (the Editor moved since it was "
             "generated); regenerating with '{}'. IDE builds against the stale file dropped all engine "
             "references.",
-            projectPath.string(), previous, liveEngineBinDir);
+            PathToNativeUtf8(projectPath), previous, liveEngineBinDir);
     }
     else
     {
         Logger::Log::Info("Generated project '{}' EngineBinDir updated: '{}' -> '{}'",
-                          projectPath.string(), previous, liveEngineBinDir);
+                          PathToNativeUtf8(projectPath), previous, liveEngineBinDir);
     }
 }
 
@@ -2535,22 +2498,6 @@ void EmitEngineBinDirValidationTarget(std::ostringstream& xml, std::string_view 
 // targets file and never carries it, so the stale-project cleanup never deletes the user's file.
 constexpr std::string_view kGeneratedScriptsProjectSignature = "<Target Name=\"DumpCompileItems\"";
 
-// Writes `content` unless the file already holds exactly that; false when the write fails.
-bool WriteTextIfChanged(const std::filesystem::path& path, const std::string& content)
-{
-    String existing;
-    if (std::filesystem::exists(path) && ReadFileTextShared(path, existing) && existing == content)
-        return true;
-    std::ofstream of(path, std::ios::binary | std::ios::trunc);
-    if (!of)
-    {
-        Logger::Log::Error("Failed to write the scripts project file '{}'", path.string());
-        return false;
-    }
-    of << content;
-    return static_cast<bool>(of);
-}
-
 // The user's csproj: created when absent, else only a missing engine import is put back.
 // `engineFilesExisted` means the editor wrote this project before, so an absent csproj was
 // deleted and its packages are gone with it.
@@ -2563,15 +2510,15 @@ bool EnsureUserScriptsProject(const std::filesystem::path& projectPath, bool eng
         if (engineFilesExisted)
             Logger::Log::Warning("The scripts project '{}' was missing and is created again; add the project's NuGet "
                                  "packages to it again (in the IDE or on the Script Packages settings page)",
-                                 projectPath.string());
+                                 PathToNativeUtf8(projectPath));
         else
-            Logger::Log::Info("Created the scripts project '{}'", projectPath.string());
+            Logger::Log::Info("Created the scripts project '{}'", PathToNativeUtf8(projectPath));
         return true;
     }
     String text;
     if (!ReadFileTextShared(projectPath, text))
     {
-        Logger::Log::Error("Could not read the scripts project '{}'", projectPath.string());
+        Logger::Log::Error("Could not read the scripts project '{}'", PathToNativeUtf8(projectPath));
         return false;
     }
     std::string edited(text);
@@ -2579,7 +2526,7 @@ bool EnsureUserScriptsProject(const std::filesystem::path& projectPath, bool eng
     if (result.SdkMissing)
         Logger::Log::Error("The scripts project '{}' has no Sdk=\"Microsoft.NET.Sdk\" on its Project element; IDE and "
                            "command-line builds of it fail until it is put back",
-                           projectPath.string());
+                           PathToNativeUtf8(projectPath));
     if (!result.PropsImportAdded && !result.TargetsImportAdded)
         return true;
     if (!WriteTextIfChanged(projectPath, edited))
@@ -2590,7 +2537,7 @@ bool EnsureUserScriptsProject(const std::filesystem::path& projectPath, bool eng
                                    std::string(ScriptsProjectFile::kEngineTargetsFileName)
                              : std::string(result.PropsImportAdded ? ScriptsProjectFile::kEnginePropsFileName
                                                                    : ScriptsProjectFile::kEngineTargetsFileName),
-                         projectPath.string());
+                         PathToNativeUtf8(projectPath));
     return true;
 }
 } // namespace
@@ -2602,7 +2549,12 @@ std::filesystem::path ScriptManager::GeneratedProjectPathFor(const std::filesyst
 
 std::filesystem::path ScriptManager::GeneratedProjectPath() const
 {
-    return GeneratedProjectPathFor(m_GeneratedProjectRoot.empty() ? m_WorkspaceRoot : m_GeneratedProjectRoot);
+    std::filesystem::path projectRoot;
+    {
+        std::lock_guard<std::mutex> lock(m_ProjectPathsMutex);
+        projectRoot = m_GeneratedProjectRoot.empty() ? m_WorkspaceRoot : m_GeneratedProjectRoot;
+    }
+    return GeneratedProjectPathFor(projectRoot);
 }
 
 void ScriptManager::RemoveStaleGeneratedProject() const
@@ -2626,14 +2578,14 @@ void ScriptManager::RemoveStaleGeneratedProject() const
         Logger::Log::Warning(
             "Could not remove stale auto-generated scripts project '{}' ({}); until it is gone it compiles as a "
             "user project instead of '{}'. Close the program holding it (usually the IDE), then delete it.",
-            staleProject.string(), ec.message(), currentProject.string());
+            PathToNativeUtf8(staleProject), ec.message(), PathToNativeUtf8(currentProject));
         return;
     }
     std::filesystem::path staleCache = staleProject;
     staleCache += ".lscache";
     std::filesystem::remove(staleCache, ec);
     Logger::Log::Info("Removed stale auto-generated scripts project '{}' (the project is generated at '{}')",
-                      staleProject.string(), currentProject.string());
+                      PathToNativeUtf8(staleProject), PathToNativeUtf8(currentProject));
 }
 
 bool ScriptManager::EnsureAutoProject(std::filesystem::path& outProjectPath) const
@@ -2643,7 +2595,9 @@ bool ScriptManager::EnsureAutoProject(std::filesystem::path& outProjectPath) con
 
     try
     {
-        std::filesystem::path projectPath = GeneratedProjectPath();
+        const ProjectPaths paths = SnapshotProjectPaths();
+        const std::filesystem::path projectPath = GeneratedProjectPathFor(
+            paths.GeneratedProjectRoot.empty() ? paths.WorkspaceRoot : paths.GeneratedProjectRoot);
         std::filesystem::path projectDir = projectPath.parent_path();
         std::error_code ec;
         std::filesystem::create_directories(projectDir, ec);
@@ -2669,7 +2623,8 @@ bool ScriptManager::EnsureAutoProject(std::filesystem::path& outProjectPath) con
         // The live engine location. Baked below only as a last-known-good fallback for
         // IDE loads; engine-driven builds pass it per invocation (compile server request
         // field / -p:EngineBinDir), so a relocated Editor cannot poison them.
-        std::string engineBinDirAbs = ScriptingPaths::ResolveEngineManagedDirectory().generic_string();
+        const std::filesystem::path engineBinDir = ScriptingPaths::ResolveEngineManagedDirectory();
+        std::string engineBinDirAbs = PathToUtf8(engineBinDir);
         if (!engineBinDirAbs.empty() && engineBinDirAbs.back() != '/' && engineBinDirAbs.back() != '\\')
         {
             engineBinDirAbs.push_back('/');
@@ -2679,15 +2634,15 @@ bool ScriptManager::EnsureAutoProject(std::filesystem::path& outProjectPath) con
 
         // Source glob anchored to the project directory: project-relative when the layout stays
         // inside the workspace, absolute otherwise (never a climb into unrelated trees).
-        const auto& scriptsRoot = m_ScriptsDirectory;
+        const std::filesystem::path& scriptsRoot = paths.ScriptsDirectory;
         bool includeIsRelative = false;
-        std::string includeRoot = AnchorGeneratedPath(scriptsRoot, projectDir, m_WorkspaceRoot, includeIsRelative);
+        std::string includeRoot = AnchorGeneratedPath(scriptsRoot, projectDir, paths.WorkspaceRoot, includeIsRelative);
         if (!includeIsRelative)
         {
             Logger::Log::Warning(
                 "Scripts project dir '{}' and scripts root '{}' do not share workspace root '{}'; generating an "
                 "absolute source path (check --project / ScriptsConfig roots)",
-                projectDir.string(), scriptsRoot.string(), m_WorkspaceRoot.string());
+                PathToNativeUtf8(projectDir), PathToNativeUtf8(scriptsRoot), PathToNativeUtf8(paths.WorkspaceRoot));
         }
         // Normalize to Windows separators for MSBuild globs
         std::string includeRootWin = includeRoot;
@@ -2719,7 +2674,7 @@ bool ScriptManager::EnsureAutoProject(std::filesystem::path& outProjectPath) con
         // project directory.
         bool outputIsRelative = false;
         const std::string assembliesDirStr =
-            AnchorGeneratedPath(m_AssembliesDirectory, projectDir, m_WorkspaceRoot, outputIsRelative);
+            AnchorGeneratedPath(paths.AssembliesDirectory, projectDir, paths.WorkspaceRoot, outputIsRelative);
         xml << "    <OutputPath>" << assembliesDirStr << "</OutputPath>\n";
         // Engine managed DLLs live in the engine managed directory (beside the executable;
         // Contents/Resources/Managed inside a macOS bundle). The baked value is a
@@ -2750,14 +2705,13 @@ bool ScriptManager::EnsureAutoProject(std::filesystem::path& outProjectPath) con
         xml << "  <ItemGroup>\n";
         {
             int abiCount = 0;
-            std::filesystem::path abiDir(engineBinDirAbs);
-            for (auto& entry : std::filesystem::directory_iterator(abiDir, ec))
+            for (auto& entry : std::filesystem::directory_iterator(engineBinDir, ec))
             {
                 if (ec)
                     break;
                 if (!entry.is_regular_file())
                     continue;
-                auto fn = entry.path().filename().string();
+                auto fn = PathToUtf8(entry.path().filename());
                 if (ScriptingPaths::IsScriptSurfaceAssembly(fn))
                 {
                     auto stem = fn.substr(0, fn.size() - 4); // remove .dll
@@ -2776,7 +2730,7 @@ bool ScriptManager::EnsureAutoProject(std::filesystem::path& outProjectPath) con
                 Logger::Log::Error(
                     "No engine script assembly (GameEngine.Scripting.Bindings.dll, GameEngine.*.ABI.dll) found in '{}' while generating '{}'; scripts will not resolve engine "
                     "APIs (broken or partially staged Editor directory)",
-                    engineBinDirAbs, projectPath.string());
+                    engineBinDirAbs, PathToNativeUtf8(projectPath));
             }
         }
         xml << "  </ItemGroup>\n";
@@ -2846,6 +2800,11 @@ bool ScriptManager::EnsureAutoProject(std::filesystem::path& outProjectPath) con
         std::ostringstream targets;
         targets << "<Project>\n";
         targets << "  <!-- Written by the editor on every load: edit GameEngine.Scripts.csproj instead. -->\n";
+        // Here and not in the props: the user's csproj comes after the props, so its own WarningsAsErrors would
+        // replace this one.
+        targets << "  <PropertyGroup>\n";
+        targets << "    " << kGeneratorFailuresAreErrorsProperty << "\n";
+        targets << "  </PropertyGroup>\n";
         EmitEngineBinDirValidationTarget(targets, "GameEngine.Scripting.Runtime.dll");
         // Diagnostics: dump which files are compiled and the C# compiler command line
         targets << "  " << kGeneratedScriptsProjectSignature << " BeforeTargets=\"CoreCompile\">\n";
@@ -2865,7 +2824,7 @@ bool ScriptManager::EnsureAutoProject(std::filesystem::path& outProjectPath) con
 
         if (!WriteTextIfChanged(propsPath, xml.str()) || !WriteTextIfChanged(targetsPath, targets.str()))
             return false;
-        Logger::Log::Info("Scripts project engine files in {} are current (sources: {})", projectDir.string(),
+        Logger::Log::Info("Scripts project engine files in {} are current (sources: {})", PathToNativeUtf8(projectDir),
                           includeRoot);
         return EnsureUserScriptsProject(projectPath, engineFilesExisted);
     }
@@ -2873,6 +2832,29 @@ bool ScriptManager::EnsureAutoProject(std::filesystem::path& outProjectPath) con
     {
         Logger::Log::Error("Exception while generating scripts project: {}", e.what());
         return false;
+    }
+}
+
+void ScriptManager::BuildMissingOrOldEditorScripts()
+{
+    std::filesystem::path project;
+    if (!EnsureEditorAutoProject(project))
+        return;
+    const std::filesystem::path assembly = m_EditorAssembliesDirectory / "GameEngine.Editor.dll";
+    std::error_code ec;
+    const bool isOld = ScriptingPaths::IsOfOlderScriptApi(assembly, ScriptingPaths::ResolveEngineManagedDirectory());
+    if (isOld)
+        Logger::Log::Warning("An older engine built the editor scripts assembly. It is built again.");
+    if (!isOld && std::filesystem::exists(assembly, ec))
+        return;
+    try
+    {
+        if (const ScriptCompilationResult result = CompileProject(project, nullptr); !result.success)
+            Logger::Log::Warning("Initial build of the editor scripts failed: {}", result.errorMessage);
+    }
+    catch (const std::exception& e)
+    {
+        Logger::Log::Warning("Exception during the initial build of the editor scripts: {}", e.what());
     }
 }
 
@@ -2891,17 +2873,14 @@ bool ScriptManager::EnsureEditorAutoProject(std::filesystem::path& outProjectPat
         std::filesystem::path projectPath = assemblyDir / "GameEngine.Editor.csproj";
         outProjectPath = projectPath;
 
-        // If a project exists, read its content so we can decide whether regeneration is needed
+        // Read errors leave existingContent empty: then no stale engine folder is reported.
         String existingContent;
         if (std::filesystem::exists(projectPath))
-        {
-            // Read errors leave existingContent empty; we'll rewrite below.
             (void)ReadFileTextShared(projectPath, existingContent);
-        }
 
         const std::filesystem::path exeDir = ApplicationPaths::GetExecutableDirectory();
         const std::filesystem::path engineBinDir = ScriptingPaths::ResolveEngineManagedDirectory();
-        std::string engineBinDirAbs = engineBinDir.generic_string();
+        std::string engineBinDirAbs = PathToUtf8(engineBinDir);
         if (!engineBinDirAbs.empty() && engineBinDirAbs.back() != '/' && engineBinDirAbs.back() != '\\')
         {
             engineBinDirAbs.push_back('/');
@@ -2978,23 +2957,10 @@ bool ScriptManager::EnsureEditorAutoProject(std::filesystem::path& outProjectPat
         xml << "  </Target>\n";
         xml << "</Project>\n";
 
-        const std::string newContent = xml.str();
-        if (std::filesystem::exists(projectPath) && existingContent == newContent)
-        {
-            Logger::Log::Info("Auto-generated Editor project at {} is up to date (sources: {})", projectPath.string(), includeRoot);
-            return true;
-        }
-
-        std::ofstream of(projectPath, std::ios::trunc);
-        if (!of)
-        {
-            Logger::Log::Error("Failed to create auto-generated project file: {}", projectPath.string());
+        // A project folder that contains this file watches it, so a write of the same text starts a reload.
+        if (!WriteTextIfChanged(projectPath, xml.str()))
             return false;
-        }
-        of << newContent;
-        of.close();
-
-        Logger::Log::Info("Auto-generated Editor project at {} (sources: {})", projectPath.string(), includeRoot);
+        Logger::Log::Info("Auto-generated Editor project at {} is current (sources: {})", PathToNativeUtf8(projectPath), includeRoot);
         return true;
     }
     catch (const std::exception& e)
@@ -3020,7 +2986,7 @@ void ScriptManager::OnFileChanged(const FileChangeEvent& event)
         return;
     }
 
-    Logger::Log::Debug("Script file changed: {} ({})", event.Path.string(), static_cast<int>(event.Type));
+    Logger::Log::Debug("Script file changed: {} ({})", PathToNativeUtf8(event.Path), static_cast<int>(event.Type));
 
     // Trigger recompile and reload for any C# file, project file or restore input change
     {
@@ -3040,7 +3006,7 @@ void ScriptManager::OnFileChanged(const FileChangeEvent& event)
 
         if (hotReloadInProgress.exchange(true))
         {
-            Logger::Log::Debug("Hot-reload already in progress, ignoring file change: {}", event.Path.string());
+            Logger::Log::Debug("Hot-reload already in progress, ignoring file change: {}", PathToNativeUtf8(event.Path));
             return;
         }
 
@@ -3064,29 +3030,28 @@ void ScriptManager::OnFileChanged(const FileChangeEvent& event)
         // Propagate ChangedFiles to CompileServer for incremental strategy
         {
             std::vector<std::string> changed;
-            changed.push_back(event.Path.generic_string());
+            changed.push_back(PathToUtf8(event.Path));
             SetChangedFilesForNextCompile(changed);
         }
 
-        Logger::Log::Debug("🔄 File watcher triggered hot-reload for: {}", event.Path.string());
+        Logger::Log::Debug("File watcher triggered hot-reload for: {}", PathToNativeUtf8(event.Path));
 
         // Do not unload the current assembly immediately; keep it until the new one is ready.
         // The collectible assemblies approach handles file locking via stream-based loading,
         // and we unload the old assembly only after the new one has been loaded successfully.
         if (m_ClrHost.IsAssemblyLoaded())
         {
-            Logger::Log::Debug("🔄 File watcher: Current assembly will be replaced after new one loads successfully");
-            Logger::Log::Debug("📋 Using collectible AssemblyLoadContext - no premature unloading needed");
+            Logger::Log::Debug("File watcher: Current assembly will be replaced after new one loads successfully");
+            Logger::Log::Debug("Using collectible AssemblyLoadContext - no premature unloading needed");
         }
 
         // Never compile on this thread: the service dispatches every subscriber's
         // events for the directory from it, asset hot reload included.
         // StartTrackedHotReload hands the compile to the async pipeline, or to a
         // job-system reload when async hot reload is disabled.
-        Logger::Log::Info("🚀 File watcher: Starting hot-reload for: {}", event.Path.string());
-        const std::filesystem::path assemblyPath = GetScriptsAssemblyPath();
-        StartTrackedHotReload(assemblyPath.string());
-        Logger::Log::Debug("✅ File watcher: Hot-reload started for: {}", event.Path.string());
+        Logger::Log::Info("File watcher: Starting hot-reload for: {}", PathToNativeUtf8(event.Path));
+        StartTrackedHotReload(GetScriptsAssemblyPath());
+        Logger::Log::Debug("File watcher: Hot-reload started for: {}", PathToNativeUtf8(event.Path));
     }
 }
 
@@ -3096,7 +3061,8 @@ Vector<std::filesystem::path> ScriptManager::FindProjectFiles() const
 
     try
     {
-        for (const auto& entry : std::filesystem::recursive_directory_iterator(m_ScriptsDirectory))
+        const std::filesystem::path scriptsDirectory = GetScriptsDirectory();
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(scriptsDirectory))
         {
             if (entry.is_regular_file() && entry.path().extension() == ".csproj")
             {
@@ -3146,7 +3112,7 @@ ScriptCompilationResult ScriptManager::ExecuteDotNetBuild(const std::filesystem:
 {
     ScriptCompilationResult result;
     result.success = false;
-    result.outputPath = outputDir.string();
+    result.outputPath = PathToNativeUtf8(outputDir);
     if (RefuseCompileWithPrebuiltScripts("ExecuteDotNetBuild"))
     {
         result.errorMessage = "Prebuilt scripts only: dotnet is never invoked";
@@ -3156,25 +3122,26 @@ ScriptCompilationResult ScriptManager::ExecuteDotNetBuild(const std::filesystem:
     // process knows where the engine actually lives, so pass it per invocation (same
     // contract as the compile-server request, issue #333). Trailing separator required:
     // HintPaths concatenate as $(EngineBinDir)GameEngine.*.dll.
-    std::string engineBinDir = ScriptingPaths::ResolveEngineManagedDirectory().generic_string();
+    std::string engineBinDir = PathToUtf8(ScriptingPaths::ResolveEngineManagedDirectory());
     if (!engineBinDir.empty() && engineBinDir.back() != '/')
         engineBinDir += '/';
+    // The launch reads its arguments as UTF-8.
     const std::vector<std::string> args = {
         "build",
-        projectPath.string(),
+        PathToNativeUtf8(projectPath),
         "--configuration",
         "Debug",
         "--verbosity",
         "minimal",
         "--output",
-        outputDir.string(),
+        PathToNativeUtf8(outputDir),
         "-p:ProduceReferenceAssembly=false",
         "-p:ProduceOnlyReferenceAssembly=false",
         "-p:EngineBinDir=" + engineBinDir,
     };
 
-    Logger::Log::Info("Executing: dotnet build {}", projectPath.string());
-    Logger::Log::Info("Output directory: {}", outputDir.string());
+    Logger::Log::Info("Executing: dotnet build {}", PathToNativeUtf8(projectPath));
+    Logger::Log::Info("Output directory: {}", PathToNativeUtf8(outputDir));
 
     const ShellProcessResult buildResult = RunProcessCaptured(DotnetHostCommand(), args);
     const std::string& output = buildResult.output;

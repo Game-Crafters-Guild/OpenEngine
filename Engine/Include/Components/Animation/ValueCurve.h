@@ -15,15 +15,15 @@ namespace GameEngine::Components
 // Where ValueCurve writes its evaluated value when ApplyToTarget is on.
 enum class ValueCurveTarget : uint8
 {
-    None = 0,
-    TransformPositionX,
-    TransformPositionY,
-    TransformPositionZ,
-    TransformScaleX,
-    TransformScaleY,
-    TransformScaleZ,
-    LightIntensity,
-    PostProcessWeight
+    None = 0,            // @ge-label None
+    TransformPositionX,  // @ge-label Transform · Position · X
+    TransformPositionY,  // @ge-label Transform · Position · Y
+    TransformPositionZ,  // @ge-label Transform · Position · Z
+    TransformScaleX,     // @ge-label Transform · Scale · X
+    TransformScaleY,     // @ge-label Transform · Scale · Y
+    TransformScaleZ,     // @ge-label Transform · Scale · Z
+    LightIntensity,      // @ge-label Light · Intensity
+    PostProcessWeight    // @ge-label Post Process · Blend Weight
 };
 
 enum class ValueCurveShapeMode : uint8

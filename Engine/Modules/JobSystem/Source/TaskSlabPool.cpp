@@ -1,6 +1,7 @@
 #include "JobSystem/TaskSlabPool.h"
 
 #include "JobSystem/ConcurrentQueue.h"
+#include "TaskSlabProvisioning.h"
 
 namespace JobSystem::Detail
 {
@@ -100,10 +101,8 @@ void ReleaseTaskSlab(void* slab) noexcept
 
     s_Stats.Live.fetch_sub(1, std::memory_order_relaxed);
 
-    // Bounded retention (see Freelist()). A thread's first release builds its
-    // producer once (nothrow); every later one allocates nothing. Safe from
-    // noexcept context — on a full freelist, or a failed first build, the
-    // slab goes back to the heap.
+    // Bounded retention (see Freelist()). Nothrow: on a full freelist, or a failed
+    // producer build on a thread without one, the slab goes back to the heap.
     if (Freelist().try_enqueue(slab))
     {
         return;
@@ -127,6 +126,15 @@ void ProvisionTaskSlabs(size_t count)
             return;
         }
     }
+}
+
+void MakeTaskSlabProducerForThisThread()
+{
+    // An empty bulk enqueue makes the implicit producer and takes no block, so
+    // a thread that never releases holds no part of the fixed block stock. An
+    // explicit producer would keep every block it takes until the queue ends.
+    void* const noSlab = nullptr;
+    (void)Freelist().try_enqueue_bulk(&noSlab, 0);
 }
 
 TaskSlabStatsSnapshot GetTaskSlabStatsForTests()

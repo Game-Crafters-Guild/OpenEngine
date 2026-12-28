@@ -2,10 +2,12 @@
 
 #include "PageStreaming/PageStore/PageStoreReader.h"
 
+#include "FileSystem/Content/ContentFileReader.h"
 #include "FileSystem/FileSystem.h"
 #include "FileSystem/SharedFileRead.h"
 #include "NonInheritedFile.h"
 #include "PageStore/PageStoreSerialization.h"
+#include "Types/PathUtils.h"
 
 #include <cstring>
 #include <system_error>
@@ -67,7 +69,7 @@ std::string WriteTerrainContainer(const std::filesystem::path& target, std::span
         std::error_code ec;
         sizes.push_back(std::filesystem::file_size(field.Store, ec));
         if (ec)
-            return "the page store " + field.Store.string() + " could not be read";
+            return "the page store " + PathToUtf8(field.Store) + " could not be read";
     }
 
     std::error_code ec;
@@ -91,38 +93,39 @@ std::string WriteTerrainContainer(const std::filesystem::path& target, std::span
     if (!written)
     {
         std::filesystem::remove(temp, ec);
-        return "the terrain container could not be written to " + temp.string() + " (is the disk full?)";
+        return "the terrain container could not be written to " + PathToUtf8(temp) + " (is the disk full?)";
     }
     if (!FileSystem::PublishFile(temp, target))
-        return "the terrain container could not be put in place at " + target.string();
+        return "the terrain container could not be put in place at " + PathToUtf8(target);
     return {};
 }
 
 std::string OpenTerrainContainerField(const std::filesystem::path& container, PageFieldKind kind,
                                       PageStoreReader& out)
 {
-    SharedFileReader reader;
-    if (!reader.Open(container))
-        return "the terrain container " + container.string() + " could not be opened";
+    FileSystem::ContentFileReader reader(container);
     const int64 fileBytes = reader.Size();
+    if (fileBytes < 0)
+        return "the terrain container " + PathToUtf8(container) + " could not be opened";
     uint32 header[3] = {};
     if (fileBytes < static_cast<int64>(kContainerHeaderBytes) ||
-        reader.Read(header, sizeof(header)) != static_cast<int64>(sizeof(header)))
-        return "the terrain container " + container.string() + " is truncated";
+        reader.ReadAt(0, header, sizeof(header)) != static_cast<int64>(sizeof(header)))
+        return "the terrain container " + PathToUtf8(container) + " is truncated";
     if (header[0] != kContainerMagic)
-        return container.string() + " is not a terrain container";
+        return PathToUtf8(container) + " is not a terrain container";
     if (header[1] != kPageStoreFormatVersion)
-        return "the terrain container " + container.string() + " is format " + std::to_string(header[1]) +
+        return "the terrain container " + PathToUtf8(container) + " is format " + std::to_string(header[1]) +
                " and this engine reads format " + std::to_string(kPageStoreFormatVersion) + ": export the game again";
     const uint32 fieldCount = header[2];
     if (fieldCount == 0 || fieldCount > kMaxContainerFields)
-        return "the terrain container " + container.string() + " has a corrupt field directory";
+        return "the terrain container " + PathToUtf8(container) + " has a corrupt field directory";
 
     for (uint32 i = 0; i < fieldCount; ++i)
     {
         uint8 entry[kContainerFieldBytes];
-        if (reader.Read(entry, sizeof(entry)) != static_cast<int64>(sizeof(entry)))
-            return "the terrain container " + container.string() + " is truncated in its field directory";
+        if (reader.ReadAt(kContainerHeaderBytes + uint64{i} * kContainerFieldBytes, entry, sizeof(entry)) !=
+            static_cast<int64>(sizeof(entry)))
+            return "the terrain container " + PathToUtf8(container) + " is truncated in its field directory";
         uint32 storedKind = 0;
         uint64 offset = 0;
         uint64 size = 0;
@@ -130,16 +133,15 @@ std::string OpenTerrainContainerField(const std::filesystem::path& container, Pa
         std::memcpy(&offset, entry + 4, sizeof(offset));
         std::memcpy(&size, entry + 12, sizeof(size));
         if (storedKind > static_cast<uint32>(PageFieldKind::Color))
-            return "the terrain container " + container.string() + " has a field this engine does not know: " +
+            return "the terrain container " + PathToUtf8(container) + " has a field this engine does not know: " +
                    std::string(kNewerPageStoreRefusal);
         if (storedKind != static_cast<uint32>(kind))
             continue;
         if (size == 0 || offset > static_cast<uint64>(fileBytes) || size > static_cast<uint64>(fileBytes) - offset)
-            return "the terrain container " + container.string() + " has a field outside the file";
-        reader.Close();
+            return "the terrain container " + PathToUtf8(container) + " has a field outside the file";
         return out.Open(container, kind, offset, size);
     }
-    return "the terrain container " + container.string() + " has no " + PageFieldKindName(kind) + " field: export the game again";
+    return "the terrain container " + PathToUtf8(container) + " has no " + PageFieldKindName(kind) + " field: export the game again";
 }
 
 } // namespace GameEngine::PageStreaming

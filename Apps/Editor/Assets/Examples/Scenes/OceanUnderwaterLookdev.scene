@@ -45,6 +45,14 @@ PostProcessVolume.weight = 1
 PostProcessVolume.isGlobal = true
 PostProcessVolume.look = Neutral
 
+[entity id="wind"]
+Name.value = "Wind"
+Transform.position = (0, 0, 0)
+WindVolume.isGlobal = true
+WindVolume.direction = (0.9063078, 0, 0.42261827)
+WindVolume.speed = 8
+WindVolume.gustSeed = 3
+
 [entity id="ocean"]
 Name.value = "Ocean - underwater optics"
 Transform.position = (0, 0, 0)
@@ -74,10 +82,8 @@ OceanSurface.ShorelineFoamStrength = 1.3
 OceanSurface.IntersectionFoamDepth = 0.4
 OceanSurface.IntersectionFoamStrength = 0.8
 OceanRenderer.Enabled = true
-OceanRenderer.GlobalWindSpeed = 8
 OceanRenderer.ShadowSettings = [path="Examples/Materials/Ocean/temporal_shadows.oceansettings"]
-OceanRenderer.GlobalWindDirection = 25
-OceanRenderer.GlobalWindTurbulence = 0.22
+OceanWaveSpectrum.Turbulence = 0.22
 OceanWaveSpectrum.Multiplier = 0.4
 OceanWaveSpectrum.Chop = 1.5
 

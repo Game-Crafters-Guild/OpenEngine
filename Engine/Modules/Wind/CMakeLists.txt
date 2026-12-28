@@ -31,7 +31,7 @@ if(BUILD_TESTING)
     find_package(GTest REQUIRED)
     # The gust block of the shipped shader, compiled into the suite as C++ (CBTTerrain/Tests/GlslShim.h),
     # so the equality test runs the shader's own source. A missing marker fails the extraction.
-    set(WIND_GUST_GLSL ${CMAKE_CURRENT_SOURCE_DIR}/Shaders/Wind/wind_gust.glsl)
+    set(WIND_GUST_GLSL ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Includes/wind_gust.glsl)
     set(WIND_GLSL_SHIM_DIR ${CMAKE_SOURCE_DIR}/Engine/Modules/CBTTerrain/Tests)
     set(WIND_GUST_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/WindGustExtracted.h)
     add_custom_command(

@@ -4,6 +4,7 @@
 #include "Editor/Settings/EditorSettingsRegistry.h"
 #include "Editor/Vcs/EditorVcsProviderRegistry.h"
 #include "Editor/Vcs/VcsStatusUi.h"
+#include "FileSystem/SharedFileRead.h"
 #include "VersionControl/Ui/VcsCommitDialog.h"
 #include "VersionControl/Ui/VcsLogViewer.h"
 #include "Logger/Logger.h"
@@ -16,10 +17,7 @@
 #include "UI/Layout/Docking.h"
 #include "VCSIntegration/IVCSIntegration.h"
 #include "VersionControl/EditorVersionControlService.h"
-#include "VersionControl/SceneDiff/SceneDiff.h"
 #include <algorithm>
-#include <fstream>
-#include <sstream>
 
 namespace GameEngine
 {
@@ -93,25 +91,11 @@ void EditorVersionControlUi::BindAssetsPanel(AssetsPanel& assetsPanel, UIManager
     }
 }
 
-void EditorVersionControlUi::SetScenePathProvider(
-    std::function<std::optional<std::filesystem::path>()> provider)
-{
-    m_ScenePathProvider = std::move(provider);
-}
-
 void EditorVersionControlUi::BindHierarchyPanel(HierarchyPanel& hierarchyPanel)
 {
     if (std::find(m_HierarchyPanels.begin(), m_HierarchyPanels.end(),
                   &hierarchyPanel) == m_HierarchyPanels.end())
         m_HierarchyPanels.push_back(&hierarchyPanel);
-    hierarchyPanel.SetScenePathProvider(m_ScenePathProvider);
-    hierarchyPanel.SetSceneDiffProvider([this]()
-    {
-        const auto path = m_ScenePathProvider ? m_ScenePathProvider()
-                                              : std::nullopt;
-        return path ? Editor::LoadVersionControlledSceneDiff(*path)
-                    : std::vector<Editor::SceneObjectDiff>{};
-    });
     hierarchyPanel.SetSceneDiffIndicatorToggle([this]()
     { SetSceneDiffIndicatorsVisible(!Editor::AreVcsSceneDiffIndicatorsVisible()); });
 }
@@ -121,13 +105,6 @@ void EditorVersionControlUi::BindInspectorPanel(InspectorPanel& inspectorPanel)
     if (std::find(m_InspectorPanels.begin(), m_InspectorPanels.end(),
                   &inspectorPanel) == m_InspectorPanels.end())
         m_InspectorPanels.push_back(&inspectorPanel);
-    inspectorPanel.SetSceneDiffProvider([this]()
-    {
-        const auto path = m_ScenePathProvider ? m_ScenePathProvider()
-                                              : std::nullopt;
-        return path ? Editor::LoadVersionControlledSceneDiff(*path)
-                    : std::vector<Editor::SceneObjectDiff>{};
-    });
 }
 
 // Settings page and the Hierarchy's own menu item both land here, so the two
@@ -144,9 +121,6 @@ void EditorVersionControlUi::SetSceneDiffIndicatorsVisible(bool visible)
 
 void EditorVersionControlUi::RefreshSceneDecorations()
 {
-    // Callers here are scene saves and project (re)initialization; both can
-    // move the base revision, which the file-identity memo cannot see.
-    Editor::InvalidateVersionControlledSceneDiffCache();
     for (HierarchyPanel* panel : m_HierarchyPanels)
         if (panel)
             panel->RefreshSceneDiffDecorations();
@@ -167,7 +141,6 @@ void EditorVersionControlUi::InitializeForProject(
             panel->SetContext(context);
             panel->RefreshViews();
         }
-    RefreshSceneDecorations();
 }
 
 void EditorVersionControlUi::ShowCommitDialog(UIManager& ui, const std::string& defaultMsg)
@@ -226,29 +199,19 @@ void EditorVersionControlUi::ShowDiffPanel(DiffPanel* diffPanel, const std::file
         return;
     }
 
-    // Get original content from the active provider (empty when the provider
-    // has no base-content primitive).
+    // The original content from the active provider. It is empty when the base does not
+    // hold the file, such as a new file, or when the provider has no base-content primitive.
     std::string originalContent;
     Editor::EditorVcsProviderDescriptor provider;
     if (Editor::EditorVcsProviderRegistry::Get().TryGetActiveProvider(provider) &&
         provider.GetBaseContent)
     {
-        originalContent = provider.GetBaseContent(filePath);
+        originalContent = provider.GetBaseContent(filePath).value_or(std::string{});
     }
 
     // Get current content from disk
     std::string currentContent;
-    if (std::filesystem::exists(filePath))
-    {
-        std::ifstream file(filePath, std::ios::binary);
-        if (file.is_open())
-        {
-            std::stringstream buffer;
-            buffer << file.rdbuf();
-            currentContent = buffer.str();
-            file.close();
-        }
-    }
+    (void)ReadFileTextShared(filePath, currentContent); // A deleted file has no content.
 
     // Open diff panel
     if (diffPanel->OpenDiff(filePath, originalContent, currentContent))

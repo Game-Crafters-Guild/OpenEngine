@@ -35,6 +35,14 @@ Every helper copies the read and write sets from the query (`GetReadSet`, `GetWr
 
 ## Conflict-free scheduling and dependencies
 
+The ECS system schedule orders systems by named dependencies. The `ECS::Scheduler` helper
+described here also checks each job's declared query access.
+
+Declare `Write<T>` for a component the job may change. A call to `GetComponentForWrite<T>`
+inside the callback is invisible to the scheduler. If you use a [read query that writes
+only changed values](ecs-parallel-queries.mdx#writing-only-what-changes), supply explicit
+dependencies to prevent overlap with every other job that reads or writes that component.
+
 - The scheduler forms parallel waves of jobs that do not conflict: no write-write or read-write overlap by `DenseSignature`.
 - Optional dependency edges enforce ordering across jobs (`Dependency{Before, After}` or `SystemJob::DependsOn`).
 - Typical patterns:

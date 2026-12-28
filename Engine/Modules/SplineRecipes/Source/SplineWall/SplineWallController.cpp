@@ -29,10 +29,9 @@
 #include "Spline/SplineData.h"
 #include "SplineECS/SplineService.h"
 #include "SplineGeometry/SplineStripBuilder.h"
-#include "TerrainECS/TerrainModifierSystem.h"
 
-#include <algorithm>
 #include <string>
+#include <utility>
 
 namespace GameEngine::SplineRecipes
 {
@@ -64,11 +63,6 @@ GUID ChunkKeySpace(ECS::EntityHandle entity)
     return GUID::Derive(GUID::Null(), "engine/mesh/spline-wall/" + entity.ToString());
 }
 
-Rendering::MeshGPURegistry* MeshRegistryOf(Engine::Renderer::RenderServices* renderServices)
-{
-    return renderServices ? &renderServices->GetMeshGPURegistry() : nullptr;
-}
-
 bool ReadsGround(const Components::SplineWall& recipe)
 {
     return recipe.ConformMode != Components::SplinePlacementConform::None;
@@ -92,8 +86,9 @@ SplineWallController::Candidate SplineWallController::MakeCandidate(ECS::EntityH
     return candidate;
 }
 
-void SplineWallController::Update(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
-                                  float32 deltaSeconds, RecipeBuildStates& states)
+void SplineWallController::Update(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
+                                  Rendering::MeshGPURegistry& meshRegistry,
+                                  float32 deltaSeconds, RecipeBuildStates& states, RecipeSignals& signals)
 {
     auto* splineService = SplineECS::SplineService::TryGet();
     if (!splineService)
@@ -106,110 +101,148 @@ void SplineWallController::Update(ECS::World& world, Engine::Renderer::RenderSer
     if (resetGeneration != m_LastWorldResetGeneration)
     {
         m_LastWorldResetGeneration = resetGeneration;
-        DropStateAfterWorldReset(&renderServices);
+        DropStateAfterWorldReset(&meshRegistry);
     }
 
-    ++m_VisitStamp;
-
-    std::vector<Candidate>& candidates = m_Candidates;
-    candidates.clear();
-    world.Query<ECS::Read<Components::SplineComponent>, ECS::Read<Components::SplineWall>,
-                ECS::Read<Components::WorldTransform>>()
-        .Each([&](ECS::EntityHandle e, const Components::SplineComponent& spline, const Components::SplineWall& recipe,
-                  const Components::WorldTransform& xf)
-              { candidates.push_back(MakeCandidate(e, spline, recipe, xf)); });
-
-    // One reading of the ground per frame, and none when no wall reads it.
-    const bool anyReadsGround = std::any_of(candidates.begin(), candidates.end(),
-                                            [](const Candidate& c) { return ReadsGround(c.Recipe); });
-    const uint64 surfaceRevision =
-        anyReadsGround ? ConformSurfaceRevision(world, ResolveTerrainModifierSystem(), UnboundedConformRun()) : 0u;
-
+    if (m_Materials.Update(renderServices))
+        WakeAll();
     bool worldDirty = false;
-    for (const Candidate& candidate : candidates)
+    const auto retire = [&world, &meshRegistry, &states, &worldDirty](ECS::EntityHandle recipe, WallState& state)
     {
-        WallState& state = m_States.GetOrInsert(candidate.Entity);
-        state.VisitStamp = m_VisitStamp;
-
-        ObservedState current;
-        current.Spline = ObserveSpline(*splineService, candidate.SplineDataIndex,
-                                       candidate.SplineDataGeneration, candidate.Anchor,
-                                       candidate.FrameMatrix);
-        current.Recipe = candidate.Recipe;
-        const bool readsGround = ReadsGround(candidate.Recipe);
-        current.SurfaceRevision = ObservedSurfaceRevision(readsGround, surfaceRevision);
-
-        if (!current.Spline.Valid)
-        {
-            worldDirty |= state.Chunks.Retire(world, &renderServices.GetMeshGPURegistry());
-            state.Gate.MarkUnbuilt();
-            states.Set(candidate.Entity, BuildState::Failed, kSplineTooShortReason);
-            continue;
-        }
-
-        // Only the terrains near this run can hold its first build.
-        const ConformSurfaceReadiness surfaceReadiness =
-            readsGround ? ConformSurfaceState(world, WorldReachOf(candidate.Anchor,
-                                                                  RunFrameBounds(*splineService, candidate.SplineDataIndex,
-                                                                                 candidate.SplineDataGeneration,
-                                                                                 candidate.FrameMatrix)))
-                   : ConformSurfaceReadiness::NoSurface;
-        if (!state.Gate.ShouldRebuild(current, state.Chunks.ChunksAlive(world), surfaceReadiness, readsGround,
-                                      deltaSeconds, candidate.Entity))
-        {
-            const BuildState waiting = StateWhileGateWaits(state.Gate, current);
-            states.Set(candidate.Entity, waiting,
-                       waiting == BuildState::Held    ? kHeldForTerrainReason
-                       : waiting == BuildState::Built ? state.EmptyReason
-                                                      : std::string_view());
-            continue;
-        }
-
-        state.Hold.Held = false;
-
-        if (Rebuild(world, renderServices, candidate, state))
-            worldDirty = true;
-
-        if (!state.Hold.Held)
-        {
-            state.Gate.MarkBuilt(current);
-            state.EmptyReason = state.Chunks.HasChunks() ? std::string_view()
-                                                         : kBuiltNothingReason;
-        }
-        states.Set(candidate.Entity, state.Hold.Held ? BuildState::Held : BuildState::Built,
-                   state.Hold.Held ? kHeldForPickingDataReason : state.EmptyReason);
+        worldDirty |= state.Chunks.Retire(world, &meshRegistry);
+        states.Erase(RecipeKind::Wall, recipe);
+    };
+    const std::span<const ECS::EntityHandle> due = m_Wakes.CollectDue(
+        world, *splineService, m_States, signals, retire,
+        [&world](const WallState& state) { return state.Chunks.ChunksAlive(world); }, /*kindSignal*/ false,
+        [](ECS::EntityHandle, const WallState&) { return false; });
+    for (const ECS::EntityHandle entity : due)
+    {
+        Candidate candidate = MakeCandidate(entity, *world.GetComponent<Components::SplineComponent>(entity),
+                                            *world.GetComponent<Components::SplineWall>(entity),
+                                            *world.GetComponent<Components::WorldTransform>(entity));
+        // A missing material reads as none: the wall takes the built-in one.
+        candidate.Recipe.Material = m_Materials.Bindable(renderServices, candidate.Recipe.Material);
+        if (!UpdateRecipe(world, renderServices, meshRegistry, *splineService, candidate, deltaSeconds, states, signals,
+                          *m_States.Find(entity), worldDirty))
+            m_Wakes.KeepAwake(entity);
     }
 
-    m_States.EraseIf([&](ECS::EntityHandle, WallState& state)
+    if (worldDirty)
+        world.ProcessCommands();
+}
+
+bool SplineWallController::UpdateRecipe(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
+                                        Rendering::MeshGPURegistry& meshRegistry,
+                                        const SplineECS::SplineService& splineService, const Candidate& candidate,
+                                        float32 deltaSeconds, RecipeBuildStates& states, RecipeSignals& signals,
+                                        WallState& state, bool& worldDirty)
+{
+    ObservedState current;
+    current.Spline = ObserveSpline(splineService, candidate.SplineDataIndex,
+                                   candidate.SplineDataGeneration, candidate.Anchor,
+                                   candidate.FrameMatrix);
+    current.Recipe = candidate.Recipe;
+    const bool readsGround = ReadsGround(candidate.Recipe);
+
+    if (!current.Spline.Valid)
     {
-        if (state.VisitStamp == m_VisitStamp)
-            return false;
-        worldDirty |= state.Chunks.Retire(world, &renderServices.GetMeshGPURegistry());
+        m_Wakes.Audit(candidate.Entity, !(current == state.Gate.LastSeen()), "Spline Wall", signals);
+        m_Wakes.SetReads(state, /*ground*/ false, /*sceneMeshes*/ false);
+        worldDirty |= state.Chunks.Retire(world, &meshRegistry);
+        state.Gate.MarkUnbuilt(current);
+        states.Set(RecipeKind::Wall, candidate.Entity, BuildState::Failed, kSplineTooShortReason);
         return true;
-    });
+    }
 
-    if (worldDirty)
-        world.ProcessCommands();
+    // Only the terrains near this run can hold its first build or move its ground.
+    const Mathematics::AABB runBounds =
+        readsGround ? RunFrameBounds(splineService, candidate.SplineDataIndex, candidate.SplineDataGeneration,
+                                     candidate.FrameMatrix)
+                    : Mathematics::AABB::Empty();
+    const Mathematics::AABB groundReach =
+        WorldReachOf(candidate.Anchor, GroundReach(runBounds, kGroundReadSlackMetres));
+    current.SurfaceRevision = ObservedSurfaceRevision(
+        readsGround,
+        readsGround ? signals.Ground().Revision(world, state.Ground, groundReach, ConformGroundTerms::HeightsAndBakes)
+                    : 0u);
+    const ConformSurfaceReadiness surfaceReadiness =
+        readsGround ? ConformSurfaceState(world, WorldReachOf(candidate.Anchor, runBounds))
+                    : ConformSurfaceReadiness::NoSurface;
+    const bool chunksAlive = state.Chunks.ChunksAlive(world);
+    m_Wakes.SetReads(state, readsGround, /*sceneMeshes*/ false);
+    m_Wakes.Audit(candidate.Entity, !chunksAlive || !(current == state.Gate.LastSeen()), "Spline Wall", signals);
+    // The heights load on workers, also while the gate waits: a ray never reads a file.
+    const auto heightsLanded = [&]
+    {
+        return !readsGround ||
+               RunHeightsLanded(world, splineService, candidate.SplineDataIndex, candidate.SplineDataGeneration,
+                                candidate.Anchor, candidate.FrameMatrix, kGroundReadSlackMetres);
+    };
+    if (!state.Gate.ShouldRebuild(current, chunksAlive, surfaceReadiness, readsGround, deltaSeconds, candidate.Entity))
+    {
+        const BuildState waiting = StateWhileGateWaits(state.Gate, current);
+        if (waiting != BuildState::Built)
+            (void)heightsLanded();
+        states.Set(RecipeKind::Wall, candidate.Entity, waiting,
+                   waiting == BuildState::Held    ? kHeldForTerrainReason
+                   : waiting == BuildState::Built ? state.EmptyReason
+                                                  : std::string_view());
+        state.Hold = {};
+        return waiting == BuildState::Built;
+    }
+
+    if (!heightsLanded())
+    {
+        states.Set(RecipeKind::Wall, candidate.Entity, BuildState::Held, kHeldForGroundHeightsReason);
+        return false;
+    }
+    const bool sceneConform = readsGround && candidate.Recipe.ConformTarget == Components::SplineConformTarget::Scene;
+    if (sceneConform && signals.HoldForMeshes(state.Hold))
+    {
+        ReportMeshWait(states, RecipeKind::Wall, candidate.Entity, state.Hold);
+        return false;
+    }
+    state.Hold.Held = false;
+
+    if (Rebuild(world, renderServices, meshRegistry, candidate, state))
+        worldDirty = true;
+
+    if (!state.Hold.Held)
+    {
+        state.Gate.MarkBuilt(current);
+        state.EmptyReason = state.Chunks.HasChunks() ? std::string_view()
+                                                     : kBuiltNothingReason;
+    }
+    states.Set(RecipeKind::Wall, candidate.Entity, state.Hold.Held ? BuildState::Held : BuildState::Built,
+               state.Hold.Held ? kHeldForPickingDataReason : state.EmptyReason);
+    // One more observation tells whether the build itself changed an input.
+    return false;
 }
 
-void SplineWallController::DropStateAfterWorldReset(Engine::Renderer::RenderServices* renderServices)
+void SplineWallController::DropStateAfterWorldReset(Rendering::MeshGPURegistry* meshRegistry)
 {
     for (auto& [entity, state] : m_States)
-        state.Chunks.DropAfterWorldReset(MeshRegistryOf(renderServices));
+        state.Chunks.DropAfterWorldReset(meshRegistry);
     m_States.Clear();
+    m_Wakes.Reset();
 }
 
-void SplineWallController::Shutdown(ECS::World& world, Engine::Renderer::RenderServices* renderServices)
+void SplineWallController::Shutdown(ECS::World& world, Rendering::MeshGPURegistry* meshRegistry)
 {
     bool worldDirty = false;
     for (auto& [entity, state] : m_States)
-        worldDirty |= state.Chunks.Retire(world, MeshRegistryOf(renderServices));
+        worldDirty |= state.Chunks.Retire(world, meshRegistry);
     m_States.Clear();
+    m_Wakes.Reset();
+    m_DefaultMaterialRegistered = false;
+    m_Materials.Clear();
     if (worldDirty)
         world.ProcessCommands();
 }
 
-bool SplineWallController::Rebuild(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
+bool SplineWallController::Rebuild(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
+                                   Rendering::MeshGPURegistry& meshRegistry,
                                    const Candidate& candidate, WallState& state)
 {
     auto* splineService = SplineECS::SplineService::TryGet();
@@ -220,12 +253,12 @@ bool SplineWallController::Rebuild(ECS::World& world, Engine::Renderer::RenderSe
 
     const Spline::SplineData* data = splineService->GetSplineData(handle);
     if (!data || !data->IsValid() || data->TotalArcLength <= 0.0f)
-        return state.Chunks.Retire(world, &renderServices.GetMeshGPURegistry());
+        return state.Chunks.Retire(world, &meshRegistry);
 
     const Components::SplineWall& recipe = candidate.Recipe;
     const SG::SplineProfile profile = BuildWallProfile(recipe);
     if (!profile.IsValid())
-        return state.Chunks.Retire(world, &renderServices.GetMeshGPURegistry());
+        return state.Chunks.Retire(world, &meshRegistry);
 
     // Geometry is built in the placer's LOCAL space, so each chunk entity is a
     // child with an identity transform and lands where it was conformed.
@@ -249,10 +282,9 @@ bool SplineWallController::Rebuild(ECS::World& world, Engine::Renderer::RenderSe
     const SweepSamples samples =
         SampleSweepCenterline(*data, SplineLayout::CenterlineSampleCount(worldArcLength), placerFrame, shape);
     if (samples.Frames.size() < 2u)
-        return state.Chunks.Retire(world, &renderServices.GetMeshGPURegistry());
+        return state.Chunks.Retire(world, &meshRegistry);
 
     // ---- Draped centreline, in the build frame (world axes, so "down" is unambiguous) ----
-    const std::vector<ECS::EntityHandle> ignore = CollectConformRayIgnoreList(world);
     ConformMissTally conformMisses;
     const bool conform = ReadsGround(recipe);
     const Vector3 worldUp(0.0f, 1.0f, 0.0f);
@@ -269,8 +301,7 @@ bool SplineWallController::Rebuild(ECS::World& world, Engine::Renderer::RenderSe
         {
             Vector3 hit;
             Vector3 hitNormal = worldUp;
-            if (ConformRayDown(world, candidate.Anchor, sample.Pos, ignore, hit, &hitNormal, &conformMisses,
-                               recipe.ConformTarget))
+            if (ConformRayDown(world, candidate.Anchor, sample.Pos, hit, &hitNormal, &conformMisses, recipe.ConformTarget))
             {
                 sample.Pos.y = hit.y;
                 sample.Normal = hitNormal;
@@ -288,6 +319,7 @@ bool SplineWallController::Rebuild(ECS::World& world, Engine::Renderer::RenderSe
     if (HoldForPendingBvh(conformMisses, candidate.Entity, state.Hold))
         return false;
     ReportConformMisses(conformMisses, candidate.Entity, state.LoggedConformMisses);
+    state.Ground.RecordBuild(conformMisses);
 
     // ---- Stations: corners, weld, grounded base, face U, then the steps ----
     SweepStationStream stream =
@@ -309,7 +341,7 @@ bool SplineWallController::Rebuild(ECS::World& world, Engine::Renderer::RenderSe
     const std::vector<std::pair<uint32, uint32>> chunkRanges =
         CarveChunkRanges(stream.WorldDistance, kChunkLengthMetres, kMaxChunks);
     if (chunkRanges.empty())
-        return state.Chunks.Retire(world, &renderServices.GetMeshGPURegistry());
+        return state.Chunks.Retire(world, &meshRegistry);
 
     // An empty chunk stays an empty mesh: its slot is a hole, not a shift.
     std::vector<Mesh> meshes(chunkRanges.size());
@@ -325,32 +357,32 @@ bool SplineWallController::Rebuild(ECS::World& world, Engine::Renderer::RenderSe
                                                 "_" + std::to_string(c));
         }
     }
-    return Commit(world, renderServices, candidate, state, meshes);
+    return Commit(world, renderServices, meshRegistry, candidate, state, meshes);
 }
 
-bool SplineWallController::Commit(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
+bool SplineWallController::Commit(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
+                                  Rendering::MeshGPURegistry& meshRegistry,
                                   const Candidate& candidate, WallState& state,
                                   const std::vector<Mesh>& meshes)
 {
     const Components::SplineWall& recipe = candidate.Recipe;
 
-    // Mint the built-in grey once, so a wall with no material renders on the
-    // first try.
-    if (!m_DefaultMaterialRegistered &&
-        !renderServices.Materials().Registry().Find(DefaultWallMaterialGuid()))
+    if (renderServices)
     {
-        MaterialDocument doc = MaterialDocument::CreateDefaultPBR("Spline Wall");
-        doc.properties["baseColor"] =
-            std::vector<float>{kDefaultWallGrey, kDefaultWallGrey, kDefaultWallGrey, 1.0f};
-        renderServices.RegisterAndPrewarmMaterial(DefaultWallMaterialGuid(), doc);
+        // Mint the built-in gray once, so a wall with no material renders on the
+        // first try.
+        if (!m_DefaultMaterialRegistered &&
+            !renderServices->Materials().Registry().Find(DefaultWallMaterialGuid()))
+        {
+            MaterialDocument doc = MaterialDocument::CreateDefaultPBR("Spline Wall");
+            doc.properties["baseColor"] =
+                std::vector<float>{kDefaultWallGrey, kDefaultWallGrey, kDefaultWallGrey, 1.0f};
+            renderServices->RegisterAndPrewarmMaterial(DefaultWallMaterialGuid(), doc);
+        }
+        m_DefaultMaterialRegistered = true;
     }
-    m_DefaultMaterialRegistered = true;
-
-    // Null and unrenderable materials both take the built-in one: binding an
-    // unregistered GUID would freeze the chunks at their last registered material
-    // (SplinePieceMaterial.h).
     Components::MaterialRef material = recipe.Material;
-    if (!EnsureOverrideMaterialRegistered(renderServices, recipe.Material, m_OverrideMaterials))
+    if (material.IsNull())
         material.Set(DefaultWallMaterialGuid());
 
     Components::MeshRenderer renderer{};
@@ -361,7 +393,7 @@ bool SplineWallController::Commit(ECS::World& world, Engine::Renderer::RenderSer
     // correspondence, so motion vectors would ghost for a frame after a rebuild.
     renderer.motionVectors = false;
 
-    return state.Chunks.CommitSlots(world, renderServices.GetMeshGPURegistry(), candidate.Entity,
+    return state.Chunks.CommitSlots(world, meshRegistry, candidate.Entity,
                                     ChunkKeySpace(candidate.Entity), meshes, renderer,
                                     recipe.CastShadows);
 }

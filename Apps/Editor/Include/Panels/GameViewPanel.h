@@ -37,6 +37,10 @@ class GameViewPanel : public DockPanel
     /// holds the pointer. A game that plays in this view then hears each key before the editor's
     /// UI does (WindowInputRouterConfig::PlaySurface::holdsKeyboard).
     bool HoldsKeyboard() const;
+    /// True while the pointer is over the viewport and no other editor element holds it, and while the
+    /// viewport holds it for a press. A game that plays in this view gets presses and the wheel only then
+    /// (WindowInputRouterConfig::PlaySurface::isUnderPointer).
+    bool IsUnderPointer() const;
     bool IsNoCameraOverlayVisible() const { return m_NoCameraOverlayVisible; }
 
     void SetNoCameraOverlayVisible(bool visible);

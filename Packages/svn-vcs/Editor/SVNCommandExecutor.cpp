@@ -15,7 +15,8 @@ SVNCommandExecutor::Result SVNCommandExecutor::Execute(
     const std::filesystem::path& svnExecutable,
     const std::filesystem::path& workingDir,
     const std::vector<std::string>& args,
-    bool captureOutput)
+    bool captureOutput,
+    std::optional<std::chrono::milliseconds> timeout)
 {
     if (svnExecutable.empty() || !std::filesystem::exists(svnExecutable))
     {
@@ -26,7 +27,7 @@ SVNCommandExecutor::Result SVNCommandExecutor::Execute(
         return result;
     }
 
-    return VCSCommandExecutor::Execute(svnExecutable, workingDir, args, captureOutput);
+    return VCSCommandExecutor::Execute(svnExecutable, workingDir, args, captureOutput, {}, timeout);
 }
 
 std::filesystem::path SVNCommandExecutor::FindSVNExecutable()

@@ -6,6 +6,7 @@
 #include "Logger/Logger.h"
 #include "Rendering/Materials/MaterialDocument.h"
 #include "Thumbnails/ModelThumbnail/ModelThumbnailHandler.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <fstream>
@@ -41,12 +42,13 @@ bool ResolvePaths(const std::filesystem::path& assetsRoot,
             rel = graphGlslPath.filename();
     }
 
-    const std::string stem = rel.stem().string();
     const std::filesystem::path thumbDir =
         assetsRoot / "Generated" / "ShaderGraphThumbnails" / rel.parent_path();
 
-    out.MaterialPath = thumbDir / (stem + ".thumb.material");
-    out.BuiltGlslPath = thumbDir / (stem + ".thumb_built.glsl");
+    out.MaterialPath = thumbDir / rel.stem();
+    out.MaterialPath += ".thumb.material";
+    out.BuiltGlslPath = thumbDir / rel.stem();
+    out.BuiltGlslPath += ".thumb_built.glsl";
     return true;
 }
 
@@ -95,7 +97,7 @@ bool IsDerivedThumbnailMaterialPath(const std::filesystem::path& materialPath)
 {
     if (materialPath.empty())
         return false;
-    const std::string filename = ToLowerAscii(materialPath.filename().string());
+    const std::string filename = ToLowerAscii(PathToNativeUtf8(materialPath.filename()));
     if (filename.size() < 15 || filename.rfind(".thumb.material") != filename.size() - 15)
         return false;
     return IsDerivedThumbnailAssetPath(materialPath);
@@ -105,9 +107,8 @@ bool IsDerivedThumbnailAssetPath(const std::filesystem::path& assetPath)
 {
     if (assetPath.empty())
         return false;
-    const std::string path = ToLowerAscii(assetPath.generic_string());
-    return path.find("generated/shadergraphthumbnails/") != std::string::npos ||
-           path.find("generated\\shadergraphthumbnails\\") != std::string::npos;
+    const std::string path = ToLowerAscii(PathToUtf8(assetPath));
+    return path.find("generated/shadergraphthumbnails/") != std::string::npos;
 }
 
 std::filesystem::path EnsureMaterial(AssetManager& assets, const std::filesystem::path& graphGlslPath)
@@ -122,7 +123,7 @@ std::filesystem::path EnsureMaterial(AssetManager& assets, const std::filesystem
     std::error_code ec;
     if (!std::filesystem::exists(resolvedGraph, ec))
     {
-        Logger::Log::Warning("ShaderGraphThumbnail: graph file not found '{}'", resolvedGraph.string());
+        Logger::Log::Warning("ShaderGraphThumbnail: graph file not found '{}'", PathToNativeUtf8(resolvedGraph));
         return {};
     }
 
@@ -141,7 +142,7 @@ std::filesystem::path EnsureMaterial(AssetManager& assets, const std::filesystem
         if (createDirError)
         {
             Logger::Log::Warning("ShaderGraphThumbnail: failed to create '{}'",
-                                 paths.BuiltGlslPath.parent_path().string());
+                                 PathToNativeUtf8(paths.BuiltGlslPath.parent_path()));
             return {};
         }
 
@@ -152,19 +153,19 @@ std::filesystem::path EnsureMaterial(AssetManager& assets, const std::filesystem
             if (!errors.empty())
                 Logger::Log::Warning("ShaderGraphThumbnail: {}", errors.front());
             else
-                Logger::Log::Warning("ShaderGraphThumbnail: failed to build '{}'", paths.BuiltGlslPath.string());
+                Logger::Log::Warning("ShaderGraphThumbnail: failed to build '{}'", PathToNativeUtf8(paths.BuiltGlslPath));
             return {};
         }
 
-        MaterialDocument matDoc = MaterialDocument::CreateDefaultPBR(resolvedGraph.stem().string());
+        MaterialDocument matDoc = MaterialDocument::CreateDefaultPBR(PathToNativeUtf8(resolvedGraph.stem()));
         matDoc.surfaceGraph.clear();
         matDoc.surfaceGraphGuid.clear();
-        matDoc.surfaceShader = paths.BuiltGlslPath.string();
+        matDoc.surfaceShader = PathToNativeUtf8(paths.BuiltGlslPath);
         Engine::Renderer::MergeShaderGraphTagsIntoDocument(resolvedGraph, matDoc);
 
         if (!WriteMaterialFile(paths.MaterialPath, matDoc))
         {
-            Logger::Log::Warning("ShaderGraphThumbnail: failed to write '{}'", paths.MaterialPath.string());
+            Logger::Log::Warning("ShaderGraphThumbnail: failed to write '{}'", PathToNativeUtf8(paths.MaterialPath));
             return {};
         }
     }

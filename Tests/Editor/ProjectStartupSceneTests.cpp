@@ -4,25 +4,28 @@
 #include <gtest/gtest.h>
 
 #include "Editor/Settings/SettingsStore.h"
+#include "Engine/Build/GameConfig.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "LogCapture.h"
 #include "Projects/ProjectAcquisition.h"
 #include "ScopedEditorUserDataRoot.h"
 #include "Projects/ProjectCatalog.h"
 #include "Projects/ProjectStartupScene.h"
+#include "Types/PathUtils.h"
 
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
 using GameEngine::Editor::FindNewProjectStartupScene;
-using GameEngine::Editor::kProjectStartupSceneKey;
+using GameEngine::kProjectStartupSceneKey;
 using GameEngine::Editor::ProjectStartupSceneCandidates;
 using GameEngine::Editor::ReadProjectStartupScene;
 using GameEngine::Editor::ResolveProjectStartupScene;
@@ -172,6 +175,46 @@ TEST(ProjectStartupScene, ANewProjectNamesItsGameConfigSceneOverItsOtherScenes)
 
     std::error_code ec;
     fs::remove_all(project, ec);
+}
+
+// A project in a folder whose name holds a Greek and a Hebrew letter, with a scene named with the same letters:
+// project.startupScene names that scene, a missing scene is skipped, and a new project names its only scene in UTF-8.
+TEST(ProjectStartupScene, AProjectAndASceneWithLettersOutsideTheCodePageResolve)
+{
+    const std::string letters = "\xCE\xA9\xD7\x90";
+    const fs::path root = MakeScratchRoot("ge_startup_two_scripts");
+    const fs::path project = root / GameEngine::PathFromUtf8(letters);
+    const std::string sceneName = "Scenes/" + letters + ".scene";
+    WriteFile(project / "Assets" / GameEngine::PathFromUtf8(sceneName), "{}");
+
+    ProjectStartupSceneCandidates candidates;
+    candidates.StartupScene = sceneName;
+    std::optional<fs::path> scene;
+    ASSERT_NO_THROW(scene = ResolveProjectStartupScene(project, candidates));
+    ASSERT_TRUE(scene.has_value());
+    EXPECT_EQ(GameEngine::PathToUtf8(scene->filename()), letters + ".scene");
+
+    candidates.StartupScene = "Scenes/Missing.scene";
+    ASSERT_NO_THROW(scene = ResolveProjectStartupScene(project, candidates));
+    EXPECT_FALSE(scene.has_value());
+
+    std::string found;
+    ASSERT_NO_THROW(found = FindNewProjectStartupScene(project));
+    EXPECT_EQ(found, sceneName);
+    WriteFile(project / "game.config", R"({"gameName": "Demo", "startupScene": ")" + sceneName + R"("})");
+    ASSERT_NO_THROW(found = FindNewProjectStartupScene(project));
+    EXPECT_EQ(found, sceneName);
+
+    const fs::path settingsPath = project / ".Editor" / "ProjectSettings.json";
+    WriteFile(settingsPath, R"({ "project": { "startupScene": "Scenes/Main.scene" } })");
+    GameEngine::Editor::SettingsStore settings(settingsPath);
+    ASSERT_TRUE(settings.Load());
+    std::string fix;
+    ASSERT_NO_THROW(fix = GameEngine::Editor::DescribeNestedProjectStartupScene(settings));
+    EXPECT_NE(fix.find(GameEngine::PathToNativeUtf8(settingsPath)), std::string::npos) << fix;
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
 }
 
 // A scene file named like a backup beside the only other scene is a second scene, so a new project that names

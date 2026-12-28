@@ -1,4 +1,5 @@
 #include "Assets/Textures/TextureMimeType.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <cctype>
@@ -8,7 +9,7 @@ namespace GameEngine {
 
 std::string_view MimeFromTextureExtension(const std::filesystem::path& path)
 {
-    std::string ext = path.extension().string();
+    std::string ext = PathToNativeUtf8(path.extension());
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (ext == ".png")  return "image/png";

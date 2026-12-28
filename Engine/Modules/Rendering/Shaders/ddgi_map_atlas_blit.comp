@@ -1,47 +1,111 @@
 #version 450
 
-// Resamples ONE material texture (base colour, emissive or metallic-roughness)
-// into ONE layer of DDGI's material map array texture (DDGIMaterialMapAtlas). One dispatch per
-// layer; the layer index arrives in the params UBO rather than gl_WorkGroupID.z
-// so the dispatch grid stays exactly the atlas square. Nothing here is specific
-// to a map kind — the source binding is the whole difference.
-//
-// The source is sampled through a normal combined image sampler, so the
-// hardware does the filtering and, for an *_SRGB view, the sRGB->linear
-// decode. Base-colour and emissive maps are colour data and upload sRGB-tagged
-// (RenderServicesDetail.cpp's IsLinearTextureSlot lists neither), while the
-// metallic-roughness map is listed there and uploads linear, so what lands in
-// the atlas is already LINEAR either way — which is why the trace kernels
-// sample it with no decode of their own. (The ported reference stacks raw sRGB
-// bytes and decodes in-kernel; it reads its maps off a 2D canvas with no format
-// knowledge, whereas here the engine already tags colour space at upload and
-// the sampler applies it for free.)
+// Fills mip 0 of one DDGIMaterialMapAtlas layer (mode 0 = baked diffuse, mode 1 = emissive)
+// or reduces an overflow material to its 4-byte linear mean diffuse color (mode 2, 1 workgroup).
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D uSourceTexture;
-
 layout(set = 0, binding = 1, rgba8) writeonly uniform image2DArray uAtlas;
 
 layout(std140, set = 0, binding = 2) uniform DDGIAtlasBlitParams
 {
-    uvec4 uLayerAndSize;  // x = destination layer, y = atlas square size in texels
+    uvec4 uLayerAndSize;      // x=layer, y=size (64), z=mode (0=diffuse, 1=emissive, 2=overflowMean), w=flags (bit0=src, bit1=metal)
+    uvec4 uMaterialAndFlags;  // x=materialSlot (mode 2)
+    vec4 uBaseColorFactor;    // rgb=baseColorFactor.rgb, a=baseColorFactor.a
+    vec4 uMetallicAndPad;     // x=metallicFactor
 } DDGIParams;
+
+layout(set = 0, binding = 3) uniform sampler2D uMetallicTexture;
+
+layout(std430, set = 0, binding = 4) buffer DDGIMeanDiffuseOut
+{
+    uint ge_ddgiMeanDiffuse[];
+};
+
+struct GE_DDGIBlitMapRow
+{
+    vec4 Layers;
+};
+
+layout(std430, set = 0, binding = 5) buffer DDGIMapTableOut
+{
+    GE_DDGIBlitMapRow ge_ddgiMapTableOut[];
+};
+
+shared vec4 sOverflowSum[64];
+
+vec4 SampleDiffuseAndAlpha(vec2 uv, float targetSize, uint flags)
+{
+    vec4 albedo = vec4(1.0);
+    if ((flags & 1u) != 0u)
+    {
+        ivec2 srcSize = textureSize(uSourceTexture, 0);
+        float lod = max(log2(float(max(srcSize.x, srcSize.y)) / targetSize), 0.0);
+        albedo = textureLod(uSourceTexture, uv, lod);
+    }
+
+    float metalSample = 1.0;
+    if ((flags & 2u) != 0u)
+    {
+        ivec2 metalSize = textureSize(uMetallicTexture, 0);
+        float metalLod = max(log2(float(max(metalSize.x, metalSize.y)) / targetSize), 0.0);
+        metalSample = textureLod(uMetallicTexture, uv, metalLod).b;
+    }
+
+    float metal = clamp(DDGIParams.uMetallicAndPad.x * metalSample, 0.0, 1.0);
+    vec3 diffuse = max(DDGIParams.uBaseColorFactor.rgb * albedo.rgb * (1.0 - metal), vec3(0.0));
+    float alpha = clamp(albedo.a * DDGIParams.uBaseColorFactor.a, 0.0, 1.0);
+    return vec4(clamp(diffuse, vec3(0.0), vec3(1.0)), alpha);
+}
 
 void main()
 {
-    const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
-    const int size = int(DDGIParams.uLayerAndSize.y);
+    uint mode = DDGIParams.uLayerAndSize.z;
+    uint flags = DDGIParams.uLayerAndSize.w;
+
+    if (mode == 2u)
+    {
+        vec2 uv = (vec2(gl_LocalInvocationID.xy) + 0.5) * (1.0 / 8.0);
+        uint lid = gl_LocalInvocationIndex;
+        sOverflowSum[lid] = SampleDiffuseAndAlpha(uv, 8.0, flags);
+        barrier();
+
+        for (uint stride = 32u; stride > 0u; stride >>= 1u)
+        {
+            if (lid < stride)
+                sOverflowSum[lid] += sOverflowSum[lid + stride];
+            barrier();
+        }
+
+        if (lid == 0u)
+        {
+            vec4 meanVal = clamp(sOverflowSum[0] * (1.0 / 64.0), vec4(0.0), vec4(1.0));
+            uint packed = packUnorm4x8(meanVal);
+            uint slot = DDGIParams.uMaterialAndFlags.x;
+            if (slot < uint(ge_ddgiMeanDiffuse.length()))
+                ge_ddgiMeanDiffuse[slot] = packed;
+            if (slot < uint(ge_ddgiMapTableOut.length()))
+                ge_ddgiMapTableOut[slot].Layers.z = -float((packed & 0x00FFFFFFu) + 1u);
+        }
+        return;
+    }
+
+    ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    int size = int(DDGIParams.uLayerAndSize.y);
     if (texel.x >= size || texel.y >= size)
         return;
 
-    const vec2 uv = (vec2(texel) + 0.5) / float(size);
-    // Downsampling a 2K source with a single mip-0 bilinear tap would alias
-    // badly and give the bounce term a per-layer noise floor, so pick the mip
-    // whose footprint matches the atlas square. Clamps to 0 on a source with
-    // no mip chain.
-    const ivec2 sourceSize = textureSize(uSourceTexture, 0);
-    const float lod = max(log2(float(max(sourceSize.x, sourceSize.y)) / float(size)), 0.0);
-    const vec4 source = textureLod(uSourceTexture, uv, lod);
-    imageStore(uAtlas, ivec3(texel, int(DDGIParams.uLayerAndSize.x)), source);
+    vec2 uv = (vec2(texel) + 0.5) / float(size);
+    if (mode == 1u)
+    {
+        ivec2 srcSize = textureSize(uSourceTexture, 0);
+        float lod = max(log2(float(max(srcSize.x, srcSize.y)) / float(size)), 0.0);
+        vec4 source = textureLod(uSourceTexture, uv, lod);
+        imageStore(uAtlas, ivec3(texel, int(DDGIParams.uLayerAndSize.x)), source);
+        return;
+    }
+
+    vec4 baked = SampleDiffuseAndAlpha(uv, float(size), flags);
+    imageStore(uAtlas, ivec3(texel, int(DDGIParams.uLayerAndSize.x)), baked);
 }

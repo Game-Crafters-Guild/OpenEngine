@@ -1,12 +1,20 @@
 #include "Editor/Entities/ComponentRemoval.h"
 
 #include "Components/Rendering/PostProcessVolume.h"
+#include "ECS/Component/StoredComponentBytes.h"
 #include "ECS/Entity.h"
+#include "ECS/UnresolvedComponentStore.h"
 #include "ECS/World.h"
 #include "EditorChangeNotifications.h"
 #include "Engine/Rendering/PostProcessEffectRegistry.h"
+#include "Platform/ContextMenu.h"
+#include "Scene/ComponentLayoutMigration.h"
+#include "Scene/KeptComponentResolver.h"
+#include "SplineRecipes/SplineGroundAuthority.h"
+#include "UI/EditorIcons.h"
 #include "UndoRedo/GenericEditUndo.h"
 #include "UndoRedo/IEditorCommand.h"
+#include "UndoRedo/SavedReferences.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <cstdint>
@@ -34,98 +42,56 @@ class RemoveComponentCommand final : public IEditorCommand
                            EditorChangeNotifications* notifications,
                            ECS::EntityHandle entity,
                            ECS::ComponentTypeId typeId)
-        : m_Name(std::move(name)), m_World(world), m_Notifications(notifications), m_Entity(entity), m_TypeId(typeId)
+        : m_Name(std::move(name)), m_World(world), m_Notifications(notifications), m_Entity(entity),
+          m_SnapshotLayout(ECS::CurrentLayoutRevision())
     {
         if (m_World && m_Entity.IsValid() && m_World->IsValid(m_Entity))
         {
-            const ECS::ComponentTypeId postProcessVolumeId =
-                ECS::GetComponentTypeId<Components::PostProcessVolume>();
-            m_RemovePostFxBundle = (m_TypeId == postProcessVolumeId);
-
-            if (m_RemovePostFxBundle)
-            {
-                // Volume snapshot FIRST — Redo() removes effects before the
-                // Volume via m_Snapshots.front(), Undo() restores in capture
-                // order. The effect set is the registry: every registered
-                // descriptor is a Volume-owned effect (doc §4 cascade policy).
-                CaptureSnapshot(postProcessVolumeId);
-                Rendering::PostProcessEffectRegistry::ForEach(
-                    [this](const Rendering::PostProcessEffectDescriptor& d)
-                    { CaptureSnapshot(d.Type); });
-
-                for (const auto& snap : m_Snapshots)
-                {
-                    if (snap.HadComponent)
-                    {
-                        m_HadComponent = true;
-                        break;
-                    }
-                }
-            }
-            else
-            {
-                m_HadComponent = m_World->CaptureComponentBytes(m_Entity, m_TypeId, m_SnapshotBytes);
-            }
+            CaptureSnapshot(typeId);
+            // Every effect that the registry has belongs to the Volume, so it goes with it.
+            if (typeId == ECS::GetComponentTypeId<Components::PostProcessVolume>())
+                Rendering::PostProcessEffectRegistry::ForEach([this](const Rendering::PostProcessEffectDescriptor& d)
+                                                              { CaptureSnapshot(d.Type); });
         }
     }
 
     const char* GetName() const override { return m_Name.c_str(); }
     void Do() override { Redo(); }
 
+    // The Volume comes back first, and its effects after it.
     void Undo() override
     {
         if (!m_World || !m_Entity.IsValid() || !m_World->IsValid(m_Entity))
             return;
-        if (!m_HadComponent)
-            return;
-
-        if (m_RemovePostFxBundle)
+        ECS::StoredRestoreLog log{.KeepsValuesInScene = true};
+        std::vector<ECS::StoredComponent> restored;
+        bool hasLines = false;
+        for (const ComponentSnapshot& snapshot : m_Snapshots)
         {
-            for (const auto& snap : m_Snapshots)
-            {
-                if (!snap.HadComponent)
-                    continue;
-                if (m_World->ApplyComponentBytesImmediate(m_Entity, snap.TypeId, snap.Bytes))
-                    NotifyComponentChanged(m_Notifications, m_World, m_Entity, snap.TypeId);
-            }
-            return;
+            if (!ECS::ApplyStoredComponentBytes(*m_World, m_Entity, snapshot.TypeId, m_SnapshotLayout, snapshot.Bytes,
+                                                log))
+                continue;
+            for (const ECS::PreservedField& line : snapshot.Lines)
+                ECS::RestoreKeptLine(*m_World, m_Entity, m_SnapshotLayout, line);
+            hasLines |= !snapshot.Lines.empty();
+            restored.push_back({m_Entity, snapshot.TypeId, m_SnapshotLayout, snapshot.Bytes});
         }
-
-        if (m_World->ApplyComponentBytesImmediate(m_Entity, m_TypeId, m_SnapshotBytes))
-        {
-            NotifyComponentChanged(m_Notifications, m_World, m_Entity, m_TypeId);
-        }
+        if (Scene::KeepStoredValues(*m_World, restored) || hasLines)
+            (void)Scene::ResolveKeptComponents(*m_World); // a reload since can have brought the field of a line
+        for (const ECS::StoredComponent& component : restored)
+            NotifyComponentChanged(m_Notifications, m_World, m_Entity, component.TypeId);
     }
 
+    // The effects go first, because the Volume owns them.
     void Redo() override
     {
         if (!m_World || !m_Entity.IsValid() || !m_World->IsValid(m_Entity))
             return;
-        if (!m_HadComponent)
-            return;
-
-        if (m_RemovePostFxBundle)
+        for (auto snapshot = m_Snapshots.rbegin(); snapshot != m_Snapshots.rend(); ++snapshot)
         {
-            for (size_t i = 1; i < m_Snapshots.size(); ++i)
-            {
-                const auto& snap = m_Snapshots[i];
-                if (!snap.HadComponent)
-                    continue;
-                if (m_World->RemoveComponentByTypeIdImmediate(m_Entity, snap.TypeId))
-                    NotifyComponentChanged(m_Notifications, m_World, m_Entity, snap.TypeId);
-            }
-            const auto& volumeSnap = m_Snapshots.front();
-            if (volumeSnap.HadComponent &&
-                m_World->RemoveComponentByTypeIdImmediate(m_Entity, volumeSnap.TypeId))
-            {
-                NotifyComponentChanged(m_Notifications, m_World, m_Entity, volumeSnap.TypeId);
-            }
-            return;
-        }
-
-        if (m_World->RemoveComponentByTypeIdImmediate(m_Entity, m_TypeId))
-        {
-            NotifyComponentChanged(m_Notifications, m_World, m_Entity, m_TypeId);
+            TakeSavedReferences(*m_World, m_Entity, snapshot->TypeId, snapshot->Bytes, {});
+            if (m_World->RemoveComponentByTypeIdImmediate(m_Entity, snapshot->TypeId))
+                NotifyComponentChanged(m_Notifications, m_World, m_Entity, snapshot->TypeId);
         }
     }
 
@@ -133,27 +99,24 @@ class RemoveComponentCommand final : public IEditorCommand
     struct ComponentSnapshot
     {
         ECS::ComponentTypeId TypeId{};
-        bool HadComponent = false;
         std::vector<uint8_t> Bytes;
+        std::vector<ECS::PreservedField> Lines; // the kept scene lines
     };
 
+    // Adds the component `typeId` to m_Snapshots when the entity has it.
     void CaptureSnapshot(ECS::ComponentTypeId typeId)
     {
-        ComponentSnapshot snapshot{};
-        snapshot.TypeId = typeId;
-        snapshot.HadComponent = m_World->CaptureComponentBytes(m_Entity, typeId, snapshot.Bytes);
-        m_Snapshots.push_back(std::move(snapshot));
+        ComponentSnapshot snapshot{typeId, {}, ECS::CaptureKeptLines(*m_World, m_Entity, typeId)};
+        if (m_World->CaptureComponentBytes(m_Entity, typeId, snapshot.Bytes))
+            m_Snapshots.push_back(std::move(snapshot));
     }
 
     std::string m_Name;
     ECS::World* m_World = nullptr;                                // not owned
     EditorChangeNotifications* m_Notifications = nullptr; // not owned
     ECS::EntityHandle m_Entity{};
-    ECS::ComponentTypeId m_TypeId{};
-    bool m_HadComponent = false;
-    bool m_RemovePostFxBundle = false;
-    std::vector<uint8_t> m_SnapshotBytes;
-    std::vector<ComponentSnapshot> m_Snapshots;
+    ECS::ComponentLayoutRevision m_SnapshotLayout = 0; // of m_Snapshots
+    std::vector<ComponentSnapshot> m_Snapshots; // the removed component, then the ones that go with it
 };
 } // namespace
 
@@ -168,6 +131,14 @@ void CommitComponentRemoval(ECS::World& world, UndoRedoService* undo, EditorChan
     CommitGenericEdit(world, *undo, label, [&]() {
         undo->Execute(std::make_unique<RemoveComponentCommand>(label, &world, notifications, entity, typeId));
     });
+}
+
+void AddComponentRemovalItem(ContextMenuBuilder& builder, const ECS::World& world, ECS::EntityHandle entity,
+                             ECS::ComponentTypeId typeId, const std::string& title, uint32_t commandId)
+{
+    const std::string advice = SplineRecipes::SplineGroundAuthorityController::RemovalAdvice(world, entity, typeId);
+    builder.AddItem("Remove " + title + " Component", commandId,
+                    advice.empty() ? MenuItemFlag_None : MenuItemFlag_Disabled, 0, EditorIcons::kTrash, "", advice);
 }
 
 } // namespace GameEngine::Editor

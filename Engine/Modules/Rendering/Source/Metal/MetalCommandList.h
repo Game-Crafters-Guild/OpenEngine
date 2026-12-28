@@ -108,6 +108,9 @@ class MetalCommandList : public CommandList
     MTL::CommandBuffer* Detach();
     bool IsRecording() const { return m_IsRecording; }
     IDevice::QueueType GetQueueType() const { return m_Queue; }
+    // Non-zero when RecordBlasCompactionWork recorded commands into this list.
+    void SetCompactionRecordBatch(uint64_t batchId) { m_CompactionRecordBatch = batchId; }
+    uint64_t GetCompactionRecordBatch() const { return m_CompactionRecordBatch; }
 
     // Timestamp aliasing (see MetalQueryPool): binds the query to the encoder
     // boundary sample that matches the span end it marks — a span's begin to
@@ -267,6 +270,7 @@ class MetalCommandList : public CommandList
     // The open compute encoder bound a device-address buffer as storage, dispatched a pipeline that uses device
     // addresses, or filled a device-address buffer. Only such an encoder updates the fence at its end.
     bool m_ComputeEncoderTouchesDeviceAddresses = false;
+    uint64_t m_CompactionRecordBatch = 0u;
 
     MetalIndirectCountEncoder m_IndirectCount;
 };

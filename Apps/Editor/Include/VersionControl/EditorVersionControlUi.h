@@ -1,9 +1,7 @@
 #pragma once
 
 #include <filesystem>
-#include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -34,11 +32,8 @@ class EditorVersionControlUi final
 
     void BindAssetsPanel(AssetsPanel& assetsPanel, UIManager& ui, DiffPanel* diffPanel = nullptr,
                          DockingManager* docking = nullptr);
-    void SetScenePathProvider(
-        std::function<std::optional<std::filesystem::path>()> provider);
     void BindHierarchyPanel(HierarchyPanel& hierarchyPanel);
     void BindInspectorPanel(InspectorPanel& inspectorPanel);
-    void RefreshSceneDecorations();
     // Persists the shared Hierarchy/Inspector indicator preference and repaints
     // every bound panel.
     void SetSceneDiffIndicatorsVisible(bool visible);
@@ -50,6 +45,7 @@ class EditorVersionControlUi final
     // Declares the provider-neutral Version Control settings page. The
     // SettingsPanel renders it from the descriptor; nothing here builds rows.
     void RegisterSettings();
+    void RefreshSceneDecorations();
     void ShowCommitDialog(UIManager& ui, const std::string& defaultMsg);
     void ShowLogViewer(UIManager& ui, const std::filesystem::path& filePath);
     void ShowDiffPanel(DiffPanel* diffPanel, const std::filesystem::path& filePath);
@@ -61,7 +57,6 @@ class EditorVersionControlUi final
     std::unique_ptr<Editor::VcsLogViewer> m_LogViewer;
     DockingManager* m_Docking = nullptr;
     UIManager* m_Ui = nullptr;
-    std::function<std::optional<std::filesystem::path>()> m_ScenePathProvider;
     std::vector<AssetsPanel*> m_AssetsPanels;
     std::vector<HierarchyPanel*> m_HierarchyPanels;
     std::vector<InspectorPanel*> m_InspectorPanels;

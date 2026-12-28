@@ -4,8 +4,10 @@
 #include "UIManager_Internal.h"
 #include "UIRenderCacheAccess.h"
 #include "../DefaultStylesheet.h"
+#include "UI/HandlerFaultGuard.h"
 #include "UI/UiContext.h"
 #include "UI/UiDispatcher.h"
+#include "../ShapeJoin/ShapeGroupPainter.h"
 #include "../UIOpaqueInteriors.h"
 #include "UI/UIFrameBufferRing.h"
 #include "UI/UIPrimitive.h"
@@ -401,6 +403,8 @@ void UIManager::FreeRenderSlots(UIElement* el)
     }
     // Draw-order is a compact array (no allocator); nothing to free.
     cache.DrawOrderIndex = 0xFFFFFFFFu;
+    if ((cache.ShapeLinks & RenderCache::ShapeOwnsParts) != 0 && m_ShapeGroupPainter)
+        m_ShapeGroupPainter->FreeRecords(*el);
 }
 
 void UIManager::PushPrimitiveDataDirty(UIElement* el)
@@ -412,8 +416,13 @@ void UIManager::PushPrimitiveDataDirty(UIElement* el)
     // is a cheap no-op.
     if (!el || (UIRenderCacheAccess::Cache(*el).InQueueFlags & RenderCache::InPrimitiveDataDirty))
         return;
-    UIRenderCacheAccess::Cache(*el).InQueueFlags |= RenderCache::InPrimitiveDataDirty;
+    RenderCache& cache = UIRenderCacheAccess::Cache(*el);
+    cache.InQueueFlags |= RenderCache::InPrimitiveDataDirty;
     m_PrimitiveDataDirty.push_back(el);
+    // Every repaint passes here: a part, or an element between a part and its group, repaints the
+    // group, which paints the joined shape from its parts' layout, transforms and styles.
+    if ((cache.ShapeLinks & RenderCache::ShapeFeedsGroup) != 0)
+        PushPrimitiveDataDirty(UI::ShapeGroupPainter::FindGroup(*el));
 }
 
 void UIManager::RemoveFromDirtyQueues(UIElement* el)
@@ -425,10 +434,10 @@ void UIManager::RemoveFromDirtyQueues(UIElement* el)
     // Erase from the :focus-within chain so a subsequent
     // RebuildFocusWithinChain doesn't dereference a dangling pointer in its
     // old-vs-new diff. Tracked via the InFocusChain bit in RenderCache::InQueueFlags so
-    // we can skip the map probe when not in chain.
+    // we can skip the chain search when not in chain.
     if (cache.InQueueFlags & RenderCache::InFocusChain)
     {
-        m_FocusWithinChain.erase(el);
+        std::erase(m_FocusWithinChain, el);
         cache.InQueueFlags &= ~(RenderCache::InFocusChain |
             RenderCache::InFocusLeaf | RenderCache::InFocusVisibleLeaf);
     }
@@ -512,7 +521,7 @@ void UIManager::RebuildFocusWithinChain()
 
     for (UIElement* e : newChain)
     {
-        if (m_FocusWithinChain.count(e) == 0)
+        if (std::find(m_FocusWithinChain.begin(), m_FocusWithinChain.end(), e) == m_FocusWithinChain.end())
             MarkPseudoStateScope(e, chainInfo, kFocusBits); // newly entered: gain :focus-within
     }
     for (UIElement* e : m_FocusWithinChain)
@@ -540,7 +549,7 @@ void UIManager::RebuildFocusWithinChain()
     m_FocusWithinChain.clear();
     for (UIElement* e : newChain)
     {
-        m_FocusWithinChain.insert(e);
+        m_FocusWithinChain.push_back(e);
         if (e)
             UIRenderCacheAccess::Cache(*e).InQueueFlags |= RenderCache::InFocusChain;
     }
@@ -644,7 +653,9 @@ std::string UIManager::EnsureElementId(UIElement* element)
         return existingId;
     }
 
-    std::string newId = std::string("_auto_") + std::to_string(m_NextAutoElementId++);
+    // One counter for all windows: an element keeps its ID when it moves to another one.
+    static int nextAutoElementId = 1;
+    std::string newId = std::string("_auto_") + std::to_string(nextAutoElementId++);
     element->SetId(newId);
     return element->GetId();
 }
@@ -1139,6 +1150,12 @@ void UIManager::ToggleDebugCapture()
 
 static constexpr float kPeriodicRefreshIntervalSeconds = 0.5f;
 
+// The scheduler's tasks are UI timers: each runs under the UI fault guard.
+static void RunScheduledTaskGuarded(std::function<void()>& task)
+{
+    UI::InvokeHandlerGuarded(UI::HandlerSite{"scheduled task"}, task);
+}
+
 uint64_t UIManager::RegisterPeriodicRefresh(std::function<void()> callback)
 {
     if (!callback)
@@ -1177,7 +1194,7 @@ void UIManager::PumpPeriodicRefresh()
     for (const PeriodicRefreshEntry& entry : m_PeriodicRefreshCallbacks)
         callbacks.push_back(entry.Callback);
     for (std::function<void()>& cb : callbacks)
-        cb();
+        UI::InvokeHandlerGuarded(UI::HandlerSite{"periodic refresh"}, cb);
 }
 
 UIManager::UIManager(IDevice* device)
@@ -1194,27 +1211,9 @@ UIManager::UIManager(IDevice* device, AssetManager* assetManager)
                                                          { ReleaseBackgroundImageSlot(handle); }}),
       m_SdfOpaqueInteriors(std::make_unique<UI::UIOpaqueInteriors>())
 {
+    m_ShapeGroupPainter = std::make_unique<UI::ShapeGroupPainter>();
 
 #if defined(GE_HAVE_YOGA) && GE_HAVE_YOGA
-    // Respect GE_UI_SUBTREE_SKIP env override. "0" / "false" / "off" (any case)
-    // disable the subtree-skip fast path at runtime without touching settings.
-    if (const char* e = std::getenv("GE_UI_SUBTREE_SKIP"))
-    {
-        std::string v(e);
-        std::transform(v.begin(), v.end(), v.begin(),
-                       [](unsigned char c) { return (char)std::tolower(c); });
-        if (v == "0" || v == "false" || v == "off")
-            m_SubtreeSkipEnabled = false;
-    }
-    // IndicesAndClips-rebuild skip A/B knob. Default on; "0" disables.
-    if (const char* e = std::getenv("GE_UI_INDICES_CLIPS_SKIP"))
-    {
-        std::string v(e);
-        std::transform(v.begin(), v.end(), v.begin(),
-                       [](unsigned char c) { return (char)std::tolower(c); });
-        if (v == "0" || v == "false" || v == "off")
-            m_IndicesAndClipsSkipEnabled = false;
-    }
     // Dirty-source tracing. "1"/"true"/"on" enables per-frame
     // MarkDirty-source attribution into UpdateProfileFrame::dirtySources.
     // Small per-MarkDirty hash insert cost when on; off by default.
@@ -1239,7 +1238,7 @@ UIManager::UIManager(IDevice* device, AssetManager* assetManager)
 #endif
     m_DragDrop = std::make_unique<UI::Interaction::DragDropManager>();
 
-    m_Scheduler = std::make_unique<Scheduler::DefaultScheduler>();
+    m_Scheduler = std::make_unique<Scheduler::DefaultScheduler>(&RunScheduledTaskGuarded);
     UIRegistration::RegisterBuiltInControls();
 
     if (m_AssetManager)
@@ -1315,6 +1314,7 @@ void UIManager::CreateDeviceSamplersAndFallbackTexture()
         nearestClamp.minFilter = 0;
         nearestClamp.magFilter = 0;
         nearestClamp.mipFilter = 0;
+        nearestClamp.maxLod = 0.0f; // explicit point filtering keeps the authored texels
         nearestClamp.debugName = "UI_Sampler_NearestClamp";
         m_SamplerNearestClamp = m_Device->CreateSampler(nearestClamp);
     }

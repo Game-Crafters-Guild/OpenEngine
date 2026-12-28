@@ -1,0 +1,165 @@
+#version 450
+
+// Test-only device coverage for volumetric_clouds_resolve.glsl: the clouds that a pixel shows after some frames of a
+// view of sky and an upright object, which the camera or the object moves. Each frame resolves the pixel's whole row;
+// a pixel finds its history where its history distance was in the frame before. w = 1 marks a write.
+#extension GL_GOOGLE_include_directive : require
+#include "Includes/storage_access.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+struct ResolveInput
+{
+    ivec4 pixelColumns; // xy = the pixel, zw = the object's first column and the one past its last, in frame 0
+    ivec4 sizeFrames;   // xy = the view's size in pixels, z = the frames, w = 1 when the columns are a gap in the object
+    vec2 historyDrift;  // x = the history weight, y = what the sky's transmittance gains in a frame
+    ivec2 marchRay;     // x = 1: write the march of the pixel in place of what it shows; y = the pixel's ray (kRay*)
+    vec4 motion;        // x = the object's distance at its first column, y = how far the camera moves the object in a
+                        // frame (pixels), z = how far the object moves by itself in a frame (pixels), w = how much
+                        // farther each next column of the object is (meters)
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer ResolveInputs
+{
+    ResolveInput inputs[];
+};
+
+layout(std430, set = 0, binding = 1) GE_STORAGE_WRITEONLY buffer ResolveOutputs
+{
+    vec4 shown[];
+};
+
+// volumetric_clouds_volume.glsl reads these two blocks only in functions that the probe does not call.
+struct ProbeViewParams
+{
+    vec4 ge_cameraPosRel;
+    vec4 ge_renderOrigin;
+};
+struct ProbeCloudParams
+{
+    float altitude;
+    float radius;
+    float thickness;
+    float rayOffsetStrength;
+};
+ProbeViewParams ViewParams;
+ProbeCloudParams CloudParams;
+#include "Includes/view_origin.glsl"
+#include "../../VolumetricClouds/Shaders/volumetric_clouds_volume.glsl"
+
+// The device depth of a surface is kNear over its distance. A ray that meets the volume enters it at kVolumeEntry and
+// has the march's first sample at kCloudEntry; the sky's clouds lie at kCloudDistance, and an object takes all of them
+// 400 m past the first sample.
+const float kNear = 0.1;
+const float kVolumeEntry = 790.0;
+const float kVolumeDepth = 2000.0;
+const float kCloudEntry = 800.0;
+const float kCloudDistance = 1000.0;
+const float kCloudDepthMeters = 400.0;
+const float kSkyDistance = 1e12;
+const int kMaxWidth = 64;
+
+// What the ray of a pixel meets (ResolveInput.marchRay.y).
+const int kRayMeetsClouds = 0;
+const int kRayMeetsClearAir = 1;
+const int kRayMissesTheVolume = 2;
+
+ResolveInput gInput;
+int gFrame;
+vec4 gHistory[kMaxWidth];
+vec4 gResolved[kMaxWidth];
+
+// The object's first column in this frame.
+int FirstColumn()
+{
+    return gInput.pixelColumns.z + int(floor((gInput.motion.z - gInput.motion.y) * float(gFrame)));
+}
+
+bool IsObject(ivec2 pixel)
+{
+    int shift = FirstColumn() - gInput.pixelColumns.z;
+    bool inColumns = pixel.x >= gInput.pixelColumns.z + shift && pixel.x < gInput.pixelColumns.w + shift;
+    return inColumns != (gInput.sizeFrames.w == 1);
+}
+
+float ObjectDistance(ivec2 pixel)
+{
+    return gInput.motion.x + gInput.motion.w * float(max(pixel.x - FirstColumn(), 0));
+}
+
+float SurfaceDistance(ivec2 pixel)
+{
+    return IsObject(pixel) ? ObjectDistance(pixel) : kSkyDistance;
+}
+
+vec2 Volume()
+{
+    return gInput.marchRay.y == kRayMissesTheVolume ? vec2(0.0) : vec2(kVolumeEntry, kVolumeDepth);
+}
+
+// The march at a pixel: B is the mean distance of the clouds in front of the surface, or the march's own for a ray
+// that gathers none.
+vec4 Clouds(ivec2 pixel)
+{
+    float surface = SurfaceDistance(pixel);
+    float share = gInput.marchRay.y == kRayMeetsClouds ? clamp((surface - kCloudEntry) / kCloudDepthMeters, 0.0, 1.0)
+                                                       : 0.0;
+    float transmittance = mix(1.0, 0.2 + gInput.historyDrift.y * float(gFrame), share);
+    float distance = share > 0.0 ? mix(kCloudEntry, kCloudDistance, share)
+                                 : GE_CloudDistanceWithoutClouds(Volume(), kCloudEntry, surface);
+    return vec4(1.0 - transmittance, transmittance, distance, 1.0 - transmittance);
+}
+
+#define GE_CLOUD_DEPTH(pixel) (IsObject(pixel) ? kNear / ObjectDistance(pixel) : 0.0)
+#define GE_CLOUD_MARCH(texel) Clouds(GE_CloudMarchedPixel((texel), gFrame & 3, gInput.sizeFrames.xy))
+#include "../../VolumetricClouds/Shaders/volumetric_clouds_resolve.glsl"
+
+// A pixel of the row in this frame, packed as volumetric_clouds_resolve.frag resolves it.
+vec4 Resolve(ivec2 pixel)
+{
+    ivec2 viewSize = gInput.sizeFrames.xy;
+    GE_CloudsAround around = GE_GatherClouds(pixel, viewSize, viewSize / 2, gFrame & 3);
+    float surfaceDistance = SurfaceDistance(pixel);
+    if (!GE_CloudsInFrontOfSurface(around, surfaceDistance, kCloudEntry))
+        return GE_CloudsBeforeTheMarch(around, surfaceDistance, kCloudEntry);
+    if (gFrame == 0)
+        return around.clouds;
+
+    // The camera moves the object gInput.motion.y pixels in a frame, and a point at another distance in inverse
+    // proportion.
+    float from = float(pixel.x) + gInput.motion.y * gInput.motion.x / GE_CloudHistoryDistance(around, surfaceDistance);
+    if (from < 0.0 || from > float(viewSize.x - 1))
+        return around.clouds;
+    int left = int(floor(from));
+    int right = min(left + 1, viewSize.x - 1);
+    vec4 history = mix(gHistory[left], gHistory[right], from - float(left));
+    if (!GE_CloudHistoryHoldsClouds(history.b, kCloudEntry))
+        return around.clouds;
+    vec3 resolved = GE_ResolveClouds(around, history.rga, gInput.historyDrift.x);
+    return vec4(resolved.x, resolved.y, around.clouds.b, resolved.z);
+}
+
+void main()
+{
+    gInput = inputs[gl_GlobalInvocationID.x];
+    ivec2 pixel = gInput.pixelColumns.xy;
+    if (gInput.marchRay.x == 1)
+    {
+        // x = the march's B at the pixel, y = the pixel's surface distance.
+        gFrame = 0;
+        shown[gl_GlobalInvocationID.x] = vec4(Clouds(pixel).b, SurfaceDistance(pixel), 0.0, 1.0);
+        return;
+    }
+    int width = min(gInput.sizeFrames.x, kMaxWidth);
+    for (gFrame = 0; gFrame < gInput.sizeFrames.z; ++gFrame)
+    {
+        for (int x = 0; x < width; ++x)
+            gResolved[x] = Resolve(ivec2(x, pixel.y));
+        for (int x = 0; x < width; ++x)
+            gHistory[x] = gResolved[x];
+    }
+    gFrame = gInput.sizeFrames.z - 1;
+    // x = the transmittance that the pixel shows, y = the one that a march of the pixel itself gives, z = the light
+    // energy of the sun that it shows.
+    shown[gl_GlobalInvocationID.x] = vec4(gHistory[pixel.x].g, Clouds(pixel).g, gHistory[pixel.x].r, 1.0);
+}

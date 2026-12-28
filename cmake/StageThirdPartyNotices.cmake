@@ -97,11 +97,6 @@ _ge_notice_copy(
     "${GE_SOURCE_DIR}/Engine/Modules/Ocean/NOTICE"
     "${GE_NOTICES_DEST}/Ocean/NOTICE")
 
-_ge_notice_copy_vcpkg("godot-visual-shader-upstream" "copyright" "Godot" "LICENSE.txt")
-_ge_notice_copy(
-    "${GE_SOURCE_DIR}/Engine/Modules/Graph/ThirdParty/visual-shader-upstream/UPSTREAM.md"
-    "${GE_NOTICES_DEST}/Godot/UPSTREAM.md")
-
 _ge_notice_copy_vcpkg("renderdoc-app-api-upstream" "copyright" "RenderDoc" "LICENSE.md")
 _ge_notice_copy_vcpkg("renderdoc-app-api-upstream" "RENDERDOC_APP_API_UPSTREAM.json" "RenderDoc" "RENDERDOC_APP_API_UPSTREAM.json")
 

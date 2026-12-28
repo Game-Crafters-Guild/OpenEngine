@@ -152,7 +152,7 @@ private:
     ::GameEngine::Rendering::IDevice* m_Device = nullptr;
     bool m_Ready = false;
     ::GameEngine::Rendering::ComputePipelineId m_Pipeline{};
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_Layout;
+    ::GameEngine::Rendering::DescriptorSetDesc m_SetDesc;
     ::GameEngine::Rendering::RenderGraph::RGReadbackRing<ReadbackMeta> m_Readback;
 
     mutable std::mutex m_Mutex;

@@ -102,6 +102,17 @@ TEST(EnumScanner, BailsOnValuesPastTheInt64Range)
     EXPECT_TRUE(EnumScanner::Scan("enum class Low : int64 { Min = -0x8000000000000000 };").empty());
 }
 
+TEST(EnumScanner, LeavesOutATrailingCountSentinel)
+{
+    // A last `Count` one past the enumerator before it counts the values: no scene or script may pick it.
+    EXPECT_EQ((std::vector<std::string>{"None", "Hand", "Foot"}),
+              Names(One("enum class Bone : uint8 { None, Hand, Foot, Count };", "Bone")));
+    EXPECT_EQ((std::vector<std::string>{"Low", "Count", "High"}),
+              Names(One("enum class Mode { Low, Count, High };", "Mode")));
+    EXPECT_EQ((std::vector<std::string>{"Low", "High", "Count"}),
+              Names(One("enum class Tally { Low, High, Count = 7 };", "Tally")));
+}
+
 TEST(EnumScanner, BailsOnAnEnumeratorThatIsNotOneName)
 {
     // "B C" is two words, so no enumerator has that name: the enum is dropped.

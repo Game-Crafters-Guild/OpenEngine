@@ -80,14 +80,6 @@ std::string SavedId(const SceneWriteContext& context, ECS::EntityHandle entity)
     return id == context.EntityTagById->end() ? std::string() : id->second;
 }
 
-// The schema that writes the lines of `type`: its hand-written schema, else its reflection schema.
-const ISceneComponentSchema* SchemaOf(ECS::ComponentTypeId type)
-{
-    if (const ISceneComponentSchema* schema = SceneSchemaRegistry::FindForComponentType(type))
-        return schema;
-    return SceneSchemaRegistry::ReflectionSchemaForUnhandledType(type);
-}
-
 // Logs an error when the schema of `entry`'s component writes no line and has no form field with `entry`'s key, once
 // in a process for each component and key. A target without the component is not checked.
 void CheckDrivenKey(const ECS::World& world, const DrivenFieldList::Entry& entry, std::string_view key)
@@ -96,7 +88,7 @@ void CheckDrivenKey(const ECS::World& world, const DrivenFieldList::Entry& entry
     const std::string checkedKey = ToLowerAscii(key);
     if (s_CheckedKeys.Contains(checkedKey))
         return;
-    const ISceneComponentSchema* schema = SchemaOf(entry.TargetType);
+    const ISceneComponentSchema* schema = SceneSchemaRegistry::SchemaForComponentType(entry.TargetType);
     if (!schema || !schema->IsPresent(world, entry.Target))
         return;
     s_CheckedKeys.Insert(checkedKey);
@@ -179,6 +171,15 @@ void CollectDrivenFields(ECS::World& world, DrivenFieldList& out)
             out.Entries.push_back({field.Target, field.TargetType, std::string(field.Property), field.Driver, driverType});
     }
     std::sort(out.Entries.begin(), out.Entries.end(), EntryBefore);
+}
+
+bool HasDrivenLines(const SceneWriteContext& context, const ECS::World& world, ECS::EntityHandle entity)
+{
+    const DrivenFieldList& list = context.DrivenFields;
+    if (list.Entries.empty() || list.WorldId != world.GetWorldId())
+        return false;
+    const auto first = std::lower_bound(list.Entries.begin(), list.Entries.end(), entity, TargetBefore);
+    return first != list.Entries.end() && first->Target == entity;
 }
 
 void RemoveDrivenLines(const SceneWriteContext& context, const ECS::World& world, ECS::EntityHandle entity,

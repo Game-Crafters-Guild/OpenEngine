@@ -2,8 +2,8 @@
 
 #include "UndoRedo/IEditorCommand.h"
 
+#include <algorithm>
 #include <cstddef>
-#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
@@ -47,7 +47,18 @@ public:
         }
         return edit ? edit->GetTitle() : m_Name;
     }
-    const char* GetTypeName() const override { return "Compound"; }
+    /// Returns kSelectionStepTypeName when non-empty and every held command is a selection step.
+    const char* GetTypeName() const override
+    {
+        if (m_Commands.empty())
+            return "Compound";
+        for (const auto& command : m_Commands)
+        {
+            if (!IsSelectionStepTypeName(command->GetTypeName()))
+                return "Compound";
+        }
+        return kSelectionStepTypeName;
+    }
     void Do() override { Redo(); }
     void Undo() override { if (TryUndo() == ReplayResult::Written) NotifyReplay(); }
     void Redo() override { if (TryRedo() == ReplayResult::Written) NotifyReplay(); }
@@ -92,18 +103,52 @@ public:
         }
         return written ? ReplayResult::Written : ReplayResult::PassedOver;
     }
+    /// The reason of the first command that has one, also when others were written.
+    std::string GetSkipReason() const override
+    {
+        for (const auto& command : m_Commands)
+            if (std::string reason = command->GetSkipReason(); !reason.empty())
+                return reason;
+        return {};
+    }
     void Add(std::unique_ptr<IEditorCommand> command)
     {
         if (command)
             m_Commands.push_back(std::move(command));
     }
+    /// The next Add then needs no memory.
+    void MakeRoom()
+    {
+        m_Commands.emplace_back(); // by the growth rule of the vector, which keeps the room
+        m_Commands.pop_back();
+    }
+    /// The command itself when `compound` holds one command only. It needs no memory.
+    static std::unique_ptr<IEditorCommand> Unwrap(std::unique_ptr<CompoundHistoryCommand> compound)
+    {
+        if (compound->m_Commands.size() == 1)
+            return std::move(compound->m_Commands.front());
+        return compound;
+    }
     bool Empty() const { return m_Commands.empty(); }
+    bool Holds(const IEditorCommand& command) const override
+    {
+        return this == &command ||
+               std::ranges::any_of(m_Commands, [&command](const auto& held) { return held->Holds(command); });
+    }
+    bool IsNoOp() const override
+    {
+        return std::ranges::all_of(m_Commands, [](const auto& command) { return command->IsNoOp(); });
+    }
     std::size_t EstimateMemoryBytes() const override
     {
         std::size_t totalBytes = 0;
         for (const auto& command : m_Commands)
             totalBytes += command->EstimateMemoryBytes();
         return totalBytes;
+    }
+    bool HoldsFileContent() const override
+    {
+        return std::ranges::any_of(m_Commands, [](const auto& command) { return command->HoldsFileContent(); });
     }
 
 private:

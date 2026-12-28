@@ -23,6 +23,29 @@ bool IsDDGIEligibleView(const Rendering::ViewDesc& view, uint64 worldId)
     return view.worldId == 0 || worldId == 0 || view.worldId == worldId;
 }
 
+const Rendering::CameraData* FindDDGIPrimaryCamera(const ViewRegistry& views, uint64 worldId, bool* outIsGameView)
+{
+    const Rendering::CameraData* chosenCam = nullptr;
+    bool chosenIsGame = false;
+    for (const Rendering::ViewDesc& view : views.GetViews())
+    {
+        if (!IsDDGIEligibleView(view, worldId))
+            continue;
+        const Rendering::CameraData* cam = views.FindCameraData(view.cameraId);
+        if (!cam || cam->renderOriginSector[3] == 0)
+            continue;
+        const bool isGame = view.purpose == Rendering::ViewPurpose::Game;
+        if (!chosenCam || (isGame && !chosenIsGame))
+        {
+            chosenCam = cam;
+            chosenIsGame = isGame;
+        }
+    }
+    if (outIsGameView != nullptr)
+        *outIsGameView = (chosenCam != nullptr && chosenIsGame);
+    return chosenCam;
+}
+
 bool DDGIFollowCameraTracker::Update(const ViewRegistry& views, uint64 worldId,
                                      Mathematics::Vector3& outPositionWS)
 {

@@ -23,9 +23,7 @@ namespace GameEngine::Components
 // @ge-tooltip Publish this mesh's emissive as a DDGI light so probes sample it directly instead of waiting for a ray to hit it. The surface stops contributing emissive on ray hits, so its energy is never counted twice. Costs one DDGI light slot.
 struct GIEmitter
 {
-    // Presence of the component is the signal; this nominal field exists only
-    // because the reflection scanner reflects a component only when it has at
-    // least one field (same reason RuntimeOnlyEntity carries one).
+    // Controls whether this mesh publishes a DDGI light proxy.
     bool Active = true;
 };
 

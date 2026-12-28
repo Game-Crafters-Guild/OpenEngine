@@ -1,8 +1,10 @@
 #include "Panels/GraphPanel.h"
 #include "Graph/History/GraphSnapshotCommand.h"
 #include "Platform/SystemMetrics.h"
+#include "FileSystem/FileSystem.h"
 #include "FileSystem/SharedFileRead.h"
 #include "Assets/AssetManager.h"
+#include "Assets/AssetPathKey.h"
 #include "Panels/ConfirmActionModal.h"
 #include "Panels/SaveSceneChangesModal.h"
 #include "EditorContext.h"
@@ -36,6 +38,7 @@
 #include "UI/Controls/TextField.h"
 #include "UI/Controls/Toggle.h"
 #include "Types/FlatSet.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include <string_view>
 #include "EditorContextMenu/UIContextMenu.h"
@@ -48,13 +51,16 @@
 #include "UI/UIPrimitive.h"
 #include "UI/StyleProperties.h"
 #include "Panels/SettingsPanel.h"
+#include "SceneView/SceneViewNoticeOverlay.h"
 #include "UI/UIEvents.h"
 #include "Logger/Logger.h"
 #include "Platform/Shell.h"
+#include "UnsavedDocuments/ChangedFileQuestion.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iomanip>
 #include <memory>
@@ -62,6 +68,7 @@
 #include <span>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <unordered_set>
 #include <utility>
 
@@ -437,7 +444,7 @@ private:
         const int mods = GetVariableFieldModifierKeys(this);
         const float adjustedDeltaX = ApplyVariableFieldDragPrecision(deltaX, mods);
         float newValue = m_ScrubStartValue + adjustedDeltaX * InspectorDrag::kInspectorDragFloatSensitivity;
-        if (Input::IsPrimaryShortcutModifier(mods))
+        if (Input::IsPrimaryModifierHeld(mods))
             newValue = std::round(newValue);
         SetValue(newValue);
         NotifyValueChanging();
@@ -892,7 +899,7 @@ bool LoadGraphModelFromPath(const std::filesystem::path& path, Graph::Model& out
 {
     if (path.empty())
         return false;
-    if (path.extension() == ".glsl")
+    if (LowerCaseExtension(path) == ".glsl")
     {
         const auto file = ShaderGraph::LoadGraphFile(path);
         if (!ShaderGraph::IsShaderGraphSource(file.TagBlock + file.Body))
@@ -956,7 +963,7 @@ GraphPanel* GraphPanel::FindLiveByPath(const std::filesystem::path& path)
         return nullptr;
     for (GraphPanel* panel : g_LiveGraphPanels)
     {
-        if (panel && panel->m_CurrentPath == path)
+        if (panel && panel->m_File.IsFor(path))
             return panel;
     }
     return nullptr;
@@ -966,7 +973,7 @@ GraphPanel* GraphPanel::FindEmptyLiveByKind(std::string_view kindId)
 {
     for (GraphPanel* panel : g_LiveGraphPanels)
     {
-        if (panel && panel->m_PanelKindId == kindId && panel->m_CurrentPath.empty() &&
+        if (panel && panel->m_PanelKindId == kindId && panel->GetCurrentGraphPath().empty() &&
             !panel->HasUnsavedChanges())
             return panel;
     }
@@ -1004,6 +1011,8 @@ GraphPanel::~GraphPanel()
     if (g_InspectorGraphPanel == this)
         g_InspectorGraphPanel = nullptr;
     g_LiveGraphPanels.erase(this);
+    if (m_CancelDiskQuestion)
+        m_CancelDiskQuestion();
     // FilesChanged and the queued rebind both run on this thread, so no call is in flight here.
     m_AssetFilesRebind.Cancel();
     m_AssetFilesSubscription.Reset();
@@ -1080,6 +1089,7 @@ void GraphPanel::SubscribeAssetFiles()
 
 void GraphPanel::OnAssetFilesChanged(std::span<const GUID> changed)
 {
+    m_File.NoteFilesChanged(*m_Context->Assets, changed);
     const Graph::Model* model = m_Canvas ? m_Canvas->GetModel() : nullptr;
     if (!model)
         return;
@@ -1095,6 +1105,18 @@ void GraphPanel::OnAssetFilesChanged(std::span<const GUID> changed)
     }
     if (anyNode)
         m_AssetFilesRebind.Request();
+}
+
+void GraphPanel::TakeNewTexts()
+{
+    if (m_File.LooksAtFile() && !m_Dirty && !HasPointerGesture() && m_File.FindsNewText())
+        ReloadGraph();
+}
+
+bool GraphPanel::HasPointerGesture() const
+{
+    const UIManager* ui = m_Canvas ? m_Canvas->GetOwnerManager() : nullptr;
+    return (ui && ui->IsMouseCaptured()) || m_NodeDragInProgress;
 }
 
 void GraphPanel::SetPingAsset(std::function<void(const std::filesystem::path&)> ping)
@@ -1137,9 +1159,7 @@ void GraphPanel::Update()
            Keyed on capture, not IsMouseDown — a lost release wedges the
            latter forever, capture clears on release and on captured-element
            destruction. The flag stays set, so release delivers the refresh. */
-        UIManager* ui = m_Canvas ? m_Canvas->GetOwnerManager() : nullptr;
-        const bool gestureActive = (ui && ui->IsMouseCaptured()) || m_NodeDragInProgress;
-        if (!gestureActive)
+        if (!HasPointerGesture())
         {
             m_InspectorRefreshDeferred = false;
             if (m_Canvas)
@@ -3440,7 +3460,7 @@ void GraphPanel::LoadTestGraph()
     {
         ++m_DocumentId;
         SyncCanvasNodeFactory();
-        m_CurrentPath.clear();
+        SetCurrentPath({});
         if (m_Canvas)
         {
             m_Canvas->SetSelectedNodeId(std::string());
@@ -4159,24 +4179,198 @@ void GraphPanel::OnSaveButtonClicked()
     SaveGraph();
 }
 
-void GraphPanel::PromptSaveBeforeQuit(std::function<void()> onProceed)
+std::string GraphPanel::DocumentName() const
 {
-    if (!m_Dirty)
+    const std::filesystem::path file = GetCurrentGraphPath();
+    return file.empty() ? UntitledGraphTitle(m_PanelKindId) : PathToUtf8(file.filename());
+}
+
+std::vector<std::string> GraphPanel::UnsavedDocumentNames() const
+{
+    return m_Dirty ? std::vector<std::string>{DocumentName()} : std::vector<std::string>{};
+}
+
+void GraphPanel::SaveUnsavedDocuments(UIElement* questionRoot, Editor::DocumentsSaved onDone)
+{
+    std::filesystem::path file = GetCurrentGraphPath();
+    if (file.empty() && !questionRoot)
     {
-        onProceed();
+        onDone({SaveToANewFile()});
         return;
     }
-    m_PendingQuitCallback = std::move(onProceed);
-    EnsureUnsavedChangesModal();
-    if (m_UnsavedChangesModal)
+    if (file.empty())
+        file = PromptSaveAsPath();
+    if (file.empty())
+        return;
+    Editor::SourceAssetSave cause{};
+    std::string reason;
+    switch (WriteGraph(file, cause, reason))
     {
-        const std::string filename = m_CurrentPath.empty()
-            ? UntitledGraphTitle(m_PanelKindId)
-            : m_CurrentPath.filename().string();
-        m_UnsavedChangesModal->Show(
-            "Unsaved Graph Changes",
-            "\"" + filename + "\" has unsaved changes.\nSave before closing?");
+    case Editor::DocumentSave::Saved:
+        onDone({});
+        return;
+    case Editor::DocumentSave::Failed:
+        onDone({Editor::DescribeSourceAssetNotSaved("Graph", file, cause, reason)});
+        return;
+    case Editor::DocumentSave::ChangedOnDisk:
+        break;
     }
+    if (!questionRoot)
+    {
+        onDone({SaveBesideTheFile()});
+        return;
+    }
+    AskAboutDiskChange(*questionRoot,
+                       [panelRef = MakeWeakRef(this), root = MakeWeakRef(questionRoot), onDone](DiskAnswer answer)
+                       {
+                           GraphPanel* panel = panelRef.Get();
+                           if (panel && answer == DiskAnswer::ReloadFailed)
+                               onDone({std::format("'{}' was not saved: its file does not open as a graph now.",
+                                                   panel->DocumentName())});
+                           else if (panel && answer == DiskAnswer::Replace)
+                               panel->SaveUnsavedDocuments(root.Get(), onDone);
+                           else
+                               onDone({});
+                       });
+}
+
+std::string GraphPanel::SaveToANewFile()
+{
+    const std::string name = DocumentName();
+    const std::filesystem::path file = DefaultSavePath();
+    if (file.empty())
+        return std::format("'{}' was not saved: it has no file, and no project is open. Open a project, then save "
+                           "again.",
+                           name);
+    const std::filesystem::path newFile = FreeRecoveredPath(file);
+    Editor::SourceAssetSave cause{};
+    std::string reason;
+    if (WriteGraph(newFile, cause, reason) != Editor::DocumentSave::Saved)
+        return std::format("'{}' has no file. {}", name,
+                           Editor::DescribeSourceAssetNotSaved("Graph", newFile, cause, reason));
+    return std::format("'{}' had no file. It is in the new file '{}'.", name, PathToUtf8(newFile));
+}
+
+std::string GraphPanel::SaveBesideTheFile()
+{
+    const std::filesystem::path file = GetCurrentGraphPath();
+    const std::filesystem::path newFile = FreeRecoveredPath(file);
+    PrepareModelForSave();
+    std::string reason;
+    const bool isWritten = SaveGraphToPath(m_Model, newFile, &reason).has_value();
+    // The edits are safe, so a file that does not open leaves the panel as it is.
+    if (isWritten)
+        ReloadGraph();
+    return Editor::DescribeEditsBesideChangedFile("Graph", file, newFile, isWritten, reason);
+}
+
+void GraphPanel::AskAboutDiskChange(UIElement& anchor, std::function<void(DiskAnswer answer)> onAnswer)
+{
+    const auto isStillOpen = [panelRef = MakeWeakRef(this), asked = m_DocumentId]
+    {
+        const GraphPanel* panel = panelRef.Get();
+        return panel && panel->m_DocumentId == asked;
+    };
+    m_CancelDiskQuestion = Editor::AskAboutChangedFile(anchor, "Graph", GetCurrentGraphPath(),
+                                                       {.Replace =
+                                                            [this, isStillOpen, onAnswer]
+                                                        {
+                                                            if (!isStillOpen())
+                                                                return;
+                                                            m_File.AcceptChange();
+                                                            onAnswer(DiskAnswer::Replace);
+                                                        },
+                                                        .Reload =
+                                                            [this, isStillOpen, onAnswer]
+                                                        {
+                                                            if (isStillOpen())
+                                                                onAnswer(ReloadGraph() ? DiskAnswer::Reloaded
+                                                                                       : DiskAnswer::ReloadFailed);
+                                                        },
+                                                        .Cancel = {}});
+}
+
+bool GraphPanel::ReloadGraph()
+{
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
+    const Place place = CurrentPlace();
+    if (m_File.IsTakenByAnotherFile() || !TakeGraphOfFile())
+    {
+        Logger::Log::Error("GraphPanel: Cannot open or parse graph file: {}", PathToUtf8(GetCurrentGraphPath()));
+        return false;
+    }
+    RefreshGraphViewAfterModelChange();
+    ReturnTo(place);
+    return true;
+}
+
+GraphPanel::Place GraphPanel::CurrentPlace() const
+{
+    Place place;
+    for (const GraphNestFrame& frame : m_Nest)
+        place.NestHosts.push_back(frame.HostNodeId);
+    if (m_Canvas)
+    {
+        place.SelectedNode = m_Canvas->GetSelectedNodeId();
+        m_Canvas->GetPanZoom(place.View.PanX, place.View.PanY, place.View.Zoom);
+    }
+    return place;
+}
+
+void GraphPanel::ReturnTo(const Place& place)
+{
+    for (const std::string& host : place.NestHosts)
+    {
+        const size_t depth = m_Nest.size();
+        EnterNest(host);
+        if (m_Nest.size() == depth)
+            break;
+    }
+    const Graph::Model* shown = m_Canvas ? m_Canvas->GetModel() : nullptr;
+    if (shown && m_Nest.size() == place.NestHosts.size())
+    {
+        m_Canvas->SetPanZoom(place.View.PanX, place.View.PanY, place.View.Zoom);
+        if (shown->FindNode(place.SelectedNode))
+        {
+            m_Canvas->SetSelectedNodeId(place.SelectedNode);
+            // The next Update gives the Inspector the new values of the node.
+            m_InspectorRefreshDeferred = !m_IsNodeInspected || m_IsNodeInspected();
+            return;
+        }
+    }
+    // The node that the Inspector shows is not in the graph any more.
+    if (!place.SelectedNode.empty() && m_OnNodeDeselected)
+        m_OnNodeDeselected();
+}
+
+bool GraphPanel::TakeGraphOfFile()
+{
+    const std::filesystem::path file = GetCurrentGraphPath();
+    std::optional<AssetFileContent> content = ReadAssetFileContent(file);
+    Graph::Model model;
+    if (file.empty() || !LoadGraphModelFromPath(file, model) || model.KindId != m_PanelKindId)
+        return false;
+    ExitAllNests(false);
+    ++m_DocumentId;
+    m_Model = std::move(model);
+    AssignMissingVariableCreatedOrders();
+    m_File.NoteRead(std::move(content));
+    m_Dirty = false;
+    return true;
+}
+
+void GraphPanel::SetCurrentPath(std::filesystem::path path)
+{
+    m_File = Editor::DocumentFile(std::move(path), m_Context ? m_Context->Assets : nullptr);
+}
+
+void GraphPanel::DiscardUnsavedDocuments()
+{
+    if (!m_Dirty)
+        return;
+    DiscardCurrentGraphChanges();
+    RefreshGraphViewAfterModelChange();
 }
 
 void GraphPanel::OnNewGraphButtonClicked()
@@ -4187,14 +4381,9 @@ void GraphPanel::OnNewGraphButtonClicked()
         m_PendingNewGraphPath.clear();
         EnsureUnsavedChangesModal();
         if (m_UnsavedChangesModal)
-        {
-            const std::string filename = m_CurrentPath.empty()
-                ? UntitledGraphTitle(m_PanelKindId)
-                : m_CurrentPath.filename().string();
             m_UnsavedChangesModal->Show(
                 "Unsaved Graph Changes",
-                "\"" + filename + "\" has unsaved changes.\nSave before creating a new graph?");
-        }
+                "\"" + DocumentName() + "\" has unsaved changes.\nSave before creating a new graph?");
         return;
     }
 
@@ -4212,7 +4401,9 @@ void GraphPanel::CreateNewGraph(const std::filesystem::path& path)
     ++m_DocumentId;
     m_Model = Graph::Model{};
     m_Model.KindId = m_PanelKindId;
-    m_CurrentPath = path;
+    SetCurrentPath(path);
+    // The save dialog asked about a file that has this name.
+    m_File.NoteRead(ReadAssetFileContent(path));
     m_Dirty = false;
 
     if (m_Canvas)
@@ -4237,20 +4428,13 @@ void GraphPanel::DiscardCurrentGraphChanges()
     if (m_Undo)
         m_Undo->CommitPendingEdit();
     ExitAllNests(false);
-    Graph::Model cleanModel;
-    std::filesystem::path cleanPath = m_CurrentPath;
-
-    if (cleanPath.empty() || !LoadGraphModelFromPath(cleanPath, cleanModel) ||
-        cleanModel.KindId != m_PanelKindId)
-    {
-        cleanModel = Graph::Model{};
-        cleanModel.KindId = m_PanelKindId;
-        cleanPath.clear();
-    }
+    if (!m_File.IsTakenByAnotherFile() && TakeGraphOfFile())
+        return;
 
     ++m_DocumentId;
-    m_Model = std::move(cleanModel);
-    m_CurrentPath = cleanPath;
+    m_Model = Graph::Model{};
+    m_Model.KindId = m_PanelKindId;
+    SetCurrentPath({});
     m_Dirty = false;
 }
 
@@ -4314,27 +4498,20 @@ void GraphPanel::EnsureUnsavedChangesModal()
                 const std::filesystem::path loadPath = m_PendingLoadGraphPath;
                 m_HasPendingLoadGraph = false;
                 m_PendingLoadGraphPath.clear();
-                if (SaveGraph())
-                    (void)OpenGraph(loadPath);
+                SaveGraph([this, loadPath] { (void)OpenGraph(loadPath); });
                 return;
             }
             if (m_HasPendingNewGraph)
             {
                 m_HasPendingNewGraph = false;
                 m_PendingNewGraphPath.clear();
-                if (!SaveGraph())
-                    return;
-                const std::filesystem::path newPath = PromptSaveAsPath();
-                if (!newPath.empty())
-                    CreateNewGraph(newPath);
-                return;
-            }
-            if (m_PendingQuitCallback)
-            {
-                auto cb = std::move(m_PendingQuitCallback);
-                m_PendingQuitCallback = nullptr;
-                if (SaveGraph())
-                    cb();
+                SaveGraph(
+                    [this]
+                    {
+                        const std::filesystem::path newPath = PromptSaveAsPath();
+                        if (!newPath.empty())
+                            CreateNewGraph(newPath);
+                    });
                 return;
             }
         };
@@ -4366,13 +4543,6 @@ void GraphPanel::EnsureUnsavedChangesModal()
                     CreateNewGraph(newPath);
                 return;
             }
-            if (m_PendingQuitCallback)
-            {
-                auto cb = std::move(m_PendingQuitCallback);
-                m_PendingQuitCallback = nullptr;
-                cb();
-                return;
-            }
         };
         // Unattached (no manager to drain a post), run now.
         if (!PostAction(run))
@@ -4387,7 +4557,6 @@ void GraphPanel::EnsureUnsavedChangesModal()
             m_PendingLoadGraphPath.clear();
             m_HasPendingNewGraph = false;
             m_PendingNewGraphPath.clear();
-            m_PendingQuitCallback = nullptr;
         };
         // Unattached (no manager to drain a post), run now.
         if (!PostAction(run))
@@ -4395,11 +4564,23 @@ void GraphPanel::EnsureUnsavedChangesModal()
     });
 }
 
+void GraphPanel::OnOwnerManagerChanged(UIManager* owner)
+{
+    DockPanel::OnOwnerManagerChanged(owner);
+    m_TitleRefresh.Attach(owner,
+                          [this]
+                          {
+                              if (m_TitlePath != GetCurrentGraphPath())
+                                  UpdateTitleLabel();
+                          });
+}
+
 void GraphPanel::UpdateTitleLabel()
 {
+    m_TitlePath = GetCurrentGraphPath();
     if (m_TitleLabel)
     {
-        std::string title = m_CurrentPath.empty() ? "(Untitled)" : m_CurrentPath.filename().string();
+        std::string title = m_TitlePath.empty() ? "(Untitled)" : PathToUtf8(m_TitlePath.filename());
         const Graph::Model* parent = &m_Model;
         for (const GraphNestFrame& frame : m_Nest)
         {
@@ -5387,6 +5568,12 @@ void GraphPanel::OnCanvasContextMenu(float screenX, float screenY, bool onNode, 
     m_ContextMenu->Show(m_Context->MainWindow, static_cast<int>(screenX), static_cast<int>(screenY));
 }
 
+bool GraphPanel::ShowInThePanelThatHasIt(const std::filesystem::path& path)
+{
+    const GraphPanel* live = FindLiveByPath(path);
+    return live && live != this && m_RequestOpenGraphAsset && m_RequestOpenGraphAsset(path);
+}
+
 void GraphPanel::OnLoadGraphButtonClicked()
 {
     std::filesystem::path initialPath;
@@ -5396,12 +5583,12 @@ void GraphPanel::OnLoadGraphButtonClicked()
                           ? m_KindHooks.DefaultSaveDirectory(m_Context->AssetsRoot)
                           : m_Context->AssetsRoot;
     }
-    else if (!m_CurrentPath.empty())
-        initialPath = m_CurrentPath.parent_path();
+    else
+        initialPath = GetCurrentGraphPath().parent_path();
 
     const std::filesystem::path selected =
         Platform::SelectFile(initialPath, OpenGraphsFilterName().c_str(), OpenGraphsFilterPattern().c_str());
-    if (selected.empty())
+    if (selected.empty() || ShowInThePanelThatHasIt(selected))
         return;
 
     if (m_Dirty)
@@ -5410,14 +5597,9 @@ void GraphPanel::OnLoadGraphButtonClicked()
         m_HasPendingLoadGraph = true;
         EnsureUnsavedChangesModal();
         if (m_UnsavedChangesModal)
-        {
-            const std::string filename = m_CurrentPath.empty()
-                ? UntitledGraphTitle(m_PanelKindId)
-                : m_CurrentPath.filename().string();
             m_UnsavedChangesModal->Show(
                 "Unsaved Graph Changes",
-                "\"" + filename + "\" has unsaved changes.\nSave before loading another graph?");
-        }
+                "\"" + DocumentName() + "\" has unsaved changes.\nSave before loading another graph?");
         return;
     }
 
@@ -5552,6 +5734,7 @@ bool GraphPanel::OpenGraph(const std::filesystem::path& path)
         m_Undo->CommitPendingEdit();
     if (path.empty())
         return false;
+    const std::optional<AssetFileContent> content = ReadAssetFileContent(path);
     Graph::Model loaded;
     if (!LoadGraphModelFromPath(path, loaded))
     {
@@ -5578,7 +5761,8 @@ bool GraphPanel::OpenGraph(const std::filesystem::path& path)
     AssignMissingVariableCreatedOrders();
     if (m_KindHooks.SyncGraphVariables)
         m_KindHooks.SyncGraphVariables();
-    m_CurrentPath = path;
+    SetCurrentPath(path);
+    m_File.NoteRead(content);
     m_Dirty = false;
     m_FrameNodesOnNextLayout = true; /* Frame all nodes to fit view when layout is ready */
     m_FrameRetries = 0;
@@ -5604,25 +5788,23 @@ bool GraphPanel::OpenGraph(const std::filesystem::path& path)
     return true;
 }
 
+std::filesystem::path GraphPanel::DefaultSavePath() const
+{
+    if (!m_Context || m_Context->AssetsRoot.empty())
+        return {};
+    const std::filesystem::path dir = m_KindHooks.DefaultSaveDirectory
+                                          ? m_KindHooks.DefaultSaveDirectory(m_Context->AssetsRoot)
+                                          : m_Context->AssetsRoot;
+    return dir / (std::string("Untitled") + SaveFilterForKind(m_PanelKindId).DefaultExtension);
+}
+
 std::filesystem::path GraphPanel::PromptSaveAsPath()
 {
     const GraphKindFileFilter filter = SaveFilterForKind(m_PanelKindId);
 
-    std::filesystem::path initialPath;
-    if (!m_CurrentPath.empty())
-    {
-        initialPath = m_CurrentPath;
-    }
-    else if (m_Context && !m_Context->AssetsRoot.empty())
-    {
-        const std::filesystem::path dir = m_KindHooks.DefaultSaveDirectory
-                                          ? m_KindHooks.DefaultSaveDirectory(m_Context->AssetsRoot)
-                                          : m_Context->AssetsRoot;
-        initialPath = dir / (std::string("Untitled") + filter.DefaultExtension);
-    }
-
-    std::filesystem::path chosen =
-        Platform::SaveFile(initialPath, filter.Name.c_str(), filter.Pattern.c_str());
+    const std::filesystem::path current = GetCurrentGraphPath();
+    std::filesystem::path chosen = Platform::SaveFile(current.empty() ? DefaultSavePath() : current,
+                                                      filter.Name.c_str(), filter.Pattern.c_str());
     if (chosen.empty())
         return {};
 
@@ -5637,32 +5819,85 @@ std::filesystem::path GraphPanel::PromptSaveAsPath()
     return chosen;
 }
 
-bool GraphPanel::SaveGraph()
+bool GraphPanel::SaveGraph(const std::function<void()>& onSaved)
+{
+    std::filesystem::path file = GetCurrentGraphPath();
+    if (file.empty())
+        file = PromptSaveAsPath();
+    if (file.empty())
+        return false;
+    Editor::SourceAssetSave cause{};
+    std::string reason;
+    switch (WriteGraph(file, cause, reason))
+    {
+    case Editor::DocumentSave::Saved:
+        if (onSaved)
+            onSaved();
+        return true;
+    case Editor::DocumentSave::Failed:
+        Editor::ReportSourceAssetNotSaved("Graph", file, cause, reason);
+        return false;
+    case Editor::DocumentSave::ChangedOnDisk:
+        break;
+    }
+    AskAboutDiskChange(*this,
+                       [this, onSaved](DiskAnswer answer)
+                       {
+                           if (answer == DiskAnswer::Replace)
+                               SaveGraph(onSaved);
+                           else if (answer == DiskAnswer::ReloadFailed)
+                               Editor::ShowSceneViewNoticeOrDialog(
+                                   "Graph not reloaded",
+                                   std::format("'{}' does not open as a graph now, so the panel keeps its graph. "
+                                               "Repair the file, or save again and choose Replace Disk Version.",
+                                               DocumentName()));
+                           else if (onSaved)
+                               onSaved();
+                       });
+    return false;
+}
+
+void GraphPanel::PrepareModelForSave()
 {
     if (m_Undo)
         m_Undo->CommitPendingEdit();
-    if (m_CurrentPath.empty())
-    {
-        const std::filesystem::path chosen = PromptSaveAsPath();
-        if (chosen.empty())
-            return false;
-        m_CurrentPath = chosen;
-    }
     WriteLiveNestToHosts();
     SyncViewportToModel();
     if (m_KindHooks.OnBeforeSave)
         m_KindHooks.OnBeforeSave(m_Model);
-    if (!SaveGraphToPath(m_Model, m_CurrentPath))
+}
+
+Editor::DocumentSave GraphPanel::WriteGraph(const std::filesystem::path& file, Editor::SourceAssetSave& outCause,
+                                            std::string& outReason)
+{
+    const bool isUntitled = GetCurrentGraphPath().empty();
+    outCause = isUntitled                      ? Editor::SourceAssetSave::NewFile
+               : m_File.IsTakenByAnotherFile() ? Editor::SourceAssetSave::NameTaken
+                                               : Editor::SourceAssetSave::SaveCommand;
+    if (const std::optional<Editor::DocumentSave> stopped =
+            isUntitled ? std::nullopt : m_File.FindWhatStopsASave(outReason))
     {
-        Logger::Log::Error("GraphPanel: Failed to save graph: {}", m_CurrentPath.string());
-        return false;
+        if (outCause == Editor::SourceAssetSave::SaveCommand)
+            outCause = Editor::SourceAssetSave::Unreadable;
+        return *stopped;
     }
+    PrepareModelForSave();
+    // The folder of a kind is not in each project. The write below reports a folder that was not made.
+    std::error_code ignored;
+    std::filesystem::create_directories(FileSystem::ExtendedLengthPath(file.parent_path()), ignored);
+    std::optional<std::string> written = SaveGraphToPath(m_Model, file, &outReason);
+    if (!written)
+        return Editor::DocumentSave::Failed;
+    if (isUntitled)
+        SetCurrentPath(file);
+    m_File.NoteWritten(AssetFileContentOf(std::move(*written)));
+    Editor::NoteSourceAssetSaved(file);
     m_Dirty = false;
     UpdateTitleLabel();
     Notify(GraphPanelEvent::Saved);
     if (m_OnGraphSaved)
-        m_OnGraphSaved(m_CurrentPath);
-    return true;
+        m_OnGraphSaved(file);
+    return Editor::DocumentSave::Saved;
 }
 
 } // namespace GameEngine

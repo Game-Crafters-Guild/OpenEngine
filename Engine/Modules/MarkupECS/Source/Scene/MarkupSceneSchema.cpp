@@ -19,7 +19,7 @@
 // mark-up, "" when it renamed nothing.
 //
 // Every text, tag and status name is written in the escaped string grammar
-// (FormatEscaped). Indexed lines are numbered in order from 0: a line may restate an
+// (FormatEscaped in SceneValue.h). Indexed lines are numbered in order from 0: a line may restate an
 // index already read or add the next one, never skip ahead, so a scene cannot make the
 // load allocate more than it holds. A line that cannot be read is refused whole and
 // changes nothing. Tags are written by name, statuses included: a scene read in a
@@ -37,6 +37,7 @@
 #include "MarkupECS/MarkupService.h"
 #include "Scene/SceneSchemaRegistry.h"
 #include "Scene/SceneValue.h"
+#include "Types/PathUtils.h"
 
 #include <cstddef>
 #include <cstdio>
@@ -77,77 +78,6 @@ void TrimRight(std::string_view& text)
 {
     while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r'))
         text.remove_suffix(1);
-}
-
-// The schema's string grammar: a double-quoted value in which a backslash escapes a
-// backslash (\\), a double quote (\"), a line feed (\n) and a carriage return (\r), so
-// any text stays on its one scene line.
-std::string FormatEscaped(std::string_view text)
-{
-    std::string out;
-    out.reserve(text.size() + 2);
-    out.push_back('"');
-    for (const char c : text)
-    {
-        switch (c)
-        {
-        case '\\': out += "\\\\"; break;
-        case '"': out += "\\\""; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        default: out.push_back(c); break;
-        }
-    }
-    out.push_back('"');
-    return out;
-}
-
-// Reads one FormatEscaped string from the front of `text` (after blanks) into `out`
-// and leaves `text` just past its closing quote. Refuses a missing opening or closing
-// quote and a backslash before anything but \ " n r.
-bool TakeEscaped(std::string_view& text, std::string& out, std::string* outError)
-{
-    TrimLeft(text);
-    if (text.empty() || text.front() != '"')
-        return Refuse(outError, "Markup text must be double-quoted");
-    out.clear();
-    for (size_t i = 1; i < text.size(); ++i)
-    {
-        const char c = text[i];
-        if (c == '"')
-        {
-            text.remove_prefix(i + 1);
-            return true;
-        }
-        if (c != '\\')
-        {
-            out.push_back(c);
-            continue;
-        }
-        if (++i == text.size())
-            break;
-        switch (text[i])
-        {
-        case '\\': out.push_back('\\'); break;
-        case '"': out.push_back('"'); break;
-        case 'n': out.push_back('\n'); break;
-        case 'r': out.push_back('\r'); break;
-        default: return Refuse(outError, "Markup text has an unknown escape; only \\\\ \\\" \\n \\r are read");
-        }
-    }
-    return Refuse(outError, "Markup text has no closing quote; write a quote inside it as \\\"");
-}
-
-// A whole value in FormatEscaped's grammar: one string and nothing after it.
-bool ParseEscaped(std::string_view value, std::string& out, std::string* outError)
-{
-    if (!TakeEscaped(value, out, outError))
-        return false;
-    TrimRight(value);
-    TrimLeft(value);
-    if (!value.empty())
-        return Refuse(outError, "Markup text has more after its closing quote; write a quote inside it as \\\"");
-    return true;
 }
 
 std::string_view AuthorName(MarkupAuthor author)
@@ -415,11 +345,11 @@ class MarkupSceneSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "Markup"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override { return ECS::GetComponentTypeId<Markup>(); }
 
-    bool IsPresent(const ECS::World& world, ECS::EntityHandle entity) const override
-    {
-        return world.GetComponent<Markup>(entity) != nullptr;
-    }
+    // The status and the notes come from the markup service's store of the entity.
+    bool LinesFollowComponentBytes() const override { return false; }
+    bool KeepsValuesInStore() const override { return true; }
 
     // The component's own lines need no service; the status (a tag name) and the notes do,
     // so a world saved without MarkupService keeps the component and its switch state.
@@ -467,7 +397,7 @@ class MarkupSceneSchema final : public ISceneComponentSchema
     {
         // A mark-up's notes are not a component, and an instance overrides components only,
         // so a mark-up inside a prefab or a subscene could not keep its thread.
-        if (!ctx.EntityIdPrefix.empty() || (ctx.SceneFile && ctx.SceneFile->extension() == ".prefab"))
+        if (!ctx.EntityIdPrefix.empty() || (ctx.SceneFile && LowerCaseExtension(*ctx.SceneFile) == ".prefab"))
         {
             if (outError)
                 *outError = "A mark-up belongs to a scene, not to a prefab or a subscene; move it into the "

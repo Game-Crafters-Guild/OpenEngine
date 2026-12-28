@@ -1,5 +1,7 @@
 // The paving through the recipe controllers, over a headless device: what a square and a road
 // build, and the state each reports.
+#include "Assets/AssetManager.h"
+#include "Assets/MaterialAsset.h"
 #include "Assets/ModelAsset.h"
 #include "Components/Hierarchy.h"
 #include "Components/RuntimeOnlyEntity.h"
@@ -23,11 +25,18 @@
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialRegistry.h"
 #include "Engine/Rendering/MaterialSystem.h"
+#include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Extrude/ExtrudeBuild.h"
 #include "Rendering/Materials/MaterialDocument.h"
+#include "Mathematics/Geometry.h"
+#include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
 #include "Mathematics/WorldPosition.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "Paving/PavingApproachGround.h"
+#include "PagedTiledTerrain.h"
 #include "PendingBvhGrid.h"
 #include "PlanarGroundSnapshot.h"
 #include "Scripting/ScriptsConfig.h"
@@ -46,10 +55,13 @@
 #include "TerrainECS/SurfaceHeightQuery.h"
 #include "TerrainECS/TerrainService.h"
 #include "Types/Fnv1a.h"
+#include "WorkerBlocker.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -57,6 +69,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -101,6 +114,14 @@ Components::MaterialRef TestMaterial(uint8 tag)
     GUID::Data data{};
     data[0] = tag;
     return Components::MaterialRef(GUID(data));
+}
+
+// The pavings of `world` with their curves, as the plan reads them.
+PavingWorld GatherSampled(ECS::World& world)
+{
+    PavingWorld pavings = GatherPavings(world);
+    SamplePavingRoads(pavings);
+    return pavings;
 }
 
 // The border edges of `plan` that round a road's mouth.
@@ -187,6 +208,11 @@ protected:
 
     void TearDown() override
     {
+        m_World.SetJobSystem(nullptr); // a test that stopped at a failed ASSERT leaves the pool of its own scope here
+        // One round of the audit: whatever the test changed, a signal told the recipe that reads it.
+        for (size_t i = m_RenderServices.GetDevice() ? m_Controllers.AuditRound() : 0u; i > 0u; --i)
+            Update();
+        EXPECT_EQ(m_Controllers.WakeCounts().Missed, m_ExpectedMisses) << "an input changed and woke no recipe";
         m_Controllers.ReleaseSceneScoped(m_World, &m_RenderServices);
         if (m_OwnsTerrain)
             TerrainECS::TerrainService::Shutdown();
@@ -228,6 +254,17 @@ protected:
         splines.RebuildCache(handle);
     }
 
+    // Moves the first knots of `member` to `points`; the other knots stay.
+    void MovePoints(ECS::EntityHandle member, std::span<const Vector3> points)
+    {
+        auto& splines = SplineECS::SplineService::Get();
+        const auto* spline = m_World.GetComponent<Components::SplineComponent>(member);
+        const SplineECS::SplineHandle handle(spline->SplineDataIndex, spline->SplineDataGeneration);
+        for (uint32 point = 0; point < points.size(); ++point)
+            splines.GetSplineData(handle)->SetPointPosition(point, points[point]);
+        splines.RebuildCache(handle);
+    }
+
     ECS::EntityHandle CreateSquare()
     {
         return CreateMember({Vector3(-10.0f, 0.0f, -10.0f), Vector3(10.0f, 0.0f, -10.0f), Vector3(10.0f, 0.0f, 10.0f),
@@ -259,10 +296,10 @@ protected:
         m_World.AddComponentImmediate(entity, Components::WorldTransform{});
     }
 
-    void Update()
+    void Update(float32 seconds = kFrameSeconds)
     {
         SplineECS::SplineNetwork::Get().Update(m_World);
-        m_Controllers.Update(m_World, &m_RenderServices, nullptr, kFrameSeconds);
+        m_Controllers.Update(m_World, &m_RenderServices, nullptr, seconds);
         m_World.ProcessCommands();
     }
 
@@ -486,6 +523,26 @@ protected:
         return vertices;
     }
 
+    // Whether `owner`'s lid covers the point (x, z).
+    bool LidCovers(ECS::EntityHandle owner, float32 x, float32 z)
+    {
+        for (const Mesh* mesh : ChunkMeshesUnder(owner, "_Lid"))
+        {
+            for (size_t i = 0; i + 2u < mesh->Indices.size(); i += 3u)
+            {
+                std::array<Mathematics::Vector2, 3> triangle;
+                for (size_t corner = 0; corner < triangle.size(); ++corner)
+                {
+                    const Vertex& vertex = mesh->Vertices[mesh->Indices[i + corner]];
+                    triangle[corner] = Mathematics::Vector2(vertex.Position[0], vertex.Position[2]);
+                }
+                if (Mathematics::PointInPolygon(Mathematics::Vector2(x, z), triangle))
+                    return true;
+            }
+        }
+        return false;
+    }
+
     // Expects the lid of each of `squares` within kFarLidToleranceMeters of the lid of a paved square and its road
     // (CreatePavedSquareAndRoadAt) at the origin. Every one of `pavings` stops being a paving first, so the pair at the
     // origin plans in a frame of its own.
@@ -526,20 +583,35 @@ protected:
         return sum;
     }
 
+    // Updates until no recipe is observed.
+    void SettleEveryRecipe()
+    {
+        for (uint32 i = 0; i < 40u; ++i)
+        {
+            const uint64 before = m_Controllers.WakeCounts().Observed;
+            Update();
+            if (m_Controllers.WakeCounts().Observed == before && m_Controllers.BuildStates().IsSceneSettled(m_World))
+                return;
+        }
+        FAIL() << "the recipes never came to rest";
+    }
+
     void StepPavingController(SplinePavingController& controller, RecipeBuildStates& states)
     {
         SplineECS::SplineNetwork::Get().Update(m_World);
         states.BeginUpdate(m_World);
-        controller.Update(m_World, m_RenderServices, kFrameSeconds, states);
-        states.EndUpdate(m_World);
+        m_Signals.BeginUpdate(m_World, controller.RecipeCount());
+        controller.Update(m_World, &m_RenderServices, m_RenderServices.GetMeshGPURegistry(), kFrameSeconds, states,
+                          m_Signals);
+        m_Signals.EndUpdate(m_World);
+        states.EndUpdate(false);
         m_World.ProcessCommands();
     }
 
     static void DrainPool(JobSystem::WorkStealingThreadPool& pool)
     {
-        JobSystem::JobCounter barrier;
-        pool.Run([] {}, barrier);
-        pool.Wait(barrier);
+        // The builds are Background jobs: a job that is more urgent runs before them.
+        pool.Submit([] {}, JobSystem::JobPriority::Background).Wait();
     }
 
     // Advances frames until `entity` reaches BuildState::Built or the timeout expires.
@@ -706,11 +778,152 @@ protected:
 
     ECS::World m_World;
     Engine::Renderer::RenderServices m_RenderServices;
-    RecipeControllers m_Controllers;
+    RecipeControllers m_Controllers{m_RenderServices.GetMeshGPURegistry()};
+    // The signals of the controllers that a test steps by itself (StepPavingController).
+    RecipeSignals m_Signals;
     bool m_OwnsSplines = false;
     bool m_OwnsNetwork = false;
+    uint64 m_ExpectedMisses = 0;
     bool m_OwnsTerrain = false;
 };
+
+// A square with a road at rest: an update observes nothing and allocates nothing, the audit of the paving included.
+TEST_F(SplinePavingControllerTests, AnUpdateInWhichNothingChangedObservesNoPavingAndAllocatesNothing)
+{
+    CreateFlatTerrain();
+    m_World.AddComponentImmediate(CreateSquare(), Components::SplinePaving{});
+    const ECS::EntityHandle road = CreateMember({Vector3(-15.0f, 0.0f, 0.0f), Vector3(-4.0f, 0.0f, 0.0f)}, false,
+                                                Components::SplineNetworkMemberKind::Road);
+    m_World.AddComponentImmediate(road, Components::SplineExtrude{});
+    ASSERT_NO_FATAL_FAILURE(SettleEveryRecipe());
+    constexpr uint32 kRound = 2; // the pavings are one unit, and the road's strip is the other
+    for (uint32 i = 0; i < kRound; ++i)
+        Update();
+
+    const RecipeWakeCounts before = m_Controllers.WakeCounts();
+    uint64 allocations = 0;
+    for (uint32 i = 0; i < kRound; ++i)
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        m_Controllers.Update(m_World, &m_RenderServices, nullptr, kFrameSeconds);
+        allocations += scope.Count();
+    }
+    EXPECT_EQ(m_Controllers.WakeCounts().Observed - before.Observed, 0u);
+    EXPECT_EQ(m_Controllers.WakeCounts().Audited - before.Audited, kRound);
+    if (Memory::Testing::kEngineAllocationsCounted)
+        EXPECT_EQ(allocations, 0u);
+}
+
+// The change of one thing that the paving of a square reads, and of nothing else, schedules its rebuild in the next
+// update: its own spline, the road that enters it, that road's place and strip, the junction's rule, a spline that it
+// leaves out with its curve, its place and its deletion, the first load of its material and the terrain.
+TEST_F(SplinePavingControllerTests, EachInputOfAPavingAloneSchedulesItsRebuild)
+{
+    CreateFlatTerrain();
+    const GUID material = GUID::Generate();
+    const ECS::EntityHandle square = CreateSquare();
+    const ECS::EntityHandle hole = CreateMember(
+        {Vector3(4.0f, 0.0f, 4.0f), Vector3(6.0f, 0.0f, 4.0f), Vector3(6.0f, 0.0f, 6.0f)}, true,
+        Components::SplineNetworkMemberKind::Area);
+    m_World.RemoveComponentImmediate<Components::SplineNetworkMember>(hole);
+    const ECS::EntityHandle otherHole = CreateMember(
+        {Vector3(-6.0f, 0.0f, 4.0f), Vector3(-4.0f, 0.0f, 4.0f), Vector3(-4.0f, 0.0f, 7.0f)}, true,
+        Components::SplineNetworkMemberKind::Area);
+    const Components::SplineComponent otherCurve = *m_World.GetComponent<Components::SplineComponent>(otherHole);
+    m_World.DestroyEntityImmediate(otherHole);
+    Components::SplinePaving paving{};
+    paving.Material.Set(material);
+    paving.Members[0] = {hole, Components::SplinePavingMemberMode::Exclude};
+    paving.MemberCount = 1;
+    m_World.AddComponentImmediate(square, paving);
+    const ECS::EntityHandle road = CreateMember({Vector3(-15.0f, 0.0f, 0.0f), Vector3(-4.0f, 0.0f, 0.0f)}, false,
+                                                Components::SplineNetworkMemberKind::Road);
+    m_World.AddComponentImmediate(road, Components::SplineExtrude{});
+    // The road meets the rim 5 m along itself and 70 m along the square.
+    Components::SplineNetworkOverrides overrides{};
+    overrides.Records[0] = {square, 5.0f, 70.0f, Components::SplineNodeRule::AtGrade, {}};
+    m_World.AddComponentImmediate(road, overrides);
+
+    const auto expectARebuild = [this, square](const char* input)
+    {
+        SCOPED_TRACE(input);
+        Update();
+        EXPECT_EQ(Status(square).State, BuildState::Pending) << "the change scheduled no rebuild";
+        ASSERT_NO_FATAL_FAILURE(SettleEveryRecipe());
+        EXPECT_EQ(Status(square).State, BuildState::Built);
+    };
+    ASSERT_NO_FATAL_FAILURE(SettleEveryRecipe());
+
+    SetRadius(square, 2.5f);
+    expectARebuild("the square's spline");
+    SetRadius(road, 2.5f);
+    expectARebuild("the road's spline");
+    SetRadius(hole, 2.5f);
+    expectARebuild("the spline it leaves out");
+    *m_World.GetComponentForWrite<Components::SplineComponent>(hole) = otherCurve;
+    expectARebuild("another curve of the spline it leaves out");
+    m_World.GetComponentForWrite<Components::WorldTransform>(hole)->Position.X += 1.0;
+    expectARebuild("the place of the spline it leaves out");
+    m_World.GetComponentForWrite<Components::WorldTransform>(road)->Position.Z += 0.5;
+    expectARebuild("the road's place");
+    m_World.GetComponentForWrite<Components::SplineExtrude>(road)->Width += 0.5f;
+    expectARebuild("the road's strip");
+    m_World.GetComponentForWrite<Components::SplineNetworkOverrides>(road)->Records[0].Rule =
+        Components::SplineNodeRule::SplitLevel;
+    expectARebuild("the junction's rule");
+
+    const auto asset = MakeShared<MaterialAsset>(material, "wake_paving.material");
+    const auto loadWithPattern = [&asset, &material](MaterialPatternSymmetry symmetry)
+    {
+        MaterialDocument document{};
+        document.patternSymmetry = symmetry;
+        const std::string text = SerializeMaterialDocument(document).dump();
+        ASSERT_TRUE(asset->LoadFromData(std::span(reinterpret_cast<const uint8*>(text.data()), text.size())));
+        EngineCore::GetInstance().GetAssetManager().RegisterLoadedAsset(material, asset);
+    };
+    ASSERT_NO_FATAL_FAILURE(loadWithPattern(MaterialPatternSymmetry::Square));
+    expectARebuild("the first load of its material");
+    ASSERT_NO_FATAL_FAILURE(loadWithPattern(MaterialPatternSymmetry::Rectangular));
+    expectARebuild("another pattern of its material");
+
+    m_World.Query<ECS::Write<Components::WorldTransform>, ECS::Read<Components::Terrain>>().Each(
+        [](Components::WorldTransform& transform, const Components::Terrain&) { transform.Position.Y += 0.5; });
+    expectARebuild("the terrain");
+
+    m_World.DestroyEntityImmediate(hole);
+    expectARebuild("the deletion of the spline it leaves out");
+
+    ECS::EntityHandle piece{};
+    m_World.Query<ECS::Read<Components::RuntimeOnlyEntity>, ECS::Read<Components::MeshRenderer>,
+                  ECS::Read<Components::Parent>>()
+        .Each([&piece, square](ECS::EntityHandle entity, const Components::RuntimeOnlyEntity&,
+                               const Components::MeshRenderer&, const Components::Parent& link)
+              { piece = link.Entity == square ? entity : piece; });
+    ASSERT_TRUE(piece.IsValid()) << "the square laid no piece";
+    const uint32 chunks = ChunkCountUnder(square);
+    m_World.DestroyEntityImmediate(piece);
+    Update();
+    ASSERT_NO_FATAL_FAILURE(SettleEveryRecipe());
+    EXPECT_EQ(ChunkCountUnder(square), chunks) << "the lost piece did not come back";
+}
+
+// A writer that changes a paving and grants no write leaves no signal: the audit finds the paving within one round and
+// builds it again.
+TEST_F(SplinePavingControllerTests, AnAuditFindsAPavingWhoseChangeNoSignalReported)
+{
+    CreateFlatTerrain();
+    const ECS::EntityHandle square = CreateSquare();
+    m_World.AddComponentImmediate(square, Components::SplinePaving{});
+    ASSERT_NO_FATAL_FAILURE(SettleEveryRecipe());
+
+    const_cast<Components::SplinePaving*>(m_World.GetComponent<Components::SplinePaving>(square))->BorderWidth += 0.1f;
+    m_ExpectedMisses = 1;
+    for (size_t i = m_Controllers.AuditRound(); i > 0u && m_Controllers.WakeCounts().Missed == 0u; --i)
+        Update();
+    EXPECT_EQ(m_Controllers.WakeCounts().Missed, 1u) << "one round of the audit did not find the paving";
+    ASSERT_NO_FATAL_FAILURE(SettleEveryRecipe());
+    EXPECT_EQ(Status(square).State, BuildState::Built);
+}
 
 TEST_F(SplinePavingControllerTests, ASquareNoRoadEntersIsPavedWithALidAndABorder)
 {
@@ -814,31 +1027,108 @@ TEST_F(SplinePavingControllerTests, AFlaredMouthRoundsTheRoadsEntryAndAStraightO
                  Components::SplineNetworkMemberKind::Road);
     UpdateFrames();
 
-    EXPECT_GT(CountMouthEdges(PlanPavings(GatherPavings(m_World, PavingGatherDepth::Full).Sources)), 0u);
+    EXPECT_GT(CountMouthEdges(PlanPavings(GatherSampled(m_World).Sources)), 0u);
     m_World.GetComponentForWrite<Components::SplinePaving>(square)->Mouth = Components::SplinePavingMouth::Straight;
-    EXPECT_EQ(CountMouthEdges(PlanPavings(GatherPavings(m_World, PavingGatherDepth::Full).Sources)), 0u);
+    EXPECT_EQ(CountMouthEdges(PlanPavings(GatherSampled(m_World).Sources)), 0u);
 }
 
-TEST_F(SplinePavingControllerTests, AnObservingGatherReadsWhatTheGateComparesAndSamplesNoCurve)
+// The gate asks in each update while an edit settles, so the gather samples no curve. The sampling belongs to the plan.
+TEST_F(SplinePavingControllerTests, AGatherSamplesNoCurveAndReadsEachRoadOnce)
+{
+    const ECS::EntityHandle square = CreateSquare();
+    m_World.AddComponentImmediate(square, Components::SplinePaving{});
+    // It enters the square, and it carries a paving of its own that a second road crosses.
+    const ECS::EntityHandle road = CreateMember({Vector3(-40.0f, 0.0f, 0.0f), Vector3(-4.0f, 0.0f, 0.0f)}, false,
+                                                Components::SplineNetworkMemberKind::Road);
+    m_World.AddComponentImmediate(road, Components::SplinePaving{});
+    const ECS::EntityHandle crossing = CreateMember({Vector3(-25.0f, 0.0f, -20.0f), Vector3(-25.0f, 0.0f, 20.0f)}, false,
+                                                    Components::SplineNetworkMemberKind::Road);
+    UpdateFrames();
+
+    PavingWorld pavings = GatherPavings(m_World);
+    ASSERT_EQ(pavings.Groups.size(), 1u);
+    ASSERT_EQ(pavings.Sources.size(), 2u);
+    std::vector<ECS::EntityHandle> roads;
+    for (const PavingRoadRead& read : pavings.Groups[0].Roads)
+        roads.push_back(read.Road);
+    std::vector<ECS::EntityHandle> expected{square, road, crossing};
+    std::ranges::sort(roads);
+    std::ranges::sort(expected);
+    EXPECT_EQ(roads, expected);
+    EXPECT_EQ(pavings.Splines.size(), 3u);
+    for (const PavingSource& source : pavings.Sources)
+    {
+        EXPECT_TRUE(source.Arms.empty());
+        EXPECT_TRUE(source.Outline.empty());
+    }
+
+    SamplePavingRoads(pavings);
+    const size_t arms = pavings.Sources[0].Arms.size() + pavings.Sources[1].Arms.size();
+    EXPECT_EQ(arms, 6u) << "two where the road crosses the edge of the square and four at the crossing";
+    EXPECT_EQ(pavings.Groups[0].RoadRanks.size(), 2u);
+    SamplePavingRoads(pavings);
+    EXPECT_EQ(pavings.Sources[0].Arms.size() + pavings.Sources[1].Arms.size(), arms) << "a second call adds arms";
+    EXPECT_EQ(pavings.Groups[0].RoadRanks.size(), 2u);
+}
+
+// The paving states how far above it the bridge passes, so it follows the bridge and lays nothing under it.
+TEST_F(SplinePavingControllerTests, APavedRoadHasNoArmFromABridgeAndFollowsItsHeight)
+{
+    const ECS::EntityHandle road = CreateMember({Vector3(-40.0f, 0.0f, 0.0f), Vector3(40.0f, 0.0f, 0.0f)}, false,
+                                                Components::SplineNetworkMemberKind::Road);
+    m_World.AddComponentImmediate(road, Components::SplinePaving{});
+    const ECS::EntityHandle bridge = CreateMember({Vector3(20.0f, 3.0f, -20.0f), Vector3(20.0f, 3.0f, 20.0f)}, false,
+                                                  Components::SplineNetworkMemberKind::Road);
+    UpdateFrames();
+
+    const PavingWorld pavings = GatherSampled(m_World);
+    ASSERT_EQ(pavings.Sources.size(), 1u);
+    EXPECT_TRUE(pavings.Sources[0].Arms.empty());
+    EXPECT_EQ(pavings.Splines.size(), 2u);
+
+    const auto expectAbove = [this, road](float32 meters)
+    {
+        const PavingStatus* status = m_Controllers.PavingStatusOf(road);
+        ASSERT_NE(status, nullptr);
+        ASSERT_EQ(status->Junctions.size(), 1u);
+        EXPECT_EQ(status->Junctions[0].State, PavingJunctionState::HeightsDiffer);
+        EXPECT_NEAR(status->Junctions[0].RoadAboveMeters, meters, 1.0e-3f);
+    };
+    ASSERT_NO_FATAL_FAILURE(expectAbove(3.0f));
+    MovePoints(bridge, std::array{Vector3(20.0f, 5.0f, -20.0f), Vector3(20.0f, 5.0f, 20.0f)});
+    UpdateFrames();
+    ASSERT_NO_FATAL_FAILURE(expectAbove(5.0f));
+}
+
+// A drag writes the splines while the worker plans.
+TEST_F(SplinePavingControllerTests, ThePlanReadsTheRoadsAsTheyWereWhenTheyWereCopied)
 {
     const ECS::EntityHandle square = CreateSquare();
     m_World.AddComponentImmediate(square, Components::SplinePaving{});
     CreateMember({Vector3(-40.0f, 0.0f, 0.0f), Vector3(-4.0f, 0.0f, 0.0f)}, false,
                  Components::SplineNetworkMemberKind::Road);
     UpdateFrames();
+    PavingWorld copied = GatherPavings(m_World);
+    PavingWorld before = copied;
+    SamplePavingRoads(before);
 
-    const PavingWorld observed = GatherPavings(m_World, PavingGatherDepth::Observe);
-    const PavingWorld full = GatherPavings(m_World, PavingGatherDepth::Full);
+    CopyRoads(copied);
+    auto& splines = SplineECS::SplineService::Get();
+    const auto* spline = m_World.GetComponent<Components::SplineComponent>(square);
+    const SplineECS::SplineHandle handle(spline->SplineDataIndex, spline->SplineDataGeneration);
+    splines.GetSplineData(handle)->SetPointPosition(0, Vector3(-30.0f, 0.0f, -30.0f));
+    splines.RebuildCache(handle);
+    SamplePavingRoads(copied);
 
-    ASSERT_EQ(full.Sources.size(), 1u);
-    ASSERT_EQ(observed.Sources.size(), 1u);
-    EXPECT_FALSE(full.Sources[0].Arms.empty());
-    EXPECT_FALSE(full.Sources[0].Outline.empty());
-    EXPECT_EQ(full.Splines.size(), 2u);
-    EXPECT_EQ(observed.Splines, full.Splines);
-    EXPECT_EQ(observed.Junctions, full.Junctions);
-    EXPECT_TRUE(observed.Sources[0].Arms.empty());
-    EXPECT_TRUE(observed.Sources[0].Outline.empty());
+    const SplineGeometry::AreaRing& expected = before.Sources[0].Outline;
+    const SplineGeometry::AreaRing& outline = copied.Sources[0].Outline;
+    ASSERT_EQ(expected.size(), 4u);
+    ASSERT_EQ(outline.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i)
+    {
+        EXPECT_FLOAT_EQ(outline[i].x, expected[i].x) << i;
+        EXPECT_FLOAT_EQ(outline[i].y, expected[i].y) << i;
+    }
 }
 
 TEST_F(SplinePavingControllerTests, ARoadsArmIsAsWideAsTheTopOfItsStrip)
@@ -851,7 +1141,7 @@ TEST_F(SplinePavingControllerTests, ARoadsArmIsAsWideAsTheTopOfItsStrip)
     m_World.AddComponentImmediate(road, Components::SplineExtrude{});
     UpdateFrames();
 
-    const PavingWorld bevel = GatherPavings(m_World, PavingGatherDepth::Full);
+    const PavingWorld bevel = GatherSampled(m_World);
     ASSERT_EQ(bevel.Sources.size(), 1u);
     ASSERT_FALSE(bevel.Sources[0].Arms.empty());
     for (const SplineGeometry::PavedArmStation& station : bevel.Sources[0].Arms[0].Stations)
@@ -864,7 +1154,7 @@ TEST_F(SplinePavingControllerTests, ARoadsArmIsAsWideAsTheTopOfItsStrip)
     auto* strip = m_World.GetComponentForWrite<Components::SplineExtrude>(road);
     strip->EdgeDrop = 0.0f;
     strip->EdgeInset = 0.0f;
-    const PavingWorld flat = GatherPavings(m_World, PavingGatherDepth::Full);
+    const PavingWorld flat = GatherSampled(m_World);
     ASSERT_FALSE(flat.Sources[0].Arms.empty());
     for (const SplineGeometry::PavedArmStation& station : flat.Sources[0].Arms[0].Stations)
         EXPECT_NEAR(station.HalfWidthLeft, 2.0f, 1.0e-4f);
@@ -1599,7 +1889,7 @@ TEST_F(SplinePavingControllerTests, ARoadAboveASquareThatOwnsItsGroundIsPavedInt
     EXPECT_EQ(status->Junctions[0].Road, road);
     EXPECT_EQ(status->Junctions[0].State, PavingJunctionState::Paved);
     EXPECT_TRUE(status->Notices.empty());
-    const PavingWorld paved = GatherPavings(m_World, PavingGatherDepth::Full);
+    const PavingWorld paved = GatherSampled(m_World);
     ASSERT_EQ(paved.Sources.size(), 1u);
     EXPECT_TRUE(paved.Sources[0].UnpavedRoads.empty());
 }
@@ -1675,7 +1965,7 @@ TEST_F(SplinePavingControllerTests, ARoadAboveASquareThatLeavesTheGroundIsCutOut
                                                 Components::SplineNetworkMemberKind::Road);
     UpdateFrames();
 
-    const PavingWorld paved = GatherPavings(m_World, PavingGatherDepth::Full);
+    const PavingWorld paved = GatherSampled(m_World);
 
     ASSERT_EQ(paved.Sources.size(), 1u);
     const PavingSource& source = paved.Sources[0];
@@ -1702,7 +1992,7 @@ TEST_F(SplinePavingControllerTests, AClosedRoadCutOutIsCutAlongItsStripAndItsJun
     m_World.AddComponentImmediate(square, paving);
     UpdateFrames();
 
-    const PavingWorld paved = GatherPavings(m_World, PavingGatherDepth::Full);
+    const PavingWorld paved = GatherSampled(m_World);
     ASSERT_EQ(paved.Sources.size(), 1u);
     EXPECT_EQ(paved.Sources[0].UnpavedRoads, std::vector<ECS::EntityHandle>{ring});
     EXPECT_FALSE(paved.Sources[0].Arms.empty());
@@ -1711,6 +2001,38 @@ TEST_F(SplinePavingControllerTests, AClosedRoadCutOutIsCutAlongItsStripAndItsJun
     ASSERT_FALSE(status->Junctions.empty());
     for (const PavingJunctionStatus& junction : status->Junctions)
         EXPECT_EQ(junction.State, PavingJunctionState::CutOut);
+}
+
+// The square paves the ground inside a closed road that lies in it, but not where it leaves that road out.
+TEST_F(SplinePavingControllerTests, TheLidHasAHoleWhereItLeavesAClosedRoadOutFromTheStartOrAfterAnEdit)
+{
+    const ECS::EntityHandle square = CreateSquare();
+    const auto createRingRoadAt = [this](float32 x)
+    {
+        return CreateMember({Vector3(x - 2.1f, 0.0f, -2.1f), Vector3(x + 2.1f, 0.0f, -2.1f),
+                             Vector3(x + 2.1f, 0.0f, 2.1f), Vector3(x - 2.1f, 0.0f, 2.1f)},
+                            true, Components::SplineNetworkMemberKind::Road);
+    };
+    const ECS::EntityHandle fromTheStart = createRingRoadAt(5.3f);
+    const ECS::EntityHandle afterAnEdit = createRingRoadAt(-5.3f);
+    Components::SplinePaving paving{};
+    paving.Members[0] = {fromTheStart, Components::SplinePavingMemberMode::Exclude};
+    paving.MemberCount = 1;
+    m_World.AddComponentImmediate(square, paving);
+    ASSERT_NO_FATAL_FAILURE(SettleEveryRecipe());
+
+    EXPECT_FALSE(LidCovers(square, 5.3f, 0.1f)) << "the first build paved the road that it leaves out";
+    EXPECT_TRUE(LidCovers(square, -5.3f, 0.1f));
+    EXPECT_TRUE(LidCovers(square, 0.2f, 0.1f));
+
+    auto* edited = m_World.GetComponentForWrite<Components::SplinePaving>(square);
+    edited->Members[1] = {afterAnEdit, Components::SplinePavingMemberMode::Exclude};
+    edited->MemberCount = 2;
+    ASSERT_NO_FATAL_FAILURE(SettleEveryRecipe());
+
+    EXPECT_FALSE(LidCovers(square, 5.3f, 0.1f));
+    EXPECT_FALSE(LidCovers(square, -5.3f, 0.1f)) << "the edit left the road paved";
+    EXPECT_TRUE(LidCovers(square, 0.2f, 0.1f));
 }
 
 // Pavings that lie together far out share their frame, so a far lid has the precision of the same lid at the origin.
@@ -1828,7 +2150,7 @@ TEST_F(SplinePavingControllerTests, APairInTheBandThatMeetsAPairPastItKeepsItsBy
     UpdateFrames();
     ASSERT_EQ(Status(bandSquare).State, BuildState::Built);
     ASSERT_EQ(Status(pastSquare).State, BuildState::Built);
-    const PavingWorld paved = GatherPavings(m_World, PavingGatherDepth::Observe);
+    const PavingWorld paved = GatherPavings(m_World);
     ASSERT_EQ(paved.Groups.size(), 1u) << "the two pairs meet";
 
     const uint64 bandDigest = ChunkDigestUnder(bandSquare);
@@ -1851,7 +2173,7 @@ TEST_F(SplinePavingControllerTests, AFarSquareInsideAWideArmIsInOneGroupWithTheR
     CreatePavedSquareAt(kFarPavings + Vector3(0.0f, 0.0f, 100.0f));
     SplineECS::SplineNetwork::Get().Update(m_World);
 
-    const PavingWorld paved = GatherPavings(m_World, PavingGatherDepth::Observe);
+    const PavingWorld paved = GatherPavings(m_World);
     ASSERT_EQ(paved.Candidates.size(), 2u);
     EXPECT_EQ(paved.Groups.size(), 1u);
 }
@@ -1874,7 +2196,7 @@ TEST_F(SplinePavingControllerTests, AFarSquareInsideTheArmOfAScaledRoadIsInOneGr
     CreatePavedSquareAt(kFarPavings + Vector3(0.0f, 0.0f, 115.0f));
     SplineECS::SplineNetwork::Get().Update(m_World);
 
-    const PavingWorld paved = GatherPavings(m_World, PavingGatherDepth::Observe);
+    const PavingWorld paved = GatherPavings(m_World);
     ASSERT_EQ(paved.Candidates.size(), 2u);
     EXPECT_EQ(paved.Groups.size(), 1u);
 }
@@ -1891,41 +2213,6 @@ TEST_F(SplinePavingControllerTests, RemovingThePavingRetiresItsChunks)
 
     EXPECT_EQ(ChunkCount(), 0u);
 }
-
-// Holds a one-worker pool's only worker until destroyed, so an async paving job queued behind it
-// stays in flight while the main thread ticks.
-class PavingWorkerBlocker
-{
-public:
-    explicit PavingWorkerBlocker(JobSystem::WorkStealingThreadPool& pool) : m_Pool(pool)
-    {
-        m_Pool.Run([this] { HoldWorker(); }, m_Counter);
-        while (!m_Started.load(std::memory_order_acquire))
-            std::this_thread::yield();
-    }
-
-    ~PavingWorkerBlocker()
-    {
-        m_Released.store(true, std::memory_order_release);
-        m_Pool.Wait(m_Counter);
-    }
-
-    PavingWorkerBlocker(const PavingWorkerBlocker&) = delete;
-    PavingWorkerBlocker& operator=(const PavingWorkerBlocker&) = delete;
-
-private:
-    void HoldWorker()
-    {
-        m_Started.store(true, std::memory_order_release);
-        while (!m_Released.load(std::memory_order_acquire))
-            std::this_thread::yield();
-    }
-
-    JobSystem::WorkStealingThreadPool& m_Pool;
-    JobSystem::JobCounter m_Counter;
-    std::atomic<bool> m_Started{false};
-    std::atomic<bool> m_Released{false};
-};
 
 // With a job system attached, an edit dispatches the paving rebuild onto a worker thread: Update
 // returns with the previous chunks still drawn while the worker is busy, then commits the rebuilt
@@ -1944,7 +2231,7 @@ TEST_F(SplinePavingControllerTests, AsyncRebuildRunsOnWorkerAndKeepsPreviousChun
 
     m_World.GetComponentForWrite<Components::SplinePaving>(square)->BorderWidth = 0.8f;
     {
-        PavingWorkerBlocker blocker(pool);
+        TestUtils::WorkerBlocker blocker(pool);
         // Past the settle window: must dispatch to the worker without building synchronously.
         Update();
         Update();
@@ -1978,7 +2265,7 @@ TEST_F(SplinePavingControllerTests, AsyncEditWhileBuildInFlightIsNotDropped)
 
     m_World.GetComponentForWrite<Components::SplinePaving>(square)->BorderWidth = 0.6f;
     {
-        PavingWorkerBlocker blocker(pool);
+        TestUtils::WorkerBlocker blocker(pool);
         Update();
         Update();
         ASSERT_EQ(Status(square).State, BuildState::Pending);
@@ -2004,6 +2291,177 @@ TEST_F(SplinePavingControllerTests, AsyncEditWhileBuildInFlightIsNotDropped)
     m_World.SetJobSystem(nullptr);
 }
 
+// The region can trim the strip of the road that crosses at its height, and never the strip of the bridge.
+TEST_F(SplinePavingControllerTests, TheStripOfABridgeDoesNotWaitForTheRegionsOfTheRoadUnderIt)
+{
+    JobSystem::WorkStealingThreadPool pool(1);
+    m_World.SetJobSystem(&pool);
+    const ECS::EntityHandle road = CreateMember({Vector3(-40.0f, 0.0f, 0.0f), Vector3(40.0f, 0.0f, 0.0f)}, false,
+                                                Components::SplineNetworkMemberKind::Road);
+    m_World.AddComponentImmediate(road, Components::SplinePaving{});
+    CreateMember({Vector3(0.0f, 0.0f, -20.0f), Vector3(0.0f, 0.0f, 20.0f)}, false,
+                 Components::SplineNetworkMemberKind::Road);
+    const ECS::EntityHandle crossing = CreateMember({Vector3(-20.0f, 0.0f, -50.0f), Vector3(-20.0f, 0.0f, -20.0f)},
+                                                    false, Components::SplineNetworkMemberKind::Road);
+    const ECS::EntityHandle bridge = CreateMember({Vector3(20.0f, 3.0f, -20.0f), Vector3(20.0f, 3.0f, 20.0f)}, false,
+                                                  Components::SplineNetworkMemberKind::Road);
+    Components::SplineExtrude strip{};
+    strip.ConformMode = Components::SplinePlacementConform::None;
+    m_World.AddComponentImmediate(crossing, strip);
+    m_World.AddComponentImmediate(bridge, strip);
+    ASSERT_TRUE(PumpUntilBuilt(road));
+    ASSERT_TRUE(PumpUntilBuilt(crossing));
+    ASSERT_TRUE(PumpUntilBuilt(bridge));
+
+    // No region trimmed this road before.
+    MovePoints(crossing, std::array{Vector3(-20.0f, 0.0f, -20.0f), Vector3(-20.0f, 0.0f, 20.0f)});
+    MovePoints(bridge, std::array{Vector3(20.0f, 3.0f, -30.0f)});
+    const uint64 regionBefore = ChunkDigestUnder(road);
+    const uint64 crossingBefore = ChunkDigestUnder(crossing);
+    const uint64 bridgeBefore = ChunkDigestUnder(bridge);
+    uint32 bridgeLanded = 0;
+    uint32 crossingLanded = 0;
+    for (uint32 update = 1; update <= 4u * kMaxUpdates && crossingLanded == 0u; ++update)
+    {
+        DrainPool(pool);
+        Update();
+        if (bridgeLanded == 0u && ChunkDigestUnder(bridge) != bridgeBefore)
+            bridgeLanded = update;
+        if (ChunkDigestUnder(crossing) != crossingBefore)
+            crossingLanded = update;
+        EXPECT_EQ(ChunkDigestUnder(road) != regionBefore, crossingLanded != 0u) << "in update " << update;
+    }
+    EXPECT_GT(crossingLanded, 0u);
+    EXPECT_GT(bridgeLanded, 0u);
+    EXPECT_LT(bridgeLanded, crossingLanded) << "the strip of the bridge waited for the regions";
+
+    m_Controllers.ReleaseSceneScoped(m_World, &m_RenderServices);
+    m_World.SetJobSystem(nullptr);
+}
+
+// A drag gives the road a new place in each update, so its strip never comes to rest. The region that was built before
+// it changes all the same, and the strip with it.
+TEST_F(SplinePavingControllerTests, ARegionAndItsStripLandInOneUpdateWhileTheRoadIsDragged)
+{
+    JobSystem::WorkStealingThreadPool pool(1);
+    m_World.SetJobSystem(&pool);
+    const ECS::EntityHandle square = CreateSquare();
+    m_World.AddComponentImmediate(square, Components::SplinePaving{});
+    const ECS::EntityHandle road = CreateMember({Vector3(-30.0f, 0.0f, 0.0f), Vector3(-5.0f, 0.0f, 0.0f)}, false,
+                                                Components::SplineNetworkMemberKind::Road);
+    Components::SplineExtrude recipe{};
+    recipe.ConformMode = Components::SplinePlacementConform::None;
+    m_World.AddComponentImmediate(road, recipe);
+    ASSERT_TRUE(PumpUntilBuilt(square));
+    ASSERT_TRUE(PumpUntilBuilt(road));
+    const uint64 region = ChunkDigestUnder(square);
+    const uint64 strip = ChunkDigestUnder(road);
+
+    MovePoints(square, std::array{Vector3(-12.0f, 0.0f, -12.0f)});
+    {
+        TestUtils::WorkerBlocker blocker(pool);
+        for (uint32 update = 0; update < 3u; ++update)
+            Update();
+        ASSERT_EQ(Status(square).State, BuildState::Pending);
+    }
+    bool changed = false;
+    for (uint32 update = 0; update < 4u * kMaxUpdates && !changed; ++update)
+    {
+        MovePoints(road, std::array{Vector3(-31.0f - static_cast<float32>(update), 0.0f, 0.0f)});
+        DrainPool(pool);
+        Update();
+        changed = ChunkDigestUnder(square) != region;
+        ASSERT_EQ(ChunkDigestUnder(road) != strip, changed) << "in update " << update;
+    }
+    EXPECT_TRUE(changed) << "the region waits for a strip that never comes to rest";
+
+    m_Controllers.ReleaseSceneScoped(m_World, &m_RenderServices);
+    m_World.SetJobSystem(nullptr);
+}
+
+// The meshes of the strip are done before the plan of the region says that it cuts the road.
+TEST_F(SplinePavingControllerTests, AStripThatWasSweptBeforeARegionCutItIsSweptAgain)
+{
+    JobSystem::WorkStealingThreadPool pool(1);
+    m_World.SetJobSystem(&pool);
+    const ECS::EntityHandle square = CreateSquare();
+    m_World.AddComponentImmediate(square, Components::SplinePaving{});
+    const ECS::EntityHandle road = CreateMember({Vector3(-40.0f, 0.0f, 0.0f), Vector3(-14.0f, 0.0f, 0.0f)}, false,
+                                                Components::SplineNetworkMemberKind::Road);
+    Components::SplineExtrude recipe{};
+    recipe.ConformMode = Components::SplinePlacementConform::None;
+    m_World.AddComponentImmediate(road, recipe);
+    ASSERT_TRUE(PumpUntilBuilt(square));
+    ASSERT_TRUE(PumpUntilBuilt(road));
+    const uint64 region = ChunkDigestUnder(square);
+    const auto step = [&]
+    {
+        DrainPool(pool);
+        Update();
+    };
+
+    const uint64 before = ChunkDigestUnder(road);
+    m_World.GetComponentForWrite<Components::SplineExtrude>(road)->EdgeDrop += 0.05f;
+    step();
+    step(); // the centerline starts
+    MovePoints(square, std::array{Vector3(-20.0f, 0.0f, -10.0f), Vector3(10.0f, 0.0f, -10.0f),
+                                  Vector3(10.0f, 0.0f, 10.0f), Vector3(-20.0f, 0.0f, 10.0f)});
+    step(); // the sweep starts
+    step(); // the plan starts, and the strip has its meshes
+    ASSERT_EQ(ChunkDigestUnder(road), before) << "the strip landed before the plan started: the case is void";
+    for (uint32 update = 0; update < 4u * kMaxUpdates && ChunkDigestUnder(square) == region; ++update)
+        step();
+    ASSERT_NE(ChunkDigestUnder(square), region);
+    const uint64 strip = ChunkDigestUnder(road);
+    for (uint32 update = 0; update < kMaxUpdates; ++update)
+        step();
+    EXPECT_EQ(Status(road).State, BuildState::Built);
+    EXPECT_EQ(ChunkDigestUnder(road), strip) << "the strip that landed with the region was not the one that it cuts";
+
+    m_Controllers.ReleaseSceneScoped(m_World, &m_RenderServices);
+    m_World.SetJobSystem(nullptr);
+}
+
+TEST_F(SplinePavingControllerTests, ARegionDoesNotWaitForAStripWhoseBuildThrows)
+{
+    JobSystem::WorkStealingThreadPool pool(1);
+    m_World.SetJobSystem(&pool);
+    const ECS::EntityHandle square = CreateSquare();
+    m_World.AddComponentImmediate(square, Components::SplinePaving{});
+    const ECS::EntityHandle road = CreateMember({Vector3(-40.0f, 0.0f, 0.0f), Vector3(-14.0f, 0.0f, 0.0f)}, false,
+                                                Components::SplineNetworkMemberKind::Road);
+    Components::SplineExtrude recipe{};
+    recipe.ConformMode = Components::SplinePlacementConform::None;
+    m_World.AddComponentImmediate(road, recipe);
+    ASSERT_TRUE(PumpUntilBuilt(square));
+    ASSERT_TRUE(PumpUntilBuilt(road));
+    const uint64 before = ChunkDigestUnder(square);
+
+    static std::atomic<uint32> s_Steps;
+    s_Steps = 0;
+    SetExtrudeStepHookForTests(
+        []
+        {
+            ++s_Steps;
+            throw std::runtime_error("no memory");
+        });
+    MovePoints(square, std::array{Vector3(-20.0f, 0.0f, -10.0f), Vector3(10.0f, 0.0f, -10.0f),
+                                  Vector3(10.0f, 0.0f, 10.0f), Vector3(-20.0f, 0.0f, 10.0f)});
+    for (uint32 update = 0; update < 4u * kMaxUpdates; ++update)
+    {
+        Update();
+        DrainPool(pool);
+    }
+    SetExtrudeStepHookForTests(nullptr);
+    EXPECT_NE(ChunkDigestUnder(square), before) << "the region waits for a strip that does not come";
+    EXPECT_EQ(Status(square).State, BuildState::Built) << ReasonOf(square);
+    EXPECT_EQ(Status(road).State, BuildState::Failed);
+    EXPECT_EQ(s_Steps, 1u) << "the strip is built again for the same cut, or never needed it";
+
+    m_Controllers.ReleaseSceneScoped(m_World, &m_RenderServices);
+    m_World.SetJobSystem(nullptr);
+}
+
 // A world reset, candidate removal, or controller shutdown while an async paving build is in flight
 // cancels the pending job so the old payload never commits or advances ApproachesVersion.
 TEST_F(SplinePavingControllerTests, AsyncWorldResetAndShutdownWhileInFlightCommitNoStaleChunks)
@@ -2018,7 +2476,7 @@ TEST_F(SplinePavingControllerTests, AsyncWorldResetAndShutdownWhileInFlightCommi
     m_World.AddComponentImmediate(square, Components::SplinePaving{});
     uint64 versionAfterReset = 0;
     {
-        PavingWorkerBlocker blocker(pool);
+        TestUtils::WorkerBlocker blocker(pool);
         StepPavingController(controller, states);
         ASSERT_EQ(states.StateOf(m_World, square).State, BuildState::Pending);
         m_World.Clear();
@@ -2031,7 +2489,7 @@ TEST_F(SplinePavingControllerTests, AsyncWorldResetAndShutdownWhileInFlightCommi
     const ECS::EntityHandle afterReset = CreateSquare();
     m_World.AddComponentImmediate(afterReset, Components::SplinePaving{});
     {
-        PavingWorkerBlocker blocker(pool);
+        TestUtils::WorkerBlocker blocker(pool);
         StepPavingController(controller, states);
         EXPECT_EQ(controller.ApproachesVersion(), versionAfterReset)
             << "stale pre-reset payload committed and bumped ApproachesVersion";
@@ -2048,7 +2506,7 @@ TEST_F(SplinePavingControllerTests, AsyncWorldResetAndShutdownWhileInFlightCommi
 
     m_World.AddComponentImmediate(afterReset, Components::SplinePaving{});
     {
-        PavingWorkerBlocker blocker(pool);
+        TestUtils::WorkerBlocker blocker(pool);
         StepPavingController(controller, states);
         EXPECT_EQ(controller.ApproachesVersion(), versionAfterEmpty)
             << "stale payload from before candidate removal committed and bumped ApproachesVersion";
@@ -2056,7 +2514,7 @@ TEST_F(SplinePavingControllerTests, AsyncWorldResetAndShutdownWhileInFlightCommi
         EXPECT_EQ(states.StateOf(m_World, afterReset).State, BuildState::Pending);
 
         // 3. Shutdown cancels and joins cleanly while a build is queued behind a blocked worker.
-        controller.Shutdown(m_World, &m_RenderServices);
+        controller.Shutdown(m_World, &m_RenderServices.GetMeshGPURegistry());
     }
 
     EXPECT_EQ(ChunkCount(), 0u) << "chunks landed after Shutdown";
@@ -2162,7 +2620,7 @@ TEST_F(SplinePavingControllerTests, AsyncPlazaOverSlopedTerrainFarOutStandsOnThe
     }
 
     // The snapshot itself, taken as the build takes it: a group whose anchor is not 0, its samples in that frame.
-    const PavingWorld paved = GatherPavings(m_World, PavingGatherDepth::Full);
+    const PavingWorld paved = GatherSampled(m_World);
     ASSERT_EQ(paved.Groups.size(), 1u);
     const PavingGroup& group = paved.Groups[0];
     ASSERT_NE(group.Anchor.X, 0.0) << "the far plaza's group has the anchor of the origin";
@@ -2206,18 +2664,84 @@ TEST_F(SplinePavingControllerTests, AsyncSceneConformBuildsMeshesOnWorker)
 
     m_World.GetComponentForWrite<Components::SplinePaving>(square)->BorderWidth = 0.75f;
     {
-        PavingWorkerBlocker blocker(pool);
+        TestUtils::WorkerBlocker blocker(pool);
         Update();
         Update();
         EXPECT_EQ(Status(square).State, BuildState::Pending);
         EXPECT_EQ(ChunkDigestUnder(square), initialDigest);
     }
 
-    ASSERT_TRUE(PumpUntilBuilt(square));
+    EXPECT_TRUE(PumpUntilBuilt(square)); // no ASSERT: the world must give up the pool below
     EXPECT_NE(ChunkDigestUnder(square), initialDigest);
 
     m_Controllers.ReleaseSceneScoped(m_World, &m_RenderServices);
     m_World.SetJobSystem(nullptr);
+}
+
+// A cube comes under a paving in the update in which its plan is finished. The update does not do the work of the scene
+// TLAS, the finished plan waits, and the build stands on the cube. A paving does not follow the meshes under it, so a
+// build on the older tree would stay wrong.
+TEST_F(SplinePavingControllerTests, AFinishedPlanWaitsForTheTreeWithTheMeshThatMovedUnderIt)
+{
+    JobSystem::WorkStealingThreadPool pool(1);
+    m_World.SetJobSystem(&pool);
+    CreateFlatTerrain();
+    constexpr float32 kHalf = 20.0f;
+    constexpr float32 kCubeTop = 1.0f;
+    const GUID model = GUID::Generate();
+    const SharedPtr<ModelAsset> cube = MakeShared<ModelAsset>(model, "cube_under_a_paving.glb");
+    cube->SetMeshesForTest({Engine::Renderer::PrimitiveGenerator::GenerateCube(kHalf)});
+    EngineCore::GetInstance().GetAssetManager().RegisterLoadedAsset(model, cube);
+    ASSERT_NE(Scene::MeshBvhCache::Instance().GetOrBuild(model, 0, cube->GetMesh(0)), nullptr);
+    const ECS::EntityHandle prop = m_World.CreateEntity();
+    Components::MeshRenderer renderer{};
+    renderer.modelAssetGuid.Set(model);
+    m_World.AddComponentImmediate(prop, renderer);
+    Components::LocalBounds bounds{};
+    bounds.Box.halfExtents = Vector3(kHalf, kHalf, kHalf);
+    m_World.AddComponentImmediate(prop, bounds);
+    // Beside the paving at first: a ray finds a mesh by the box of the tree, and reads the transform that the mesh has now.
+    Components::WorldTransform beside{};
+    beside.Position = Mathematics::WorldPosition{10.0 * kHalf, kCubeTop - kHalf, 0.0};
+    beside.Version = 1u;
+    m_World.AddComponentImmediate(prop, beside);
+    const ECS::EntityHandle square = CreateSquare();
+    Components::SplinePaving paving{};
+    paving.ConformTarget = Components::SplineConformTarget::Scene;
+    m_World.AddComponentImmediate(square, paving);
+    ASSERT_TRUE(PumpUntilBuilt(square));
+    const uint64 builtDigest = ChunkDigestUnder(square);
+    const float32 heightOnTerrain = ChunkCenterYUnder(square);
+
+    m_World.GetComponentForWrite<Components::SplinePaving>(square)->BorderWidth = 0.75f;
+    const Scene::SceneTlas& tlas = Scene::GetSceneTlas(m_World);
+    {
+        TestUtils::WorkerBlocker blocker(pool);
+        UpdateFrames();
+    }
+    // The one worker finishes the plan, and the tree of the last update, before this job.
+    pool.Submit([] {}, JobSystem::JobPriority::Background).Wait();
+    while (tlas.IsWorkInFlightForTesting())
+        std::this_thread::yield();
+
+    auto* transform = m_World.GetComponentForWrite<Components::WorldTransform>(prop);
+    transform->Position.X = 0.0;
+    ++transform->Version;
+    {
+        TestUtils::WorkerBlocker blocker(pool);
+        Update();
+        Update();
+        EXPECT_TRUE(tlas.IsWorkInFlightForTesting()) << "an update did the work of the tree";
+        EXPECT_EQ(Status(square).State, BuildState::Pending);
+        EXPECT_EQ(ChunkDigestUnder(square), builtDigest);
+    }
+    ASSERT_TRUE(PumpUntilBuilt(square));
+    EXPECT_NEAR(ChunkCenterYUnder(square) - heightOnTerrain, kCubeTop, 0.05f) << "the build does not stand on the cube";
+
+    m_Controllers.ReleaseSceneScoped(m_World, &m_RenderServices);
+    m_World.SetJobSystem(nullptr);
+    Scene::MeshBvhCache::Instance().InvalidateAsset(model);
+    Scene::ReleaseSceneTlas(m_World);
 }
 
 // A point inside a terrain footprint outside every copied patch marks PlanarGroundSnapshot incomplete,
@@ -2378,7 +2902,7 @@ TEST_F(SplinePavingControllerTests, AsyncRoadEditedWhilePavedRegionIsHeldKeepsIt
         if (holdFrames == 1u)
         {
             // Keep the retry planning job in flight across two ticks while the BVH is still pending.
-            PavingWorkerBlocker blocker(pool);
+            TestUtils::WorkerBlocker blocker(pool);
             Update();
             EXPECT_EQ((ChunkCentersUnder(road) - roadBefore).LengthSquared(), 0.0f)
                 << "the strip rebuilt on the old trims while the held retry was dispatched";
@@ -2421,6 +2945,618 @@ TEST_F(SplinePavingControllerTests, AsyncRoadEditedWhilePavedRegionIsHeldKeepsIt
     (void)Scene::MeshBvhCache::Instance().GetOrBuild(gridGuid, 0, gridModel->GetMesh(0));
     Scene::MeshBvhCache::Instance().InvalidateAsset(gridGuid);
     Scene::ReleaseSceneTlas(m_World);
+}
+
+// A paving whose plan is made on a worker (true) or in the update (false), over a terrain whose height pages stream.
+class PavingOverStreamedGroundTests : public SplinePavingControllerTests, public ::testing::WithParamInterface<bool>
+{
+protected:
+    static constexpr float32 kCenterX = 1500.0f;
+    static constexpr float32 kCenterZ = 300.0f;
+
+    // A terrain whose height pages have no source until their first frame.
+    void CreatePagedTerrain()
+    {
+        m_Paged = TerrainECS::Test::CreatePagedTiledTerrain(TerrainECS::TerrainService::Get(), 2048.0f, 1024.0f, 4.0f);
+        m_Paged.Request.GpuPages = false; // only the CPU windows want level 0
+        const ECS::EntityHandle entity = m_World.CreateEntity();
+        m_World.AddComponentImmediate(entity, m_Paged.Component);
+        Components::WorldTransform transform{};
+        transform.Position = {m_Paged.Component.SizeX * 0.5, 0.0, m_Paged.Component.SizeZ * 0.5};
+        m_World.AddComponentImmediate(entity, transform);
+    }
+
+    void CreateStreamedTerrain()
+    {
+        CreatePagedTerrain();
+        ASSERT_TRUE(TerrainECS::Test::StreamPagesUntilTheCameraPageLands(TerrainECS::TerrainService::Get(), m_Paged,
+                                                                         kFarCamera));
+    }
+
+    // A paved 10 m square around (x, z).
+    ECS::EntityHandle CreateSquareAt(float32 x, float32 z)
+    {
+        const Vector3 center(x, 0.0f, z);
+        const ECS::EntityHandle square =
+            CreateMember({center + Vector3(-5.0f, 0.0f, -5.0f), center + Vector3(5.0f, 0.0f, -5.0f),
+                          center + Vector3(5.0f, 0.0f, 5.0f), center + Vector3(-5.0f, 0.0f, 5.0f)},
+                         true, Components::SplineNetworkMemberKind::Area);
+        m_World.AddComponentImmediate(square, Components::SplinePaving{});
+        return square;
+    }
+
+    // The square, and a road that runs into it on X, `length` meters long. Its strip stands on the terrain only.
+    void CreateSquareWithRoad(float32 length, float32 z = kCenterZ)
+    {
+        m_Square = CreateSquareAt(kCenterX, z);
+        constexpr float32 kIntoTheSquare = 2.0f;
+        const Vector3 center(kCenterX, 0.0f, z);
+        m_Road = CreateMember({center - Vector3(length + kIntoTheSquare, 0.0f, 0.0f),
+                               center - Vector3(kIntoTheSquare, 0.0f, 0.0f)},
+                              false, Components::SplineNetworkMemberKind::Road);
+        Components::SplineExtrude strip{};
+        strip.ConformTarget = Components::SplineConformTarget::TerrainOnly;
+        m_World.AddComponentImmediate(m_Road, strip);
+    }
+
+    // More updates than a build needs, with no frame of the height pages between them.
+    void UpdateWithoutPages()
+    {
+        for (uint32 update = 0; update < 4u * kMaxUpdates; ++update)
+        {
+            Update();
+            if (GetParam())
+                m_Pool.Submit([] {}, JobSystem::JobPriority::Background).Wait();
+        }
+    }
+
+    void StreamOneFrame()
+    {
+        TerrainECS::Test::StreamOneFrame(TerrainECS::TerrainService::Get(), m_Paged, kFarCamera, m_Frame++);
+    }
+
+    // Frames of the height pages and updates, until each of `recipes` is built.
+    void StreamUntilBuilt(std::initializer_list<ECS::EntityHandle> recipes)
+    {
+        const auto isBuilt = [this](ECS::EntityHandle recipe) { return Status(recipe).State == BuildState::Built; };
+        constexpr uint32 kMostFrames = 2000;
+        for (uint32 frame = 0; frame < kMostFrames && !std::ranges::all_of(recipes, isBuilt); ++frame)
+        {
+            StreamOneFrame();
+            Update();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        for (const ECS::EntityHandle recipe : recipes)
+        {
+            EXPECT_TRUE(isBuilt(recipe)) << ReasonOf(recipe);
+            EXPECT_GT(ChunkCountUnder(recipe), 0u);
+        }
+    }
+
+    bool IsGroundLoadedAt(float64 x, float64 z)
+    {
+        const Mathematics::WorldPosition point{x, 0.0, z};
+        TerrainECS::SurfaceHeightSample sample;
+        return TerrainECS::ResolveSurfaceHeightQuery(m_World, point)
+            .SampleHeight(point, TerrainECS::SurfaceHeightPolicy::RequireFinest, sample);
+    }
+    bool IsTheGroundLoaded() { return IsGroundLoadedAt(kCenterX, kCenterZ); }
+
+    bool LoadGroundAt(float64 x, float64 z)
+    {
+        return TerrainECS::FetchFinestSurfaceHeightPage(m_World, Mathematics::WorldPosition{x, 0.0, z});
+    }
+
+    static constexpr float32 kPageMeters = 128.0f; // at one sample a meter
+    inline static const Vector3 kFarCamera{kCenterX - 1000.0f, 50.0f, kCenterZ};
+    TerrainECS::Test::PagedTiledTerrain m_Paged;
+    ECS::EntityHandle m_Square;
+    ECS::EntityHandle m_Road;
+    uint64 m_Frame = 10000; // past the frames of StreamPagesUntilTheCameraPageLands
+    JobSystem::WorkStealingThreadPool m_Pool{1};
+};
+
+// A region with no strip, so that nothing but its own wait holds it.
+TEST_P(PavingOverStreamedGroundTests, ARegionWaitsForTheHeightsUnderIt)
+{
+    if (GetParam())
+        m_World.SetJobSystem(&m_Pool);
+    ASSERT_NO_FATAL_FAILURE(CreateStreamedTerrain());
+    m_Square = CreateSquareAt(kCenterX, kCenterZ);
+    ASSERT_FALSE(IsTheGroundLoaded()) << "the case is void";
+
+    UpdateWithoutPages();
+    EXPECT_FALSE(IsTheGroundLoaded()) << "the build read a page on the frame thread";
+    EXPECT_EQ(ChunkCount(), 0u) << "the region landed on coarse ground";
+    EXPECT_NE(Status(m_Square).State, BuildState::Built);
+
+    StreamUntilBuilt({m_Square});
+}
+
+// A read of a height page can take tens of milliseconds, so neither a region nor the strip that it trims makes one.
+TEST_P(PavingOverStreamedGroundTests, ARegionAndItsStripWaitForTheHeightsUnderThem)
+{
+    if (GetParam())
+        m_World.SetJobSystem(&m_Pool);
+    ASSERT_NO_FATAL_FAILURE(CreateStreamedTerrain());
+    CreateSquareWithRoad(16.0f);
+    ASSERT_FALSE(IsTheGroundLoaded()) << "the case is void";
+
+    UpdateWithoutPages();
+    EXPECT_FALSE(IsTheGroundLoaded()) << "a build read a page on the frame thread";
+    EXPECT_EQ(ChunkCount(), 0u) << "a build landed on coarse ground";
+    EXPECT_NE(Status(m_Square).State, BuildState::Built);
+    EXPECT_NE(Status(m_Road).State, BuildState::Built);
+    EXPECT_NE(ReasonOf(m_Road), kHeldForPickingDataReason) << "no mesh is under the strip";
+
+    StreamUntilBuilt({m_Square, m_Road});
+    EXPECT_TRUE(IsTheGroundLoaded());
+}
+
+// The road starts on the page before the region's one. The ground of the region is loaded, and the far end of the strip
+// is not: a region that builds alone lies on a strip with no cut.
+TEST_P(PavingOverStreamedGroundTests, ARegionWaitsForTheHeightsUnderTheFarEndOfItsStrip)
+{
+    if (GetParam())
+        m_World.SetJobSystem(&m_Pool);
+    ASSERT_NO_FATAL_FAILURE(CreateStreamedTerrain());
+    CreateSquareWithRoad(100.0f);
+    ASSERT_TRUE(LoadGroundAt(kCenterX, kCenterZ));
+
+    UpdateWithoutPages();
+    EXPECT_EQ(ChunkCount(), 0u) << "a build landed before the heights under the whole strip";
+    EXPECT_NE(Status(m_Square).State, BuildState::Built);
+    EXPECT_NE(Status(m_Road).State, BuildState::Built);
+
+    StreamUntilBuilt({m_Square, m_Road});
+}
+
+// More pages lie under the strip than one frame starts to load, and the worker takes many frames for the region. The strip
+// was built on finest heights, so it does not follow the pages: after its edit settles, only the paving asks for them.
+TEST_P(PavingOverStreamedGroundTests, TheHeightsUnderALongStripLoadWhileTheRegionIsMade)
+{
+    if (GetParam())
+        m_World.SetJobSystem(&m_Pool);
+    ASSERT_NO_FATAL_FAILURE(CreateStreamedTerrain());
+    constexpr float32 kBetweenRows = 6.0f * kPageMeters; // the strip lies on two rows of pages, away from the camera
+    CreateSquareWithRoad(16.0f, kBetweenRows);
+    StreamUntilBuilt({m_Square, m_Road});
+    const auto countLoaded = [this]
+    {
+        uint32 loaded = 0;
+        for (float32 x = 0.5f * kPageMeters; x < kCenterX; x += kPageMeters)
+            loaded += (IsGroundLoadedAt(x, kBetweenRows - 1.0f) ? 1u : 0u) +
+                      (IsGroundLoadedAt(x, kBetweenRows + 1.0f) ? 1u : 0u);
+        return loaded;
+    };
+    constexpr uint32 kUnderTheStrip = 24u; // two rows of 12 pages
+    constexpr uint32 kLoadsOfOneFrame = PageStreaming::PageResidencyBudget{}.LoadsInFlight / 4u;
+    ASSERT_GT(kUnderTheStrip - countLoaded(), kLoadsOfOneFrame) << "one frame starts every load: the case is void";
+
+    MovePoints(m_Road, std::array{Vector3(kCenterX - 1400.0f, 0.0f, kBetweenRows)});
+    {
+        TestUtils::WorkerBlocker blocker(m_Pool); // the plan is one job, and the region is the next one
+        UpdateFrames();
+    }
+    m_Pool.Submit([] {}, JobSystem::JobPriority::Background).Wait();
+    TestUtils::WorkerBlocker blocker(m_Pool);
+    constexpr uint32 kMostFrames = 500;
+    for (uint32 frame = 0; frame < kMostFrames && countLoaded() < kUnderTheStrip; ++frame)
+    {
+        Update();
+        StreamOneFrame();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(countLoaded(), kUnderTheStrip) << "the heights stop loading while the region is made";
+}
+
+// No region reads a height between the two regions, where a page lands in each update of the build.
+TEST_P(PavingOverStreamedGroundTests, PagesThatLandBesideTheRegionsWhileTheyAreMadeBuildNothingAgain)
+{
+    if (GetParam())
+        m_World.SetJobSystem(&m_Pool);
+    ASSERT_NO_FATAL_FAILURE(CreateStreamedTerrain());
+    constexpr uint32 kPagesBetween = 5;
+    constexpr float32 kNextX = kCenterX - (kPagesBetween + 1u) * kPageMeters;
+    m_Square = CreateSquareAt(kCenterX, kCenterZ);
+    CreateSquareAt(kNextX, kCenterZ);
+    ASSERT_TRUE(LoadGroundAt(kCenterX, kCenterZ));
+    ASSERT_TRUE(LoadGroundAt(kNextX, kCenterZ));
+
+    Update();
+    Update(); // the first build starts when the ground is at rest
+    uint32 landed = 0;
+    while (landed < kPagesBetween && Status(m_Square).State != BuildState::Built)
+    {
+        ++landed;
+        const float32 between = kCenterX - static_cast<float32>(landed) * kPageMeters;
+        ASSERT_FALSE(IsGroundLoadedAt(between, kCenterZ)) << "the case is void";
+        m_Pool.Submit([] {}, JobSystem::JobPriority::Background).Wait();
+        TestUtils::WorkerBlocker blocker(m_Pool);
+        Update();
+        ASSERT_TRUE(LoadGroundAt(between, kCenterZ));
+    }
+    ASSERT_EQ(Status(m_Square).State, BuildState::Built) << ReasonOf(m_Square);
+    EXPECT_EQ(landed > 1u, GetParam()) << "only a worker takes more than one update for the regions";
+    for (uint32 update = 0; update < kMaxUpdates; ++update)
+    {
+        Update();
+        ASSERT_EQ(Status(m_Square).State, BuildState::Built) << "the regions are built again, update " << update;
+    }
+}
+
+// The height store of a terrain can fail, and the terrain then never has a height.
+TEST_P(PavingOverStreamedGroundTests, ARegionOverATerrainThatNeverGetsHeightsBuildsWhenTheWaitForItEnds)
+{
+    if (GetParam())
+        m_World.SetJobSystem(&m_Pool);
+    CreatePagedTerrain();
+    CreateSquareWithRoad(16.0f);
+    UpdateWithoutPages();
+    ASSERT_EQ(ChunkCount(), 0u) << "a build did not wait for the terrain";
+
+    Update(kFirstBuildDeferBudgetSeconds);
+    UpdateWithoutPages();
+    EXPECT_EQ(Status(m_Square).State, BuildState::Built) << ReasonOf(m_Square);
+    EXPECT_EQ(Status(m_Road).State, BuildState::Built) << ReasonOf(m_Road);
+}
+
+INSTANTIATE_TEST_SUITE_P(EachThread, PavingOverStreamedGroundTests, ::testing::Bool(),
+                         [](const auto& info) { return info.param ? "PlannedOnAWorker" : "PlannedInTheUpdate"; });
+
+// Only a worker gives a page the time to land between the snapshot of the ground and the landing of the regions.
+class PageLandsWhileTheRegionsAreMadeTests : public PavingOverStreamedGroundTests
+{
+};
+
+// A region that hangs over the terrain's edge missed ground, so the regions follow the pages in their box. The build
+// before the edit missed none.
+TEST_P(PageLandsWhileTheRegionsAreMadeTests, RegionsThatMissedGroundAreBuiltAgain)
+{
+    m_World.SetJobSystem(&m_Pool);
+    ASSERT_NO_FATAL_FAILURE(CreateStreamedTerrain());
+    constexpr float32 kEdgeX = 2048.0f;
+    constexpr float32 kInsideX = kEdgeX - 20.0f;
+    constexpr float32 kNextX = kInsideX - 3.0f * kPageMeters;
+    m_Square = CreateSquareAt(kInsideX, kCenterZ);
+    CreateSquareAt(kNextX, kCenterZ);
+    ASSERT_TRUE(LoadGroundAt(kInsideX, kCenterZ));
+    ASSERT_TRUE(LoadGroundAt(kEdgeX, kCenterZ)); // the last column of samples has a page of its own
+    ASSERT_TRUE(LoadGroundAt(kNextX, kCenterZ));
+    const auto step = [this]
+    {
+        DrainPool(m_Pool);
+        TestUtils::WorkerBlocker blocker(m_Pool);
+        Update();
+    };
+    const auto moveSquareTo = [this](float32 x)
+    {
+        const Vector3 center(x, 0.0f, kCenterZ);
+        MovePoints(m_Square, std::array{center + Vector3(-5.0f, 0.0f, -5.0f), center + Vector3(5.0f, 0.0f, -5.0f),
+                                        center + Vector3(5.0f, 0.0f, 5.0f), center + Vector3(-5.0f, 0.0f, 5.0f)});
+    };
+    const auto rest = [&]
+    {
+        for (uint32 update = 0; update < kMaxUpdates; ++update)
+            step();
+        ASSERT_EQ(Status(m_Square).State, BuildState::Built) << ReasonOf(m_Square);
+    };
+    ASSERT_NO_FATAL_FAILURE(rest());
+
+    // An edit that stays on the loaded ground tells in which update the regions land.
+    const uint64 first = ChunkDigestUnder(m_Square);
+    moveSquareTo(kInsideX - 2.0f);
+    uint32 landsIn = 0;
+    for (; landsIn < kMaxUpdates && ChunkDigestUnder(m_Square) == first; ++landsIn)
+        step();
+    ASSERT_NO_FATAL_FAILURE(rest());
+
+    const uint64 before = ChunkDigestUnder(m_Square);
+    moveSquareTo(kEdgeX);
+    for (uint32 update = 1; update < landsIn; ++update)
+        step();
+    ASSERT_EQ(ChunkDigestUnder(m_Square), before) << "the region landed before the page: the case is void";
+    ASSERT_FALSE(IsGroundLoadedAt(kInsideX - kPageMeters, kCenterZ)) << "the case is void";
+    ASSERT_TRUE(LoadGroundAt(kInsideX - kPageMeters, kCenterZ));
+    step();
+    ASSERT_NE(ChunkDigestUnder(m_Square), before) << "the snapshot was not taken in the update before: the case is void";
+    step();
+    EXPECT_EQ(Status(m_Square).State, BuildState::Pending) << "the page that landed is lost";
+    ASSERT_TRUE(PumpUntilBuilt(m_Square));
+}
+
+INSTANTIATE_TEST_SUITE_P(OnAWorker, PageLandsWhileTheRegionsAreMadeTests, ::testing::Values(true));
+
+// Pavings over a world in which a mesh moves in every update, so that the scene TLAS gets work in every update.
+class PavingWhileAMeshMovesTests : public SplinePavingControllerTests
+{
+protected:
+    void SetUp() override
+    {
+        SplinePavingControllerTests::SetUp();
+        if (IsSkipped())
+            return;
+        m_World.SetJobSystem(&m_Pool);
+        m_Prop = m_World.CreateEntity();
+        Components::MeshRenderer renderer{};
+        renderer.modelAssetGuid.Set(Engine::Renderer::PrimitiveGenerator::CubeGuid());
+        m_World.AddComponentImmediate(m_Prop, renderer);
+        m_World.AddComponentImmediate(m_Prop, Components::LocalBounds{});
+        Components::WorldTransform farAway{};
+        farAway.Position.X = 1000.0;
+        m_World.AddComponentImmediate(m_Prop, farAway);
+    }
+
+    void TearDown() override
+    {
+        SplinePavingControllerTests::TearDown();
+        Scene::ReleaseSceneTlas(m_World);
+    }
+
+    // One update after the jobs of the update before, in which no job ends. With `treeAtWork` another reader asked for
+    // the tree just before it.
+    void UpdateWhileTheMeshMoves(bool treeAtWork)
+    {
+        m_Pool.Submit([] {}, JobSystem::JobPriority::Background).Wait();
+        Scene::SceneTlas& tlas = Scene::GetSceneTlas(m_World);
+        while (tlas.IsWorkInFlightForTesting())
+            std::this_thread::yield();
+        auto* transform = m_World.GetComponentForWrite<Components::WorldTransform>(m_Prop);
+        transform->Position.Y += 1.0;
+        ++transform->Version;
+        TestUtils::WorkerBlocker blocker(m_Pool);
+        if (treeAtWork)
+            tlas.RequestCurrent(m_World);
+        Update();
+    }
+
+    void ComeToRest()
+    {
+        for (uint32 update = 0; update < 4u * kMaxUpdates; ++update)
+            UpdateWhileTheMeshMoves(false);
+    }
+
+    // A square with the default paving, which reads the terrain only, and a road that ends in it with the default strip,
+    // which lands on the meshes of the scene.
+    void CreateASquareAndItsRoad()
+    {
+        m_Square = CreateMember({kSmallSquare[0], kSmallSquare[1], kSmallSquare[2], kSmallSquare[3]}, true,
+                                Components::SplineNetworkMemberKind::Area);
+        m_World.AddComponentImmediate(m_Square, Components::SplinePaving{});
+        m_Road = CreateMember({kRoadPoints[0], kRoadPoints[1]}, false, Components::SplineNetworkMemberKind::Road);
+        const Components::SplineExtrude strip{};
+        ASSERT_EQ(strip.ConformTarget, Components::SplineConformTarget::Scene) << "the default changed: the case is void";
+        m_World.AddComponentImmediate(m_Road, strip);
+    }
+
+    // The tree is at work in every second update, from the first one when `treeAtWorkFirst`.
+    void ExpectBothChangeInOneUpdate(bool treeAtWorkFirst)
+    {
+        const uint64 region = ChunkDigestUnder(m_Square);
+        const uint64 strip = ChunkDigestUnder(m_Road);
+        for (uint32 update = 0; update < 8u * kMaxUpdates; ++update)
+        {
+            UpdateWhileTheMeshMoves((update % 2u == 0u) == treeAtWorkFirst);
+            const bool regionChanged = ChunkDigestUnder(m_Square) != region;
+            ASSERT_EQ(ChunkDigestUnder(m_Road) != strip, regionChanged)
+                << "in update " << update << " only the " << (regionChanged ? "region" : "strip") << " changed";
+            if (regionChanged)
+                return ComeToRest();
+        }
+        FAIL() << "the region never changed";
+    }
+
+    inline static const std::vector<Vector3> kSmallSquare{{-5.0f, 0.0f, -5.0f}, {5.0f, 0.0f, -5.0f}, {5.0f, 0.0f, 5.0f}, {-5.0f, 0.0f, 5.0f}};
+    inline static const std::vector<Vector3> kLargeSquare{{-9.0f, 0.0f, -9.0f}, {9.0f, 0.0f, -9.0f}, {9.0f, 0.0f, 9.0f}, {-9.0f, 0.0f, 9.0f}};
+    inline static const std::vector<Vector3> kRoadPoints{{-18.0f, 0.0f, 0.0f}, {-2.0f, 0.0f, 0.0f}};
+    ECS::EntityHandle m_Square{};
+    ECS::EntityHandle m_Road{};
+
+private:
+    JobSystem::WorkStealingThreadPool m_Pool{1};
+    ECS::EntityHandle m_Prop{};
+};
+
+// A strip with the default conform target lands on the meshes of the scene. It changes in the update in which the region
+// that trims it changes: when the region grows and shrinks, when the whole network moves, and when the paving goes and
+// comes back.
+TEST_F(PavingWhileAMeshMovesTests, AStripOnTheSceneChangesInTheUpdateOfItsRegion)
+{
+    CreateFlatTerrain();
+    ASSERT_NO_FATAL_FAILURE(CreateASquareAndItsRoad());
+    ComeToRest();
+    ASSERT_EQ(Status(m_Square).State, BuildState::Built);
+    ASSERT_EQ(Status(m_Road).State, BuildState::Built);
+
+    const Vector3 aside(0.0f, 0.0f, 4.0f);
+    for (const bool treeAtWorkFirst : {true, false})
+    {
+        SCOPED_TRACE(treeAtWorkFirst ? "the tree is at work in the even updates" : "the tree is at work in the odd updates");
+        MovePoints(m_Square, kLargeSquare);
+        ASSERT_NO_FATAL_FAILURE(ExpectBothChangeInOneUpdate(treeAtWorkFirst)) << "the region grew";
+        MovePoints(m_Square, kSmallSquare);
+        ASSERT_NO_FATAL_FAILURE(ExpectBothChangeInOneUpdate(treeAtWorkFirst)) << "the region shrank";
+
+        std::vector<Vector3> squareAside = kSmallSquare;
+        std::vector<Vector3> roadAside = kRoadPoints;
+        for (std::vector<Vector3>* points : {&squareAside, &roadAside})
+            for (Vector3& point : *points)
+                point = point + aside;
+        MovePoints(m_Square, squareAside);
+        MovePoints(m_Road, roadAside);
+        ASSERT_NO_FATAL_FAILURE(ExpectBothChangeInOneUpdate(treeAtWorkFirst)) << "the network moved";
+        MovePoints(m_Square, kSmallSquare);
+        MovePoints(m_Road, kRoadPoints);
+        ASSERT_NO_FATAL_FAILURE(ExpectBothChangeInOneUpdate(treeAtWorkFirst)) << "the network moved back";
+
+        m_World.RemoveComponentImmediate<Components::SplinePaving>(m_Square);
+        ASSERT_NO_FATAL_FAILURE(ExpectBothChangeInOneUpdate(treeAtWorkFirst)) << "the paving went";
+        m_World.AddComponentImmediate(m_Square, Components::SplinePaving{});
+        ASSERT_NO_FATAL_FAILURE(ExpectBothChangeInOneUpdate(treeAtWorkFirst)) << "the paving came back";
+    }
+}
+
+// Where no terrain is, a first build waits for no ground: a strip and the region that trims it come in one update.
+TEST_F(PavingWhileAMeshMovesTests, AStripAndItsRegionComeInOneUpdateWhereNoTerrainIs)
+{
+    ASSERT_NO_FATAL_FAILURE(CreateASquareAndItsRoad());
+    ASSERT_NO_FATAL_FAILURE(ExpectBothChangeInOneUpdate(/*treeAtWorkFirst*/ true));
+    EXPECT_EQ(Status(m_Square).State, BuildState::Built);
+    EXPECT_EQ(Status(m_Road).State, BuildState::Built);
+}
+
+// A road that is switched off has no strip to wait for. Its region builds without it, and no recipe asks for a tree.
+TEST_F(PavingWhileAMeshMovesTests, ARegionDoesNotWaitForTheStripOfARoadThatIsSwitchedOff)
+{
+    CreateFlatTerrain();
+    ASSERT_NO_FATAL_FAILURE(CreateASquareAndItsRoad());
+    ComeToRest();
+    const uint64 regionWithTheRoad = ChunkDigestUnder(m_Square);
+    const uint64 requests = Scene::GetSceneTlas(m_World).GetRequestCountForTesting();
+
+    m_World.SetEntityEnabledImmediate(m_Road, false);
+    ComeToRest();
+    EXPECT_NE(ChunkDigestUnder(m_Square), regionWithTheRoad) << "the region still waits";
+    EXPECT_EQ(Status(m_Square).State, BuildState::Built);
+    EXPECT_TRUE(m_Controllers.BuildStates().IsSceneSettled(m_World));
+    EXPECT_EQ(Scene::GetSceneTlas(m_World).GetRequestCountForTesting(), requests);
+}
+
+// A square is deleted while its new region waits for the tree: the region goes with it, and the strip loses its trims.
+TEST_F(PavingWhileAMeshMovesTests, ASquareThatIsDeletedWhileItsRegionWaitsLeavesAnUntrimmedStrip)
+{
+    CreateFlatTerrain();
+    ASSERT_NO_FATAL_FAILURE(CreateASquareAndItsRoad());
+    m_World.RemoveComponentImmediate<Components::SplinePaving>(m_Square);
+    ComeToRest();
+    const uint64 untrimmed = ChunkDigestUnder(m_Road);
+    m_World.AddComponentImmediate(m_Square, Components::SplinePaving{});
+    ComeToRest();
+    const uint64 region = ChunkDigestUnder(m_Square);
+    ASSERT_NE(ChunkDigestUnder(m_Road), untrimmed) << "the region trims no strip: the case is void";
+
+    MovePoints(m_Square, kLargeSquare);
+    for (uint32 update = 0; update < kMaxUpdates; ++update)
+        UpdateWhileTheMeshMoves(true);
+    ASSERT_EQ(ChunkDigestUnder(m_Square), region) << "the region did not wait: the case is void";
+    ASSERT_EQ(Status(m_Square).State, BuildState::Pending);
+
+    m_World.DestroyEntityImmediate(m_Square);
+    ComeToRest();
+    EXPECT_EQ(ChunkDigestUnder(m_Road), untrimmed);
+    EXPECT_EQ(Status(m_Road).State, BuildState::Built);
+    EXPECT_TRUE(m_Controllers.BuildStates().IsSceneSettled(m_World));
+}
+
+// A paving reads the meshes of the scene only when it builds. At rest it asks for no tree, and an edit builds it again.
+TEST_F(PavingWhileAMeshMovesTests, APavingAtRestAsksForNoTree)
+{
+    CreateFlatTerrain();
+    const ECS::EntityHandle square = CreateSquare();
+    Components::SplinePaving paving{};
+    paving.ConformTarget = Components::SplineConformTarget::Scene;
+    m_World.AddComponentImmediate(square, paving);
+    ComeToRest();
+    ASSERT_EQ(Status(square).State, BuildState::Built);
+    const uint64 builtDigest = ChunkDigestUnder(square);
+    const uint64 requests = Scene::GetSceneTlas(m_World).GetRequestCountForTesting();
+    ASSERT_GT(requests, 0u) << "the paving did not build on the meshes: the case is void";
+
+    for (uint32 update = 0; update < 4u; ++update)
+        UpdateWhileTheMeshMoves(false);
+    EXPECT_EQ(Scene::GetSceneTlas(m_World).GetRequestCountForTesting(), requests);
+
+    m_World.GetComponentForWrite<Components::SplinePaving>(square)->BorderWidth = 0.75f;
+    ComeToRest();
+    EXPECT_EQ(Status(square).State, BuildState::Built);
+    EXPECT_NE(ChunkDigestUnder(square), builtDigest);
+}
+
+// Pure-headless paving test (no SharedHeadlessDevice / no Vulkan / no RenderServices):
+// never skips on GPU-less headless servers.
+TEST(SplinePavingHeadless, BuildsLidAndBorderCpuMeshesWithoutRenderServices)
+{
+    const bool ownsSplines = !SplineECS::SplineService::IsInitialized();
+    if (ownsSplines)
+        SplineECS::SplineService::Initialize();
+    const bool ownsNetwork = !SplineECS::SplineNetwork::IsInitialized();
+    if (ownsNetwork)
+        SplineECS::SplineNetwork::Initialize();
+    const bool ownsTerrain = !TerrainECS::TerrainService::IsInitialized();
+    if (ownsTerrain)
+        TerrainECS::TerrainService::Initialize();
+    struct ServiceGuard
+    {
+        bool OwnsTerrain = false;
+        bool OwnsNetwork = false;
+        bool OwnsSplines = false;
+        SplineECS::SplineHandle Handle{};
+        ~ServiceGuard()
+        {
+            if (Handle.IsValid() && SplineECS::SplineService::IsInitialized())
+                SplineECS::SplineService::Get().DestroySpline(Handle);
+            if (OwnsTerrain && TerrainECS::TerrainService::IsInitialized())
+                TerrainECS::TerrainService::Shutdown();
+            if (OwnsNetwork && SplineECS::SplineNetwork::IsInitialized())
+                SplineECS::SplineNetwork::Shutdown();
+            if (OwnsSplines && SplineECS::SplineService::IsInitialized())
+                SplineECS::SplineService::Shutdown();
+        }
+    } guard{ownsTerrain, ownsNetwork, ownsSplines};
+
+    ECS::World world;
+    auto& splines = SplineECS::SplineService::Get();
+    guard.Handle = splines.CreateSpline(Spline::SplineType::Linear, /*closed=*/true);
+    auto* data = splines.GetSplineData(guard.Handle);
+    data->AddPoint(Vector3(-5.0f, 0.0f, -5.0f), 1.0f);
+    data->AddPoint(Vector3(5.0f, 0.0f, -5.0f), 1.0f);
+    data->AddPoint(Vector3(5.0f, 0.0f, 5.0f), 1.0f);
+    data->AddPoint(Vector3(-5.0f, 0.0f, 5.0f), 1.0f);
+    splines.RebuildCache(guard.Handle);
+
+    const ECS::EntityHandle square = world.CreateEntity();
+    Components::SplineComponent spline{};
+    spline.SplineDataIndex = guard.Handle.Index();
+    spline.SplineDataGeneration = guard.Handle.Generation();
+    Components::SplineNetworkMember member{};
+    member.Kind = Components::SplineNetworkMemberKind::Area;
+    world.AddComponentImmediate(square, spline);
+    world.AddComponentImmediate(square, member);
+    world.AddComponentImmediate(square, Components::WorldTransform{});
+    world.AddComponentImmediate(square, Components::SplinePaving{});
+
+    Rendering::MeshGPURegistry headlessRegistry;
+    RecipeControllers headlessControllers(headlessRegistry);
+    SplineECS::SplineNetwork::Get().Update(world);
+    headlessControllers.Update(world, nullptr, nullptr, kFrameSeconds);
+    world.ProcessCommands();
+
+    EXPECT_EQ(headlessControllers.BuildStates().StateOf(world, square).State, BuildState::Built);
+
+    uint32 chunks = 0u;
+    world.Query<ECS::Read<Components::RuntimeOnlyEntity>, ECS::Read<Components::MeshRenderer>,
+                ECS::Read<Components::Parent>>()
+        .Each([square, &chunks, &headlessRegistry](ECS::EntityHandle, const Components::RuntimeOnlyEntity&,
+                                                   const Components::MeshRenderer& mr,
+                                                   const Components::Parent& link) {
+            if (link.Entity != square)
+                return;
+            ++chunks;
+            const Rendering::MeshGPUEntry* entry =
+                headlessRegistry.Find(Rendering::MeshGPUHandle(mr.meshGpuHandleId));
+            ASSERT_NE(entry, nullptr);
+            EXPECT_EQ(entry->uploadSeq, 0u);
+            EXPECT_NE(entry->contentHash, 0u);
+            ASSERT_NE(entry->cpuMesh, nullptr);
+            EXPECT_FALSE(entry->cpuMesh->Vertices.empty());
+            EXPECT_FALSE(entry->cpuMesh->Indices.empty());
+        });
+    EXPECT_EQ(chunks, 2u);
+    EXPECT_EQ(headlessRegistry.GetEntryCount(), 2u);
+
+    headlessControllers.ReleaseSceneScoped(world, nullptr);
+    world.ProcessCommands();
+    EXPECT_EQ(headlessRegistry.GetEntryCount(), 0u);
 }
 
 } // namespace

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <array>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -33,8 +34,10 @@
 #include "Scheduler/Scheduler.h"
 #include "Types/StringHash.h"
 #include "Types/Types.h"
+#include "UI/HeardKeyCodes.h"
 #include "UI/ModifierKeyState.h"
 #include "UI/Internal/ElementIdIndex.h"
+#include "UI/Interaction/InputQueries.h"
 #include "UI/ResolvedStyle.h"
 #include "UI/UICompatDrawRuns.h"
 #include "UI/SimpleSlotAllocator.h"
@@ -108,6 +111,8 @@ struct UIClipRect;                           // forward
 class UIOpaqueInteriors;                     // forward
 struct UIOpaqueInterior;                     // forward
 class UITextureRegistry;                     // forward
+class ShapeGroupPainter;                     // forward
+struct ShapePartRecord;                      // forward
 }
 
 namespace UI::Interaction
@@ -424,7 +429,6 @@ class UIManager
     // because that asymmetry, not glyph size, is what the error depends on.
     // Chrome ships 1.0 on Windows; 0 disables the boost entirely.
     // See Shaders/UI/text_mask_gamma.glsl for the model.
-    float GetTextContrast() const { return m_TextContrast; }
     void SetTextContrast(float contrast) { m_TextContrast = Math::Clamp01(contrast); }
     // TextBlendGamma selects the TARGET space coverage should blend linearly
     // in, and is a policy switch rather than a taste knob — hence no Settings
@@ -436,7 +440,6 @@ class UIManager
     // TextContrast; against an encoded-byte attachment (#767 flip) the same 0
     // selects the full Skia-direction correction. See
     // Shaders/UI/text_mask_gamma.glsl for the bidirectional model.
-    float GetTextBlendGamma() const { return m_TextBlendGamma; }
     void SetTextBlendGamma(float gamma) { m_TextBlendGamma = std::clamp(gamma, 0.0f, 4.0f); }
     // What the SDF shader is actually pushed, resolved from the two knobs and
     // the host-declared target space — the ONE place an attachment's blend
@@ -461,7 +464,6 @@ class UIManager
     //   1.0 = neutral (identity)
     //   > 1.0 softens (edges pulled toward 0.5)
     //   < 1.0 sharpens (edges pushed toward 0/1)
-    float GetTextSmoothingGamma() const { return m_TextSmoothingGamma; }
     void SetTextSmoothingGamma(float gamma) { m_TextSmoothingGamma = std::max(0.1f, gamma); }
 
     /// On by default. Off, the UI draw shades every primitive in painter's order; the pixels
@@ -473,7 +475,6 @@ class UIManager
     // for text on standard-DPI LCDs, at the cost of colour fringes on glyph
     // edges (by design; screenshots carry them too). The setting is a request:
     // ResolveTextSubpixelActive decides per frame whether it actually engages.
-    bool GetTextSubpixelAA() const { return m_TextSubpixelAA; }
     void SetTextSubpixelAA(bool enabled) { m_TextSubpixelAA = enabled; }
     // Pure activation gate, pinned by TextCoverageCorrectionTests. The setting
     // is necessary but not sufficient: subpixel additionally requires SDR
@@ -517,11 +518,6 @@ class UIManager
     float GetContentScale() const { return m_ContentScale; }
     // Layout, text, effects and pointer input share the selected target scale.
     void SetScaleSettings(const UI::UIScaleSettings& settings) { m_ScaleSettings = settings; }
-    // Retained-mode diagnostics/safety toggles.
-    // Correctness mode setter/getter is declared in the debug controls section below.
-    // Kill switch for TryPointerOnlyFrame (also GE_UI_DISABLE_NOOP_FAST_PATH=1):
-    // when disabled, bare mouse moves take the heavy pass like any other input.
-    void SetFastPathNoOpDisabled(bool disabled) { m_DisableFastPathNoOp = disabled; }
 
     // Canonical range for the HDR UI black-floor lift (nits). The authoritative
     // clamp lives in ApplyRenderRuntimeConfig below; editor settings and widgets
@@ -651,16 +647,9 @@ class UIManager
     void NotifyStylesheetContentChanged();
 
 private:
-    // Invalidate every retained element's PersistentSheetSetId and the
-    // SheetSetInterner. Required after any change to m_GlobalStylesheets
-    // (or anything else that could invalidate previously interned sheet
-    // sets) so the next pre-cascade pass re-interns from scratch and the
-    // interner doesn't keep entries that reference now-stale sheet
-    // pointer lists. Called by ReplaceGlobalStylesheetBlock,
-    // AttachStyleFromAsset, AddStylesheet, and the async file-stylesheet
-    // attach paths — historically only ReplaceGlobalStylesheetBlock did
-    // this, leaving the others to rely on the per-frame full rebuild
-    // (now bypassed under primary flip).
+    // Invalidates every retained element's PersistentSheetSetId and clears SheetSetInterner.
+    // Call after any m_GlobalStylesheets mutation so the next pre-cascade pass re-interns
+    // from scratch without referencing stale sheet pointer lists.
     void InvalidateAllInternedSheetSets();
 
 public:
@@ -702,9 +691,6 @@ public:
     // frame's draw order, or -1 when the element emitted nothing. Later
     // positions draw on top. Used by overlay-ordering regression tests.
     int FindDrawOrderPosForTesting(const UIElement& el) const;
-    // Test-only peek at the hover tooltip's arrow primitives this frame, in draw
-    // order. Returns nullptr when the arrow is hidden or `index` is past its count.
-    const UI::UIPrimitive* PeekTooltipArrowForTesting(uint16_t index) const;
     // Test-only read of what the whole-stylesheet analysis concluded a
     // `:focus-visible` flip can disturb. Production reads this pair alone in
     // exactly one place -- the modality-flip branch in UIManager::DispatchEvents
@@ -726,11 +712,8 @@ public:
     size_t GetClipSlotsTotal() const { return m_ClipAllocator.GetTotalSlots(); }
 
     // Data-driven helpers (file-based)
-    bool LoadLayoutFromFile(const std::string& path);
-    bool AttachStyleFromFile(const std::string& path);
-    // Asynchronous variants (parse off-thread; apply on UI thread when ready).
-    void LoadLayoutFromFileAsync(const std::string& path);
-    void AttachStyleFromFileAsync(const std::string& path);
+    bool LoadLayoutFromFile(const std::filesystem::path& path);
+    bool AttachStyleFromFile(const std::filesystem::path& path);
     void SetRoot(std::unique_ptr<UIElement> root);
 
     // External texture registry for engine-provided textures (e.g., scene view)
@@ -878,7 +861,12 @@ public:
     // Keyboard/text input
     // Returns true if the UI intends to consume this character/key (e.g., focused text field or UI hotkey).
     bool OnChar(unsigned int codepoint);
-    bool OnKey(int key, int action, int mods);
+    // A control hears the key that the layout prints while Ctrl or Command is held, else the key's place
+    // (HeardKeyCodes).
+    // A held Enter or Space acts once, with its press, so it does not answer a question that the press opened. Its
+    // repeats return what the press returned. They reach only an element that had the focus at the press and writes
+    // text with them (UIElement::TakesHeldActivationKey).
+    bool OnKey(const Platform::KeyStroke& stroke, int action, int mods);
 
     // Focus API
     const std::string& GetFocusedElementId() const { return m_FocusId; }
@@ -961,7 +949,6 @@ public:
     void SetScrollFocusFallbackEnabled(bool enabled) { m_ScrollFocusFallbackEnabled = enabled; }
 
     // Debug controls / profiling accessors (useful for tests and perf investigation)
-    void SetTextDebugOverlayEnabled(bool enabled) { m_TextDebugOverlayEnabled = enabled; }
     bool IsTextDebugOverlayEnabled() const { return m_TextDebugOverlayEnabled; }
     void RequestTextDebugDump() { m_TextDebugDumpRequested = true; }
 
@@ -970,8 +957,6 @@ public:
     // Intended for debugging invalidation/caching issues in scroll/virtualized views and for CI tests.
     void SetCorrectnessModeEnabled(bool enabled) { m_CorrectnessModeEnabled = enabled; }
     bool IsCorrectnessModeEnabled() const { return m_CorrectnessModeEnabled; }
-    void SetCorrectnessModeAssertsEnabled(bool enabled) { m_CorrectnessModeAssertsEnabled = enabled; }
-    bool IsCorrectnessModeAssertsEnabled() const { return m_CorrectnessModeAssertsEnabled; }
 
     // One bit per trigger that asks for a full primitive regeneration.
     // UpdateProfileFrame::GenAllPrimitivesRegenCause holds the bits seen in a frame.
@@ -988,7 +973,6 @@ public:
         DrainBail         = 0x400u,  // invariant break, or a culled element became visible
         RangelessContent  = 0x800u,  // content mark on an element that owns no primitive range
         FontResolved      = 0x1000u, // a font install changed text measurement or glyphs
-        TooltipArrow      = 0x2000u, // the tooltip arrow moved, turned or appeared
         OverrideResize    = 0x4000u, // a layout-override element changed size after the solve
         Restyled          = 0x8000u, // a pending style was applied to an element that paints
     };
@@ -1144,14 +1128,6 @@ public:
     {
         return m_UpdateProfilingHistory.empty() ? 0.0 : m_UpdateProfilingHistory.back().BuildYogaMs;
     }
-    double GetLastUpdateGeometryMs() const
-    {
-        return m_UpdateProfilingHistory.empty() ? 0.0 : m_UpdateProfilingHistory.back().GeometryMs;
-    }
-    double GetLastUpdateTotalMs() const
-    {
-        return m_UpdateProfilingHistory.empty() ? 0.0 : m_UpdateProfilingHistory.back().TotalMs;
-    }
     uint32_t GetLastSubtreeFastPathHits() const
     {
         return m_UpdateProfilingHistory.empty() ? 0u : m_UpdateProfilingHistory.back().SubtreeFastPathHits;
@@ -1176,23 +1152,6 @@ public:
     const std::vector<UpdateProfileFrame>& GetUpdateProfilingHistory() const
     {
         return m_UpdateProfilingHistory;
-    }
-
-    // Peak frame in the history ring, selected by totalMs. Returns false if
-    // empty. Useful for catching mutation-frame spikes from a polling client
-    // that may miss the exact frame via back()-only access.
-    bool GetPeakUpdateProfileFrame(UpdateProfileFrame& out) const
-    {
-        if (m_UpdateProfilingHistory.empty())
-            return false;
-        const UpdateProfileFrame* best = &m_UpdateProfilingHistory.front();
-        for (const auto& f : m_UpdateProfilingHistory)
-        {
-            if (f.TotalMs > best->TotalMs)
-                best = &f;
-        }
-        out = *best;
-        return true;
     }
 
 private:
@@ -1514,14 +1473,12 @@ public:
     Mathematics::Vector2 GetPendingScrollTranslation(const ScrollView& scroll) const;
     void RegisterDismissablePopup(DismissablePopup* popup);
     void UnregisterDismissablePopup(DismissablePopup* popup);
+    /// True while a popup of this window is open: a drop-down list, a menu or a search dialog.
+    bool HasOpenPopup() const { return PressLandsOutsideOpenPopups(nullptr); }
 
-    // Close every open popup that the press at `pressTarget` landed outside
-    // of. Returns true when at least one closed, which the caller uses to
-    // swallow the press. A press inside any open popup closes nothing.
-    // Dismisses every open popup the press landed outside of. Returns whether
-    // the caller should CONSUME the press: true only when it landed inside no
-    // surviving popup — a press inside a survivor keeps flowing to its target
-    // even when it dismissed a sibling layer.
+    // Dismisses every open popup the press at `pressTarget` landed outside of. A popup that contains
+    // the press stays open. Returns PressLandsOutsideOpenPopups before any popup closed; the press
+    // router does not read it.
     bool DismissPopupsForOutsidePress(UIElement* pressTarget);
     // Close the topmost (most recently attached) open popup. Returns false
     // when none is open. Drives the Escape fallback, so it runs only after
@@ -1562,15 +1519,13 @@ public:
 
     // Hover tooltip overlay.
     std::unique_ptr<UI::Interaction::TooltipOverlay> m_TooltipOverlay;
+    // Joined shapes: finds a group's parts and owns their records (ShapeJoin/ShapeParts.h).
+    std::unique_ptr<UI::ShapeGroupPainter> m_ShapeGroupPainter;
     TooltipConfigProvider m_TooltipConfigProvider;
 
-    // Async hot-reload helpers (best-effort; results are applied on UI thread).
-    // False once ~UIManager starts: an async load or parse result still queued for the final
-    // drain is dropped rather than applied to a manager that is tearing down. UI thread only;
-    // workers never read it, they post through the shared dispatcher, which ~UIManager closes.
+    // False once ~UIManager starts so queued async callbacks are dropped during teardown.
+    // Read and written on the UI thread only. Workers post through the shared dispatcher.
     bool m_AppliesAsyncResults = true;
-    uint64_t m_AsyncLayoutParseGeneration = 0;
-    std::unordered_map<std::string, uint64_t> m_AsyncStyleParseGeneration;
 
     // Simple demo state
     float m_Time = 0.0f;
@@ -1615,10 +1570,9 @@ public:
     // m_TreeStructureGeneration.load() to detect "tree changed since
     // last build" without needing a separate StructuralOp drain.
     uint64_t m_LastBuiltStructureGeneration = 0;
-    // Generation at which hover/capture instance-id recovery last resolved.
-    // Cached pointers can only go stale via a structural change, and every
-    // structural change bumps m_TreeStructureGeneration — so recovery (an
-    // O(tree) FindElementByInstanceId walk) is skipped while it holds still.
+    // Generation at which hover recovery last ran. FindElementByInstanceId probes
+    // m_ElementsByInstanceId and walks ancestors to the root; hover recovery skips
+    // unchanged generations.
     uint64_t m_HoverRecoveryTreeGen = 0;
     std::atomic<uint32_t> m_VirtualizationImpactFlags{0u};
     VirtualizationCoordinator m_VirtualizationCoordinator;
@@ -1636,6 +1590,20 @@ public:
     bool m_ScrollOffsetsChanged = false; // set by ScrollView; consumed by Update() for fast-path gating
     bool m_MouseDown = false;
     int m_MouseButton = 0; // the button that began the press in progress, or the last one (0=LMB, 1=RMB, 2=MMB)
+    // The last press, for UIEvent::ClickCount. The position is in window space, CSS logical px.
+    struct CountedPress
+    {
+        std::chrono::steady_clock::time_point Time;
+        float X = 0.0f;
+        float Y = 0.0f;
+        int Button = 0;
+        int ClickCount = 0;
+    };
+    CountedPress m_LastPress;
+    // The focus target of the last press, empty for none. Its release gives the focus to no other element. An ID and
+    // not an instance: a press can rebuild the row that it is on.
+    std::string m_PressFocusId;
+    void CountPress(int button);
     // A button transition (press, release, or CancelPress) happened since the
     // last heavy pass. Dispatch itself is synchronous, so this is not an event
     // queue: it is the per-frame work signal that a transition leaves behind —
@@ -1698,24 +1666,37 @@ public:
     // which keeps every live element this manager owns, reachable or not. 0 when no
     // FocusIn is outstanding.
     uint64_t m_FocusNotifiedInstanceId = 0;
-    int m_NextAutoElementId = 1;                      // per-manager auto id counter (multi-window safe)
 
     bool m_FocusViaKeyboard = false; // set when focus arrived via Tab/Shift+Tab or during a key dispatch
     // True while OnKey dispatches a key event to the focus chain (SetFocusById reads it): a key
     // handler's focus move, and a post it drains during that dispatch, count as keyboard focus;
     // work drained later in Update does not.
     bool m_DispatchingKey = false;
+    // The last pressed Enter or Space until its release: the focus that its press had, what OnKey returned for it, and
+    // whether a repeat of it reached no element.
+    struct HeldActivationKey
+    {
+        int Key = -1;
+        std::string FocusId;
+        bool IsConsumed = false;
+        bool HasDroppedRepeat = false;
+    };
+    HeldActivationKey m_HeldActivationKey;
+    bool FocusTakesHeldActivationKey() const;
     // Set by SetFocusById during a mouse-down event dispatch; read by the post-dispatch
     // focus assignment to defer to handler-driven focus changes (e.g. ListView calling
     // FocusElement(this) via PostSafeAction). Reset at the start of the mouse-down block.
     bool m_FocusExplicitSetDuringDispatch = false;
+    // True from SetFocusById to the check after the next cascade in Update: until then the focused
+    // element's style can be stale, so key dispatch uses the rule for focus that code sets.
+    bool m_FocusSetBeforeCascade = false;
 
     // Modifier state reconciled from platform masks and physical modifier-key
     // events, and the source of UIEvent::Mods for every pointer event.
     UI::ModifierKeyState m_Modifiers;
+    UI::HeardKeyCodes m_HeardKeys;
 
-    // Text values by element id (for inputs), and tab focus order
-    std::unordered_map<std::string, std::string> m_TextValues;
+    // Tab focus order
     std::vector<std::string> m_FocusOrder;
 
     // Persistent font atlas (loaded once and synced on demand).
@@ -1785,7 +1766,8 @@ public:
     // The four main draws that test the opaque pre-pass depth, at encoded * 2 + subpixel.
     // The four above carry no depth state, for a pass with no depth attachment.
     std::array<Rendering::GraphicsPipelineId, 4> m_SdfPipelineIdOverPrePass{};
-    Rendering::DescriptorSetLayoutDesc m_SdfSsboSetLayout;  // set 0: primitive + clip SSBOs
+    // set 0: primitive + clip SSBOs
+    Rendering::DescriptorSetDesc m_SdfSsboSetDesc{.debugName = "UISdf_SSBO_Set", .transient = true};
 
     // The opaque pre-pass (UIOpaqueInteriors): its interiors, their ring, and
     // a linear and an encoded pipeline. Off under the compat profile and when
@@ -1802,7 +1784,8 @@ public:
     Rendering::PipelineDesc m_SdfOpaquePipelineDescEncoded;
     Rendering::GraphicsPipelineId m_SdfOpaquePipelineId{};
     Rendering::GraphicsPipelineId m_SdfOpaquePipelineIdEncoded{};
-    Rendering::DescriptorSetLayoutDesc m_SdfOpaqueSetLayout; // set 0: the interiors
+    // set 0: the interiors
+    Rendering::DescriptorSetDesc m_SdfOpaqueSetDesc{.debugName = "UISdf_Opaque_Set", .transient = true};
 
     // SDF push constants (minimal — clips are in SSBO)
     struct SdfPushConstants
@@ -1859,11 +1842,15 @@ public:
     std::unique_ptr<UI::FrameBufferRing<UI::UIPrimitive>> m_SdfPrimRing;
     std::unique_ptr<UI::FrameBufferRing<UI::UIClipRect>> m_SdfClipRing;
     std::unique_ptr<UI::FrameBufferRing<UI::UITransformSlot>> m_SdfTransformRing;
+    // The part records of joined shapes (binding 4 of the UI pass).
+    std::unique_ptr<UI::FrameBufferRing<UI::ShapePartRecord>> m_SdfShapePartRing;
     // Stage 2 part 3: ring buffer for the DrawOrder SSBO. Size mirrors
     // m_DrawOrder; each entry is a uint32_t slot index into m_PersistentPrimitives.
     std::unique_ptr<UI::FrameBufferRing<uint32_t>> m_SdfDrawOrderRing;
     // Reads the primitive ring's capacity for the ring sizing tests.
     friend struct UIManagerSdfRingAccess;
+    // Reads the shape part store and queues repaints for the joined-shape tests.
+    friend struct UIManagerShapeAccess;
 
     // SDF texture registry (font atlas pages, background images -> bindless indices)
     std::unique_ptr<UI::UITextureRegistry> m_SdfTextureRegistry;
@@ -1994,10 +1981,19 @@ public:
     // See its definition for the layout-input guard.
     void ReResolvePseudoStateElement(UIElement* el);
 
+    // The live, root-reachable capture holder, or null when no capture is held
+    // or the holder left the tree.
+    UIElement* ResolveCaptureHolder() const
+    {
+        return (m_MouseCaptured && m_CaptureInstanceId != 0)
+                   ? FindElementByInstanceId(m_CaptureInstanceId)
+                   : nullptr;
+    }
+
     // The element a mouse press currently targets (for :active): the capture element
     // while a drag is captured, otherwise the hovered element. Callers add the
     // m_MouseDown gate as needed. Single source of the "active/press target" rule.
-    UIElement* ActiveTarget() const { return m_MouseCaptured ? m_CaptureElement : m_Hovered; }
+    UIElement* ActiveTarget() const { return m_MouseCaptured ? ResolveCaptureHolder() : GetHoveredElement(); }
 
     // Yoga tree building (extracted from Update). BuildYogaRecursive is the
     // recursive orchestrator; MT-4.0 split its per-element body into three
@@ -2088,6 +2084,24 @@ public:
     // the resolved hover while it is still current for this position, a fresh
     // hit test once motion or a tree change has invalidated it.
     UIElement* PointerTargetForDispatch() const;
+    // Where a press goes, as DispatchMouseButtonPress decides it, without its effects.
+    struct PointerPressRoute
+    {
+        // The element the press aims at: the capture holder, else the pointer target. Null when none.
+        UIElement* Target = nullptr;
+        // The element the press is dispatched to. Null when none, and when the press is swallowed.
+        UIElement* Receiver = nullptr;
+        // The press lands outside every open popup: the popups close and no element receives it.
+        bool Swallowed = false;
+    };
+    // The press rule for a press of `button` whose pointer target is `pointerTarget`
+    // (PointerTargetForDispatch at a press). DispatchMouseButtonPress and
+    // UI::TakesPointerPressAt both ask it, so a query and a press cannot disagree.
+    PointerPressRoute RoutePointerPress(UIElement* pointerTarget, int button) const;
+    friend bool UI::TakesPointerPressAt(const UIManager& manager, Mathematics::Vector2 point, UIElement** outReceiver);
+    // True when a press at `pressTarget` lands inside no open popup while one is
+    // open. Such a press closes the popups and reaches no element.
+    bool PressLandsOutsideOpenPopups(const UIElement* pressTarget) const;
     // A synchronous transition changes :active (and often :focus) outside the
     // frame's own pseudo-state diff, which compares against a snapshot taken
     // during Update and would therefore see no change. Re-cascade the elements
@@ -2157,7 +2171,9 @@ public:
     // paint — stays inside its rect, so a rect that misses the ambient clip
     // proves the element is invisible. Strictly stronger than the above: a
     // shadow or glow spills past the rect and defeats that proof. Only the
-    // clip-miss cull needs this; a zero-area box paints neither.
+    // clip-miss cull needs this; a zero-area box paints neither. A joined
+    // shape's parts paint past the rect too: for a group the cull measures
+    // the shape's bounds (ShapeGroupPainter::JoinedBounds) in place of it.
     static bool EmitContributionBoundedByOwnRect(const UIElement& el, const ResolvedStyle& style);
     // Whether the full DFS descends into this element's children. A zero-area
     // box paints nothing of its own but still descends: its descendants keep
@@ -2297,13 +2313,9 @@ public:
     // transformed element does on the web.
     void GenerateOverlayPrimitives(UIElement* el, PrimitiveGenContext& ctx, float parentAbsX, float parentAbsY,
                                    uint32_t ownerTransformIdx);
-    // Emit the hover tooltip's arrow into its dedicated persistent slot. The
-    // arrow has no UIElement; GenerateAllPrimitives calls this between the
-    // lower overlay layers and the HoverTooltip layer so the arrow draws
-    // above dropdowns/modals/drag previews but behind the tooltip body.
-    void EmitTooltipArrowSlot(PrimitiveGenContext& ctx);
     // Drain support: physical-px rect test against the nearest ancestor-owned
-    // persistent clip slot (viewport when none). Used to decide whether an
+    // persistent clip slot (viewport when none); a joined shape tests its
+    // bounds, as the own-rect cull does. Used to decide whether an
     // element the last full DFS skipped has become visible and needs a full
     // regen to re-establish its slots.
     bool ElementRectIntersectsNearestClip(const UIElement* el) const;
@@ -2498,6 +2510,11 @@ public:
     };
     FastHashMap<std::string, PublishedRGTexture, StringHash, std::equal_to<>> m_ExternalRGPublished;
 
+    // A producer may remove its texture before it knows whether it can publish this frame.
+    // Retain one key buffer per map. The registration and frame stamp leave the maps immediately.
+    std::string m_RemovedRGRegistrationName;
+    std::string m_RemovedRGPublicationName;
+
     // Engine texture names requested by primitive generation that did not
     // resolve this frame (drained by the producer via Consume...).
     FastHashSet<std::string, StringHash, std::equal_to<>> m_UnresolvedExternalTextureRequests;
@@ -2543,28 +2560,12 @@ public:
     // including mount targets.
     void InvalidateDockspaceRenderState(UIElement* el);
 
-    // Split dragging state
-    bool m_DraggingSplit = false;
-    std::string m_DragSplitPath;                 // '0'/'1' path from root to this split
-    std::string m_DragSplitId;                   // element id of the splitter (split:<path>)
-    DockspaceElement* m_DragDockspace = nullptr; // not owned
-    // Drag metrics captured on mouse-down to avoid initial jump/collapse
-    bool m_DragIsRow = true;
-    float m_DragStartMouseX = 0.0f;
-    float m_DragStartMouseY = 0.0f;
-    float m_DragStartAPx = 0.0f;
-    float m_DragStartBPx = 0.0f;
-    float m_DragAvailPx = 0.0f; // aStart + bStart (excludes splitter)
-    float m_DragMinAPx = 100.0f;
-    float m_DragMinBPx = 100.0f;
-    float m_DragHandlePx = 0.0f;
-    float m_DragLastRatio = 0.5f;
-
-    // Simple mouse capture (logical capture within UI, not OS-level)
+    // Simple mouse capture (logical capture within UI, not OS-level). The holder
+    // is stored by instance id and resolved through ResolveCaptureHolder so a
+    // detached or destroyed holder is never dereferenced.
     bool m_MouseCaptured = false;
-    UIElement* m_CaptureElement = nullptr; // the element that holds the capture; never null while m_MouseCaptured
     uint64_t m_CaptureInstanceId = 0;
-    std::string m_CaptureId;               // id text of the holder, for GetCaptureId only
+    std::string m_CaptureId; // id text of the holder, for GetCaptureId only
 
     // ScrollView post-layout scroll application:
     // We apply scroll as a translation of the scroll-content subtree instead of
@@ -2647,9 +2648,6 @@ public:
     bool m_TextDebugDisableElementScissor = false;
     bool m_TextDebugDisableClipStack = false;
     int m_TextDebugExpandScissorPx = 0;
-
-    // Layout diagnostics (controlled by hotkey)
-    int m_LayoutDiagFrames = 0; // when >0, print tree/grid widths for N frames
 
     // Stylesheet / dynamic pseudo-state analysis (computed during layout/style builds).
     struct DynamicStyleAnalysis
@@ -2895,15 +2893,9 @@ public:
   private:
     SheetSetInterner m_SheetSetInterner;
 
-    // Event-driven UI rewrite, Stage 1 (additive, currently unused at
-    // runtime): persistent CPU mirrors of the GPU SSBOs, paired with
-    // their slot allocators. Stage 2 starts wiring PrimitiveGen output
-    // into m_PersistentPrimitives via m_PrimitiveAllocator; Stage 3
-    // mirrors clips; Stage 4 introduces m_DrawOrder + its allocator
-    // and switches the render pipeline to read through these fields.
-    //
-    // An element's RenderCache slot fields index these buffers; ~UIElement returns its slots
-    // through UIManagerFreeRenderSlots.
+    // Persistent CPU mirrors of the GPU SSBOs. Primitives, clips, and transforms occupy
+    // allocator-managed slots referenced by RenderCache. ~UIElement returns slots via
+    // UIManagerFreeRenderSlots. m_DrawOrder stores primitive slot indices in DFS pre-order.
     std::vector<UI::UIPrimitive> m_PersistentPrimitives;
     UI::SlotAllocator            m_PrimitiveAllocator;
     std::vector<UI::UIClipRect>  m_PersistentClipRects;
@@ -2917,7 +2909,6 @@ public:
     // ignored and logged, so the log says it once per manager.
     bool m_LoggedTransformChainDepth = false;
     std::vector<uint32_t>        m_DrawOrder;
-    UI::SlotAllocator            m_DrawOrderAllocator;
 
     // PrimitiveGen frame counter, paired with RenderCache::LastPrimitiveGenFrame for re-entrancy
     // detection. Bumped at the top of every GenerateAllPrimitives; skips 0 on wrap, so a new
@@ -2933,33 +2924,25 @@ public:
     // on the UI thread only; the atomic type orders nothing.
     std::atomic<bool> m_PrimitivesNeedRegen{true};
 
-    // Dedicated slot range for the tooltip overlay arrow primitives.
-    // The arrow is emitted by m_TooltipOverlay (not a UIElement), so it
-    // cannot route through the per-element slot path. Allocated lazily
-    // on first emission and moved when the arrow needs more primitives
-    // than its capacity. SlotAllocator::kInvalidSlot when not yet allocated.
-    uint32_t m_TooltipArrowSlot = 0xFFFFFFFFu;
-    uint16_t m_TooltipArrowSlotCap = 0;
-    // The arrow primitives in this frame's draw order; 0 while it is hidden.
-    uint16_t m_TooltipArrowCount = 0;
-
     // Clip slot of the anonymous viewport clip that deferred overlays (tooltips, dropdowns,
     // modals) render under: allocated lazily, kept for the manager's lifetime. Per-element clips
     // are owned by the element via RenderCache::ClipSlotIndex.
     uint32_t m_ViewportClipSlot = 0xFFFFFFFFu;
 
-    // Stage 5 Block D: :focus-within chain. Set of (focused element +
-    // every ancestor up to the root). Recomputed by RebuildFocusWithinChain()
+    // Stage 5 Block D: :focus-within chain. The focused element, then
+    // every ancestor up to the root. A path, so each element occurs once and
+    // a linear find is short; the vector keeps its capacity across rebuilds,
+    // so a steady frame asks for no memory. Recomputed by RebuildFocusWithinChain()
     // when focus changes; consulted by ResolveCascadeForElement to populate
     // ElementState::FocusWithin.
     //
     // The chain holds raw UIElement pointers. Entries are removed via
     // OnFocusChainElementDestroyed when an element in the chain is
     // destroyed; otherwise a destroyed element would leave a dangling
-    // pointer in the set. The set is also rebuilt from scratch on every
+    // pointer in the chain. The chain is also rebuilt from scratch on every
     // focus change so transient leaks (an element destroyed without
     // explicit focus removal) self-heal at the next focus event.
-    std::unordered_set<UIElement*> m_FocusWithinChain;
+    std::vector<UIElement*> m_FocusWithinChain;
 
   public:
     // Enqueue an element for the render-side drain (DrainPrimitiveDataDirty), which re-emits its
@@ -2988,12 +2971,8 @@ public:
     // demands: StyleDirty|VisualDirty always, plus LayoutDirty when
     // info.AffectsLayout, and fans the mark out to the element's subtree when
     // info.MayAffectDescendants and to its siblings when info.MayAffectSiblings.
-    // Replaces the hand-rolled per-site bit choices that had drifted — the
-    // :focus-within rebuild raised StyleDirty only and never consulted the
-    // analysis, so a layout-affecting or descendant/sibling :focus-within rule
-    // could paint at stale geometry or miss re-cascade entirely. narrowBits
-    // gates the per-element mark when the rule cache drives the cascade (an
-    // element no matching rule references for these pseudos is a safe skip).
+    // narrowBits gates the per-element mark: an element with no cached rule that
+    // names these pseudos is a safe skip.
     void MarkPseudoStateScope(UIElement* el,
                               const DynamicStyleAnalysis::PseudoInfo& info,
                               std::uint16_t narrowBits);
@@ -3029,14 +3008,6 @@ public:
     // Update.
     bool m_ForceFullRebuildNextFrame = false;
 
-    // Tactical gate (path B): bumped on AddStylesheet / RemoveStylesheet /
-    // m_GlobalStylesheets change / asset-reload. Compared against
-    // m_StylesheetGenAtLastClear to decide whether the per-frame
-    // interner-clear + PSSID-zero + pre-cascade re-intern triple needs
-    // to run this frame.
-    uint64_t m_StylesheetGen = 1;
-    uint64_t m_StylesheetGenAtLastClear = 0;
-
   public:
     // Trigger a full rebuild on the next Update. Called from SetRoot etc.
     // once the primary flip lands; currently a no-op hint (full rebuild
@@ -3044,28 +3015,7 @@ public:
     void RequestFullRebuild() { m_ForceFullRebuildNextFrame = true; }
   private:
 
-    // Master toggle for the subtree-skip fast path (Slice 2). Reads env
-    // GE_UI_SUBTREE_SKIP once in the ctor ("0"/"false"/"off" disable).
-    // Default ON once step 2 has been validated; can be flipped off at
-    // runtime via SetSubtreeSkipEnabled for A/B comparisons.
-  public:
-    void SetSubtreeSkipEnabled(bool v) { m_SubtreeSkipEnabled = v; }
-    bool IsSubtreeSkipEnabled() const { return m_SubtreeSkipEnabled; }
-  private:
-    bool m_SubtreeSkipEnabled = true;
-  public:
-    // IndicesAndClips-rebuild skip. When structure is stable and layout wasn't
-    // solved, the derived maps and clip caches from the previous frame are
-    // still valid — rebuilding them is pure waste. Env: GE_UI_INDICES_CLIPS_SKIP=0
-    // disables (forces the rebuild every frame, matches pre-fix behaviour).
-    void SetIndicesAndClipsSkipEnabled(bool v) { m_IndicesAndClipsSkipEnabled = v; }
-    bool IsIndicesAndClipsSkipEnabled() const { return m_IndicesAndClipsSkipEnabled; }
-  private:
-    // Master skip knob (env: GE_UI_INDICES_CLIPS_SKIP=0 disables). Reused
-    // post-Stage-7-step-7 as a global gate for the FocusOrder rebuild skip
-    // — the original index-map/clip skip it was named for is gone.
-    bool m_IndicesAndClipsSkipEnabled = true;
-    // Same one-shot prime flag for m_FocusOrder — required because the
+    // One-shot prime flag for m_FocusOrder — required because the
     // vector is empty on the first frame even though structure-change
     // counter might be 0 (nothing dirtied yet).
     bool m_FocusOrderPrimed = false;
@@ -3095,11 +3045,6 @@ public:
     void MarkTextUsingInstalledFonts();
     // True when an installed key comes before every other loaded key of the style's font stack.
     bool FontStackReachesInstalledKey(const VisualStyle& visual) const;
-
-    // Internal helper: run scheduler/dispatcher, rebuild Yoga layout, handle
-    // input + events, and generate per-frame geometry into the CPU caches.
-    // Returns true when geometry is valid for rendering this frame.
-    bool BuildLayoutAndGeometry(bool interactive);
 };
 
 #if defined(GE_HAVE_YOGA) && GE_HAVE_YOGA
@@ -3177,7 +3122,7 @@ struct RetainedYogaNode
     // display:none early-return branch — without firing ChildrenDirty
     // on any element. Tracking the flag here lets BuildYogaRecursive
     // bump the structure counter on the transition frame, which is
-    // how the IndicesAndClips-skip gate learns the node list changed.
+    // how the focus-order skip gate learns the node list changed.
     bool PrevDisplayModeNone = false;
 
     // Persistent sheet-set ID (SheetSetInterner). Populated by

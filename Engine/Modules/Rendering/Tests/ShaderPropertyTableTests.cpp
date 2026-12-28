@@ -6,7 +6,8 @@
 
 #include <gtest/gtest.h>
 
-#include "Rendering/Core/HotReloadIntegration.h"
+#include "Rendering/Materials/Shader/ShaderCompileService.h"
+#include "Rendering/Materials/LegacyMaterialLanes.h"
 #include "Rendering/Materials/MaterialParamsLayout.h"
 #include "Rendering/Materials/Shader/ShaderPropertyTable.h"
 #include "Rendering/Materials/Shader/ShaderPropertyTableCache.h"
@@ -34,9 +35,9 @@ ShaderPropertySource Adapter(const std::string& text)
     return ShaderPropertySource{text, "adapter_forward.glsl", ShaderPropertyOrigin::Adapter};
 }
 
-ShaderPropertySource Modifier(const std::string& text)
+ShaderPropertySource Modifier(const std::string& text, const char* file = "modifier.glsl")
 {
-    return ShaderPropertySource{text, "modifier.glsl", ShaderPropertyOrigin::VertexModifier};
+    return ShaderPropertySource{text, file, ShaderPropertyOrigin::VertexModifier};
 }
 
 std::string Errors(const ShaderPropertyTable& t)
@@ -463,13 +464,146 @@ TEST(ShaderPropertyUnion, AdapterOnlyDeclarationsMakeALegacyTable)
 TEST(ShaderPropertyUnion, VertexModifierDeclarationsFollowTheSurface)
 {
     const auto t = BuildShaderPropertyTable({Adapter(kAdapterDecls),
-                                             Surface("// @property float a\n"),
-                                             Modifier("// @property vec4 wind default=0,0,0,0\n// @property float a\n")});
+                                             Surface("// @property float a \"Surface A\" default=0.75\n"),
+                                             Modifier("// @property vec4 wind default=0,0,0,0\n"
+                                                      "// @property float a \"Modifier A\" default=0.25\n")});
     ASSERT_FALSE(t.Rejected()) << Errors(t);
     EXPECT_EQ(Prop(t, "a").Lane, 0u);
+    EXPECT_EQ(Prop(t, "a").Origin, ShaderPropertyOrigin::Surface);
+    EXPECT_EQ(Prop(t, "a").DisplayName, "Surface A");
+    EXPECT_FLOAT_EQ(Prop(t, "a").Default[0], 0.75f);
     EXPECT_EQ(Prop(t, "wind").Lane, 1u);
     EXPECT_EQ(Prop(t, "wind").Origin, ShaderPropertyOrigin::VertexModifier);
     EXPECT_EQ(t.Properties.size(), 6u) << "a re-declared name merges into one slot";
+}
+
+TEST(ShaderPropertyUnion, SurfaceDeclarationWinsOverEarlierVertexModifierDeclaration)
+{
+    const ShaderPropertyTable table = BuildShaderPropertyTable(
+        {Adapter(kAdapterDecls),
+         Modifier("// @property float sharedParam \"Modifier Param\" default=0.25\n"),
+         Surface("// @property float sharedParam \"Surface Param\" default=0.75\n")});
+    ASSERT_FALSE(table.Rejected()) << Errors(table);
+    EXPECT_TRUE(table.HasSurfaceDeclarations);
+    EXPECT_EQ(Prop(table, "sharedParam").Origin, ShaderPropertyOrigin::Surface);
+    EXPECT_EQ(Prop(table, "sharedParam").DisplayName, "Surface Param");
+    EXPECT_FLOAT_EQ(Prop(table, "sharedParam").Default[0], 0.75f);
+}
+
+TEST(ShaderPropertyUnion, VertexModifierOnlyDeclarationsPreserveLegacySurfaceLanes)
+{
+    const ShaderPropertyTable table = BuildShaderPropertyTable(
+        {Adapter(kAdapterDecls),
+         Surface("SurfaceOutput EvaluateSurface(SurfaceInput s) { return DefaultSurfaceOutput(); }\n"),
+         Modifier("// @property bool enabled default=false\n"
+                  "// @property float amount default=0\n"
+                  "// @property vec3 direction default=1,0,0\n")});
+    ASSERT_FALSE(table.Rejected()) << Errors(table);
+    EXPECT_FALSE(table.HasSurfaceDeclarations);
+    EXPECT_FALSE(Prop(table, "alphaCutoff").HasLane);
+    EXPECT_FALSE(Prop(table, "specularIor").HasLane);
+    EXPECT_FALSE(Prop(table, "transmissionColor").HasLane);
+    EXPECT_FALSE(Prop(table, "transmissionWeight").HasLane);
+
+    EXPECT_TRUE(Prop(table, "enabled").HasLane);
+    EXPECT_EQ(Prop(table, "enabled").Lane, kGenericLaneFirst);
+    EXPECT_EQ(Prop(table, "enabled").Component, 0u);
+    EXPECT_TRUE(Prop(table, "amount").HasLane);
+    EXPECT_EQ(Prop(table, "amount").Lane, kGenericLaneFirst);
+    EXPECT_EQ(Prop(table, "amount").Component, 1u);
+    EXPECT_TRUE(Prop(table, "direction").HasLane);
+    EXPECT_EQ(Prop(table, "direction").Lane, kGenericLaneFirst + 1u);
+    EXPECT_EQ(Prop(table, "direction").Component, 0u);
+    EXPECT_EQ(table.LanesUsed, kGenericLaneFirst + 2u);
+}
+
+TEST(ShaderPropertyUnion, VertexModifierMatchingLegacyNameSharesItsLegacyLane)
+{
+    const ShaderPropertyTable table = BuildShaderPropertyTable(
+        {Adapter(kAdapterDecls),
+         Surface(""),
+         Modifier("// @property vec4 baseColor default=1,1,1,1\n"
+                  "// @property float alphaCutoff default=0.3\n"
+                  "// @property float amount default=0\n")});
+    ASSERT_FALSE(table.Rejected()) << Errors(table);
+    EXPECT_FALSE(table.HasSurfaceDeclarations);
+
+    EXPECT_TRUE(Prop(table, "baseColor").HasLane);
+    EXPECT_EQ(Prop(table, "baseColor").Lane, 0u);
+    EXPECT_EQ(Prop(table, "baseColor").Component, 0u);
+    EXPECT_EQ(Prop(table, "baseColor").ByteSize, 16u);
+
+    EXPECT_TRUE(Prop(table, "alphaCutoff").HasLane);
+    EXPECT_EQ(Prop(table, "alphaCutoff").Lane, 4u);
+    EXPECT_EQ(Prop(table, "alphaCutoff").Component, 1u);
+    EXPECT_FLOAT_EQ(Prop(table, "alphaCutoff").Default[0], 0.3f);
+
+    EXPECT_TRUE(Prop(table, "amount").HasLane);
+    EXPECT_EQ(Prop(table, "amount").Lane, kGenericLaneFirst);
+    EXPECT_EQ(Prop(table, "amount").Component, 0u);
+}
+
+TEST(ShaderPropertyUnion, VertexModifierMismatchedLegacyNameIsRejected)
+{
+    const ShaderPropertyTable narrowColor = BuildShaderPropertyTable(
+        {Surface(""), Modifier("// @property color baseColor default=1,1,1\n", "mod_color.glsl")});
+    ASSERT_TRUE(narrowColor.Rejected());
+    EXPECT_EQ(narrowColor.Errors[0].File, "mod_color.glsl");
+    EXPECT_NE(narrowColor.Errors[0].Message.find("baseColor"), std::string::npos);
+    EXPECT_NE(narrowColor.Errors[0].Message.find("4"), std::string::npos);
+
+    const ShaderPropertyTable intLane = BuildShaderPropertyTable(
+        {Surface(""), Modifier("// @property int metallic default=0\n", "mod_int.glsl")});
+    ASSERT_TRUE(intLane.Rejected());
+    EXPECT_NE(intLane.Errors[0].Message.find("metallic"), std::string::npos);
+
+    const ShaderPropertyTable boolLane = BuildShaderPropertyTable(
+        {Surface(""), Modifier("// @property bool metallic default=false\n", "mod_bool.glsl")});
+    ASSERT_TRUE(boolLane.Rejected());
+    EXPECT_NE(boolLane.Errors[0].Message.find("metallic"), std::string::npos);
+}
+
+TEST(ShaderPropertyUnion, VertexModifierOverflowAfterLegacyLanesReportsAvailableBudget)
+{
+    constexpr uint32_t kModifierLaneBudget = kMaterialParamLaneCount - kGenericLaneFirst;
+    std::string source;
+    for (uint32_t laneIndex = 0; laneIndex < kModifierLaneBudget; ++laneIndex)
+        source += "// @property vec4 v" + std::to_string(laneIndex) + "\n";
+    ASSERT_FALSE(BuildShaderPropertyTable({Surface(""), Modifier(source)}).Rejected())
+        << "all generic lanes fit a modifier";
+
+    source += "// @property float overflowScalar\n";
+    const ShaderPropertyTable overflow = BuildShaderPropertyTable({Surface(""), Modifier(source, "mod_big.glsl")});
+    ASSERT_TRUE(overflow.Rejected());
+    EXPECT_EQ(overflow.Errors[0].File, "mod_big.glsl");
+    EXPECT_NE(overflow.Errors[0].Message.find("overflowScalar"), std::string::npos);
+    EXPECT_NE(overflow.Errors[0].Message.find(std::to_string(kModifierLaneBudget * 4u)), std::string::npos);
+    EXPECT_NE(overflow.Errors[0].Message.find(std::to_string(kGenericLaneFirst)), std::string::npos);
+
+    std::string fragmentedSource = "// @property float leadScalar\n";
+    for (uint32_t laneIndex = 0; laneIndex < kModifierLaneBudget; ++laneIndex)
+        fragmentedSource += "// @property vec3 dir" + std::to_string(laneIndex) + "\n";
+    const ShaderPropertyTable fragmented =
+        BuildShaderPropertyTable({Surface(""), Modifier(fragmentedSource, "mod_frag.glsl")});
+    ASSERT_TRUE(fragmented.Rejected());
+    EXPECT_NE(fragmented.Errors[0].Message.find("floats free"), std::string::npos);
+    EXPECT_NE(fragmented.Errors[0].Message.find("vec3"), std::string::npos);
+}
+
+TEST(ShaderPropertyUnion, MultipleVertexModifiersPackAfterLegacyLanesWithoutCollision)
+{
+    const ShaderPropertyTable table = BuildShaderPropertyTable(
+        {Surface(""),
+         Modifier("// @property vec2 swayA default=0,0\n", "mod_a.glsl"),
+         Modifier("// @property vec2 swayB default=1,1\n// @property vec3 axis default=0,1,0\n", "mod_b.glsl")});
+    ASSERT_FALSE(table.Rejected()) << Errors(table);
+    EXPECT_FALSE(table.HasSurfaceDeclarations);
+    EXPECT_EQ(Prop(table, "swayA").Lane, kGenericLaneFirst);
+    EXPECT_EQ(Prop(table, "swayA").Component, 0u);
+    EXPECT_EQ(Prop(table, "swayB").Lane, kGenericLaneFirst);
+    EXPECT_EQ(Prop(table, "swayB").Component, 2u);
+    EXPECT_EQ(Prop(table, "axis").Lane, kGenericLaneFirst + 1u);
+    EXPECT_EQ(Prop(table, "axis").Component, 0u);
 }
 
 TEST(ShaderPropertyUnion, SameNameDifferentTypeIsAnErrorAtTheSecondDeclaration)
@@ -545,6 +679,10 @@ TEST(ShaderDeformationEnvelope, ScaledByReachesLaneNamesOnlyOnAnUndeclaredSurfac
     const ShaderPropertyTable declared = BuildShaderPropertyTable(
         {Surface("// @property float roughness default=0.5\n"), Modifier(modifier)});
     EXPECT_FALSE(declared.DeformationEnvelope.Usable());
+
+    const ShaderPropertyTable modifierWithDecls = BuildShaderPropertyTable(
+        {Surface(""), Modifier(std::string("// @property bool enabled default=false\n") + modifier)});
+    EXPECT_TRUE(modifierWithDecls.DeformationEnvelope.Usable()) << modifierWithDecls.DeformationEnvelope.Refusal;
 }
 
 // scaledBy names an ASCII identifier: a letter or '_' first, then letters, digits and '_'.

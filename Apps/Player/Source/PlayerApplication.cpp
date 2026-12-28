@@ -1,4 +1,5 @@
 #include "PlayerApplication.h"
+#include "PlayerPerfReport.h"
 
 #include "Assets/AssetManager.h"
 #include "Assets/MeshLODGenerator.h"
@@ -12,6 +13,7 @@
 #include "Core/ApplicationPaths.h"
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
+#include "ECSModules/Rendering/ClipStore.h"
 #include "ECSModules/Rendering/RenderingLoop.h"
 #include "Engine/Build/PackagedGameLayout.h"
 #include "Engine/GameUI/GameplayUI.h"
@@ -21,7 +23,6 @@
 #include "Engine/Loading/SceneLoader.h"
 #include "Engine/Rendering/SceneResolveService.h"
 #include "UI/UITextureSpace.h"
-#include "Engine/Rendering/AnimatorScenePlayback.h"
 #include "Engine/Rendering/FrameOrchestrator.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Engine/Rendering/RenderDeviceContext.h"
@@ -36,7 +37,6 @@
 #include "NativeScripting/UserSystemRegistry.h"   // Start/Tick/StopUserSystems
 #include "Platform/Capabilities.h"
 #include "Platform/Window.h"
-#include "Rendering/Common/Utils.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/DeviceFormatting.h"
 #include "Rendering/Core/GPUDrawStreamBuilder.h"
@@ -51,14 +51,17 @@
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #if GE_PLAYER_MOVIE_RECORDER
+#include "PlayerRunOptions.h"
 #include "Video/AsyncVideoRecorder.h"
 #endif
 
 #include <cstdlib>
 #include <algorithm>
 #include <array>
+#include <format>
 #include <memory>
 #include <span>
+#include <system_error>
 #include <utility>
 
 namespace GameEngine {
@@ -67,8 +70,16 @@ namespace
 {
 // The most failed spline recipes the startup line names, each with its reason.
 constexpr size_t kStartupFailuresLogged = 16;
+
 // The exit code when the startup scene does not load: the code of a failed Initialize.
 constexpr int kStartupFailedExitCode = -1;
+
+// The value of `type` in a map of the asset statistics, 0 when the type has no asset.
+uint64 ValueOfType(const HashMap<AssetType, uint64>& values, AssetType type)
+{
+    const auto it = values.find(type);
+    return it == values.end() ? 0 : it->second;
+}
 
 #if GE_PLAYER_MOVIE_RECORDER
 constexpr size_t kMaxPendingMovieReadbacks = 4;
@@ -76,52 +87,33 @@ constexpr uint32_t kMovieStartupWarmupFrames = 4;
 // ~20s of 48 kHz stereo float audio: enough to ride out an encoder stall without
 // unbounded growth. Past this the oldest buffered audio is dropped.
 constexpr size_t kMaxPendingMovieAudioBytes = 8 * 1024 * 1024;
+
+// Translates the writer's API-level hardware-encoder option into the Player's CLI flag for Player logs.
+std::string FormatPlayerMovieError(std::string rawError)
+{
+    if (rawError.find(Video::kRequireHardwareAccelerationOptionName) != std::string::npos)
+        rawError += " (remove --require-hardware-encoder to use the software encoder)";
+    return rawError;
+}
+
+std::string UnsupportedMovieCodecReason(Video::VideoCodec codec)
+{
+    return std::format("This build cannot encode {}. Choose another codec in the Movie Recorder settings.",
+                       Video::ToString(codec));
+}
 #endif
 
-// Engine-shader path resolution for the Player's own copy of Rendering::Utils.
-//
-// On Windows/Linux the Player links GameEngineRendering directly (see
-// CMakeLists), so the Rendering::Utils shader-resolution globals exist in a
-// second copy inside the Player executable, distinct from the one Engine::
-// Initialize configures inside Engine. Passes compiled into that copy (e.g.
-// SRGBEncodePass, scheduled by the movie capture) would read
-// an unconfigured resolver and throw "no shader path resolver configured". We
-// install the same hooks here so the Player's copy is configured too. (On macOS
-// the Player links only Engine, so there is a single copy and this is a benign
-// no-op.)
-//
-// This copy serves only the passes compiled into Player.exe, which ask for bare
-// engine shader names. It prefers the 'editor' mount and otherwise falls back to
-// the ordinary project-first resolve, so it does not carry Engine.cpp's stricter
-// engine-shader policy (no project fallback once an editor mount exists) nor its
-// authored-source-prefix handling. Custom rendergraph nodes live in Engine and
-// resolve through Engine.dll's copy, which does.
-std::filesystem::path PlayerResolveEngineShaderPath(const std::filesystem::path& relativePath)
-{
-    return EngineCore::GetInstance().GetAssetManager().ResolveAssetPathPreferringSource(
-        relativePath, kAssetSourceAliasEditor, AssetPathKind::AnyEntry);
-}
-
-std::vector<uint8_t> PlayerShaderBytecodeLoader(const char* name)
-{
-    if (!name || !name[0])
-        return {};
-    const auto resolved = PlayerResolveEngineShaderPath(name);
-    if (resolved.empty())
-        return {};
-    return Rendering::Utils::ReadFile(resolved.string());
-}
-
 // The fix for a render pipeline the Player could not resolve at startup, per
-// failure; `configured` says whether game.config named the pipeline.
+// failure; `configured` says whether the game's configuration named the pipeline.
 const char* RenderPipelineFix(Engine::Renderer::PipelineResolveFailure failure, bool configured)
 {
     using Engine::Renderer::PipelineResolveFailure;
     switch (failure)
     {
     case PipelineResolveFailure::NotInMount:
-        return configured ? "Correct the \"renderPipeline\" key in game.config, or add the file to the "
-                            "project's Assets."
+        return configured ? "Correct the \"renderPipeline\" key in game.config (in a run with --asset-root and no "
+                            "game.config: Project Settings > Rendering > Active Pipeline in the editor), or add the "
+                            "file to the project's Assets."
                           : "game.config has no \"renderPipeline\" key, so the Player looked for the engine's "
                             "default pipeline: add the key naming the project's .rendergraph.";
     case PipelineResolveFailure::LoadFailed:
@@ -145,9 +137,16 @@ PlayerApplication::PlayerApplication(const ApplicationConfig& config, const Game
                                      bool allowRuntimeHdrToggle,
                                      std::filesystem::path screenshotPath,
                                      std::filesystem::path textureListPath,
-                                     bool startUnfocused)
+                                     bool startUnfocused,
+                                     std::optional<Platform::WindowGeometry> window,
+                                     PlayerPerfReport* perfReport
+#if GE_PLAYER_MOVIE_RECORDER
+                                     , std::filesystem::path movieErrorPath
+#endif
+                                     )
     : Application(config)
     , m_GameConfig(gameConfig)
+    , m_PerfReport(perfReport)
     , m_TickManagedSystems(tickManagedSystems)
     , m_RuntimeHdrRequestedMode(gameConfig.hdrMode != Rendering::HdrOutputMode::Off
                                     ? gameConfig.hdrMode
@@ -156,9 +155,12 @@ PlayerApplication::PlayerApplication(const ApplicationConfig& config, const Game
     , m_AllowRuntimeHdrToggle(allowRuntimeHdrToggle)
     , m_QuitAfterFrames(quitAfterFrames)
     , m_StartUnfocused(startUnfocused)
+    , m_WindowGeometry(std::move(window))
 #if GE_PLAYER_MOVIE_RECORDER
     , m_MovieOptions(std::move(movieOptions))
+    , m_MovieErrorPath(std::move(movieErrorPath))
     , m_MovieFrameLimit(quitAfterFrames)
+    , m_MovieFrames(quitAfterFrames, kMaxPendingMovieReadbacks)
 #endif
     , m_ScreenshotPath(std::move(screenshotPath))
     , m_TextureList(std::move(textureListPath))
@@ -213,10 +215,9 @@ bool PlayerApplication::Initialize()
             m_MovieOptions->codec = Video::GuessCodecForMoviePath(m_MovieOptions->path);
         if (!Video::VideoWriter::IsCodecSupported(m_MovieOptions->codec))
         {
-            Logger::Log::Error(
-                "Player: Cannot record '{}': codec {} is not supported by this platform/build. "
-                "This build has no video encoder, so --write-movie cannot produce a file",
-                m_MovieOptions->path, Video::ToString(m_MovieOptions->codec));
+            const std::string reason = UnsupportedMovieCodecReason(m_MovieOptions->codec);
+            Logger::Log::Error("Player: Cannot record '{}': {}", m_MovieOptions->path, reason);
+            RecordMovieFailure(reason);
             m_MovieOptions.reset();
             return false;
         }
@@ -228,11 +229,12 @@ bool PlayerApplication::Initialize()
         ClearPendingMovieAudio();
         {
             std::lock_guard<std::mutex> lock(m_MovieRecorderMutex);
-            m_MovieRecorder = std::make_shared<Video::AsyncVideoRecorder>();
+            m_MovieRecorder = std::make_shared<Video::AsyncVideoRecorder>(EngineCore::GetInstance().GetVideoEncodeChannel());
             std::string error;
             if (!m_MovieRecorder->Start(*m_MovieOptions, {}, &error))
             {
                 Logger::Log::Error("Player: Failed to start movie recorder '{}': {}", m_MovieOptions->path, error);
+                RecordMovieFailure(error.empty() ? "Failed to start movie recorder." : error);
                 m_MovieOptions.reset();
                 return false;
             }
@@ -413,13 +415,6 @@ bool PlayerApplication::Initialize()
     // The project's render layer names, before any game system starts and asks for a layer by name.
     Rendering::SetRenderLayerNames(m_GameConfig.renderLayerNames);
 
-    // Configure the Player's copy of the Rendering::Utils shader hooks (see
-    // PlayerResolveEngineShaderPath above). Must run after the 'editor' asset
-    // source is mounted so resolution can find staged engine shaders, and before
-    // any pass that loads engine shaders is scheduled.
-    Rendering::Utils::SetShaderPathResolver(&PlayerResolveEngineShaderPath);
-    Rendering::Utils::SetShaderFileLoader(&PlayerShaderBytecodeLoader);
-
     if (!m_Host->InitRendering())
         return false;
 
@@ -480,8 +475,12 @@ bool PlayerApplication::Initialize()
     if (const Engine::Renderer::PipelineResolveFailure failure = m_Host->LoadRenderPipeline();
         failure != Engine::Renderer::PipelineResolveFailure::None)
     {
-        Logger::Log::Error("Player: cannot start. {}",
-                           RenderPipelineFix(failure, !m_GameConfig.renderPipeline.empty()));
+        const char* fix = RenderPipelineFix(failure, !m_GameConfig.renderPipeline.empty());
+        Logger::Log::Error("Player: cannot start. {}", fix);
+#if GE_PLAYER_MOVIE_RECORDER
+        if (m_MovieOptions)
+            RecordMovieFailure(std::string("Could not load render pipeline. ") + fix);
+#endif
         return false;
     }
 
@@ -492,7 +491,8 @@ bool PlayerApplication::Initialize()
         LoadStartupScene();
     else
     {
-        Logger::Log::Warning("Player: No startup scene specified in game config");
+        Logger::Log::Warning("Player: this run has no startup scene. Name one with --scene, with \"startupScene\" in "
+                             "game.config, or in the Global scene list of the project's Build settings");
         if (auto* world = EngineCore::GetInstance().GetPrimaryWorld())
             GameEngine::NativeScripting::StartUserSystems(*world);
     }
@@ -523,6 +523,12 @@ RuntimeHostDesc PlayerApplication::MakeRuntimeHostDesc() const
     desc.WindowWidth = appConfig.WindowWidth;
     desc.WindowHeight = appConfig.WindowHeight;
     desc.FocusOnShow = !m_StartUnfocused;
+    if (m_WindowGeometry && m_WindowGeometry->HasPosition)
+    {
+        desc.HasWindowPosition = true;
+        desc.WindowX = m_WindowGeometry->Rect.X;
+        desc.WindowY = m_WindowGeometry->Rect.Y;
+    }
     desc.VSync = m_GameConfig.vsync;
     desc.HdrEnabled = m_GameConfig.hdrEnabled;
     desc.HdrMode = m_GameConfig.hdrMode;
@@ -531,6 +537,7 @@ RuntimeHostDesc PlayerApplication::MakeRuntimeHostDesc() const
     desc.HdrMetadata = m_GameConfig.hdrStaticMetadata;
     desc.LodSelection = m_GameConfig.lodSelection;
     desc.RenderQuality = m_GameConfig.renderQuality;
+    desc.DirectionalShadows = m_GameConfig.directionalShadows;
     desc.RenderPipeline = m_GameConfig.renderPipeline;
     desc.UIScale = m_GameConfig.uiScale;
     return desc;
@@ -640,7 +647,10 @@ bool PlayerApplication::ApplyRuntimeHdrOutput(Rendering::HdrOutputMode mode)
 
 void PlayerApplication::FinishStartupResolve(ECS::World& world, float64 deltaTime)
 {
-    if (m_StartupScene.Update(m_StartupSceneRevealed, SplineRecipes::IsSceneSettled(world), deltaTime))
+    // The game can load another scene before the start has ended. The start then waits for that load too, and a failure
+    // of that load ends the wait: the game started that load, so the game answers its failure.
+    const bool sceneLoadsEnded = m_StartupLoadEnded && !EngineCore::GetInstance().GetSceneLoader().IsReplacingScene();
+    if (m_StartupScene.Update(sceneLoadsEnded, SplineRecipes::IsSceneSettled(world), deltaTime))
         LogStartupSceneReady(world);
 }
 
@@ -652,6 +662,7 @@ void PlayerApplication::LoadStartupScene()
         [this](SceneLoadInstantiated& instantiated) { OnStartupSceneInstantiated(instantiated); }));
     m_StartupLoadSubscriptions.push_back(load.Revealed() += [this] { OnStartupSceneRevealed(); });
     m_StartupLoadSubscriptions.push_back(load.Failed() += [this](std::string_view) { OnStartupSceneFailed(); });
+    m_StartupLoadSubscriptions.push_back(load.Cancelled() += [this] { m_StartupLoadEnded = true; });
 }
 
 void PlayerApplication::OnStartupSceneInstantiated(SceneLoadInstantiated& instantiated)
@@ -663,7 +674,7 @@ void PlayerApplication::OnStartupSceneInstantiated(SceneLoadInstantiated& instan
 
 void PlayerApplication::OnStartupSceneRevealed()
 {
-    m_StartupSceneRevealed = true;
+    m_StartupLoadEnded = true;
     if (auto* loop = EngineCore::GetInstance().GetRenderingLoop())
     {
         const Engine::Renderer::SceneResolveCounts counts = loop->GetSceneResolveService().Counts();
@@ -673,16 +684,19 @@ void PlayerApplication::OnStartupSceneRevealed()
                           counts.RegisteredMaterials, counts.MissedMaterials);
     }
     LogProgramIndexCounts();
-    // The skeleton binder bound the scene's skinned entities before the reveal, so the
-    // autoplay starts find their skeletons.
-    if (auto* world = EngineCore::GetInstance().GetPrimaryWorld())
-        Engine::Renderer::BootstrapSceneAnimators(*world);
 }
 
 void PlayerApplication::OnStartupSceneFailed()
 {
     // The loader logged the reason.
     Logger::Log::Error("Player: cannot start: the startup scene '{}' did not load", m_GameConfig.startupScene);
+#if GE_PLAYER_MOVIE_RECORDER
+    if (m_MovieOptions)
+    {
+        RecordMovieFailure("The startup scene '" + m_GameConfig.startupScene + "' did not load.");
+        m_MovieOptions.reset();
+    }
+#endif
     RequestGameExit(kStartupFailedExitCode);
 }
 
@@ -700,6 +714,42 @@ void PlayerApplication::LogStartupSceneReady(ECS::World& world)
                              SplineRecipes::ReasonOf(world, failure.Recipe));
     }
     LogBufferResidency("startup scene ready");
+    LogAssetMemory("startup scene ready");
+}
+
+void PlayerApplication::LogAssetMemoryWhenSceneLoadsEnd()
+{
+    if (m_StartupScene.IsPending())
+        return;
+    const bool loading = EngineCore::GetInstance().GetSceneLoader().IsLoading();
+    if (m_SceneLoadRunning && !loading)
+        LogAssetMemory("scene loads ended");
+    m_SceneLoadRunning = loading;
+}
+
+void PlayerApplication::LogAssetMemory(std::string_view moment)
+{
+    const AssetManager::MemoryStats stats = EngineCore::GetInstance().GetAssetManager().RecalculateMemoryStats();
+    const Engine::Renderer::ClipStore::MemoryUsage clips = Engine::Renderer::ClipStore::Instance().GetMemoryUsage();
+    uint64 poolBytesUsed = 0;
+    uint64 poolBytesAllocated = 0;
+    auto* renderContext = m_Host->GetRenderDeviceContext();
+    if (auto* renderServices = renderContext ? renderContext->GetRenderServices() : nullptr)
+    {
+        for (const auto& pool : renderServices->GetMeshGPURegistry().GetPoolStats())
+        {
+            poolBytesUsed += pool.Allocator.UsedUnits;
+            poolBytesAllocated += pool.Allocator.CapacityUnits;
+        }
+    }
+    Logger::Log::Info("Player: asset memory at {}: {} model(s) {}, {} texture(s) {}, {} clip(s) in the clip store {}, "
+                      "{} material(s); mesh pools {} in use of {}",
+                      moment, ValueOfType(stats.CountByType, AssetType::Model),
+                      FormatMebibytes(ValueOfType(stats.MemoryByType, AssetType::Model)),
+                      ValueOfType(stats.CountByType, AssetType::Texture),
+                      FormatMebibytes(ValueOfType(stats.MemoryByType, AssetType::Texture)), clips.ClipCount,
+                      FormatMebibytes(clips.Bytes), ValueOfType(stats.CountByType, AssetType::Material),
+                      FormatMebibytes(poolBytesUsed), FormatMebibytes(poolBytesAllocated));
 }
 
 void PlayerApplication::LogProgramIndexCounts()
@@ -780,10 +830,15 @@ void PlayerApplication::PollTextureList()
 
 void PlayerApplication::Update(float64 deltaTime)
 {
+#ifndef __EMSCRIPTEN__
+    if (m_PerfReport)
+        m_PerfReport->BeginUpdate(GetLastFramePhaseTimings());
+#endif
     m_LastRenderDeltaTime = static_cast<float>(deltaTime);
 
     if (auto* world = EngineCore::GetInstance().GetPrimaryWorld())
         FinishStartupResolve(*world, deltaTime);
+    LogAssetMemoryWhenSceneLoadsEnd();
     if (m_TextureList.IsWaiting() && !m_StartupScene.IsPending())
         PollTextureList();
 
@@ -828,6 +883,13 @@ void PlayerApplication::HandleFatalDeviceLoss()
     // save (that is Editor-only); this is where a game's save callback would run.
     // TODO(gameplay): route to the game's autosave when the scripting save API lands.
 
+#if GE_PLAYER_MOVIE_RECORDER
+    if (m_MovieOptions)
+    {
+        FailMovieCapture("The graphics device was reset and could not be recovered.");
+        return;
+    }
+#endif
     RequestExit();
 }
 
@@ -840,9 +902,18 @@ void PlayerApplication::Render()
         PollMovieFrames();
 #endif
 
-    // The Player does not use the frame result: a skipped frame needs no action, the next frame tries again,
-    // and a failed device or window reaches the Player through the host's hook and exit request.
-    m_Host->Render(m_LastRenderDeltaTime);
+    const auto result = m_Host->Render(m_LastRenderDeltaTime,
+                                       m_PerfReport ? &m_PerfReport->RenderTimestamps() : nullptr);
+#ifndef __EMSCRIPTEN__
+    if (m_PerfReport && m_PerfReport->EndRender(!m_StartupScene.IsPending(), result == RuntimeFrameResult::Rendered))
+        RequestExit();
+#else
+    (void)result;
+#endif
+#if GE_PLAYER_MOVIE_RECORDER
+    // Only a rendered frame counts against a movie readback: a skipped frame gives the GPU no chance to finish it.
+    m_MovieFrames.FrameEnded(result == RuntimeFrameResult::Rendered);
+#endif
 
     if (!m_FatalDeviceLossHandled)
         PollScreenshot();
@@ -854,6 +925,10 @@ void PlayerApplication::OnFrameComposited(RuntimeFrameReadback& readback)
     DeclareMovieFrame(readback);
 #endif
     DeclareScreenshot(readback);
+#ifndef __EMSCRIPTEN__
+    if (m_PerfReport)
+        m_PerfReport->BeforeSubmit(readback);
+#endif
 }
 
 void PlayerApplication::DeclareScreenshot(RuntimeFrameReadback& readback)
@@ -930,8 +1005,7 @@ void PlayerApplication::DeclareMovieFrame(RuntimeFrameReadback& readback)
     const Rendering::RenderGraph::RGTexture presentSrc = composite.PresentSrc;
     Rendering::RenderGraph::RGFrame& frame = readback.GetFrame();
     if (!m_MovieOptions || !presentSrc.IsValid() || DelayMovieCaptureFrame() ||
-        (m_MovieFrameLimit != 0 && m_MovieFramesScheduled >= m_MovieFrameLimit) ||
-        m_MovieReadbacks.size() >= kMaxPendingMovieReadbacks ||
+        !m_MovieFrames.MayDeclare() ||
         !AcceptMovieSourceExtent(frame.Graph().ResourceDesc(presentSrc.Id)))
     {
         return;
@@ -974,10 +1048,11 @@ void PlayerApplication::DeclareMovieFrame(RuntimeFrameReadback& readback)
              {.InputSpace = composite.PresentInput,
               .Quantizer = movieQuantizer,
               .VolumeDebandThresholdLsb = movieOwnsStep ? composite.DebandThresholdLsb : 0.0f,
-              // Seeded on the ACCEPTED-capture count, never the render frame
-              // index, so movie frame N carries realisation N in this host
-              // and in the editor's game view alike (TemporalDither.h).
-              .DitherPhase = Rendering::Passes::MovieDitherPhase(m_MovieFramesScheduled)},
+              // Seeded on the DECLARED-capture count, never the render frame
+              // index, so declared capture N carries realisation N in this host
+              // and in the editor's game view alike (TemporalDither.h). A
+              // dropped capture moves the later movie frames one realisation on.
+              .DitherPhase = Rendering::Passes::MovieDitherPhase(m_MovieFrames.FramesDeclared())},
              "Player.MovieSRGBEncode")
              .IsValid())
     {
@@ -990,7 +1065,7 @@ void PlayerApplication::DeclareMovieFrame(RuntimeFrameReadback& readback)
         // of the linear FinalColor, or a requantize of the already-
         // encoded composite: encoded bytes at rest either way.
         m_MovieReadbacks.push_back({std::move(ticket), UI::UITextureSpace::SrgbAuthored()});
-        ++m_MovieFramesScheduled;
+        m_MovieFrames.Declare();
     }
 }
 
@@ -1009,7 +1084,7 @@ Video::SubmitResult PlayerApplication::TrySubmitMovieFrame(Video::OwnedVideoFram
 // A rejected submit is terminal; the recorder's failure text carries the cause
 // and the fix (e.g. which encoder refused and why). Surfacing it is what makes
 // the refusal actionable — "encoder stopped" alone is not.
-std::string PlayerApplication::MovieEncoderFailureReason()
+std::string PlayerApplication::MovieEncoderRawFailureReason()
 {
     std::shared_ptr<Video::AsyncVideoRecorder> recorder;
     {
@@ -1019,11 +1094,23 @@ std::string PlayerApplication::MovieEncoderFailureReason()
     std::string lastError = recorder ? recorder->GetStats().LastError : std::string();
     if (lastError.empty())
         return "encoder stopped";
-    // The writer speaks API-level; translate the hardware-encoder advice into
-    // this host's own control.
-    if (lastError.find("requireHardwareAcceleration") != std::string::npos)
-        lastError += " (remove --require-hardware-encoder to use the software encoder)";
     return lastError;
+}
+
+void PlayerApplication::RecordMovieFailure(std::string reason)
+{
+    if (!m_MovieFailureReason.empty())
+        return;
+    m_MovieFailureReason = reason.empty() ? "Movie capture failed." : std::move(reason);
+    WriteMovieErrorFile(m_MovieErrorPath, m_MovieFailureReason);
+}
+
+void PlayerApplication::FailMovieCapture(std::string reason)
+{
+    RecordMovieFailure(std::move(reason));
+    m_PendingMovieEncodeFrame.reset();
+    m_MovieOptions.reset();
+    RequestGameExit(1);
 }
 
 void PlayerApplication::PollMovieFrames()
@@ -1038,50 +1125,50 @@ void PlayerApplication::PollMovieFrames()
         switch (TrySubmitMovieFrame(*m_PendingMovieEncodeFrame))
         {
         case Video::SubmitResult::Accepted:
-            ++m_MovieFramesWritten;
+            m_MovieFrames.Accepted();
             m_PendingMovieEncodeFrame.reset();
             break;
         case Video::SubmitResult::QueueFull:
             return; // still backed up; retry next poll
         case Video::SubmitResult::Rejected:
-            Logger::Log::Error("Player: Movie capture ended: {}", MovieEncoderFailureReason());
-            m_PendingMovieEncodeFrame.reset();
-            m_MovieOptions.reset();
+        {
+            const std::string rawError = MovieEncoderRawFailureReason();
+            Logger::Log::Error("Player: Movie capture ended: {}", FormatPlayerMovieError(rawError));
+            FailMovieCapture(rawError);
             return;
+        }
         }
     }
 
-    if (m_MovieReadbacks.empty())
-        return;
-
+    // No early return when no readback waits: the held last frame of a limit is written above,
+    // and only the checks after the loop end the recording.
     for (auto it = m_MovieReadbacks.begin(); it != m_MovieReadbacks.end();)
     {
-        if (!it->Ticket)
-        {
-            it = m_MovieReadbacks.erase(it);
-            continue;
-        }
-
         Rendering::ViewReadbackResult result;
-        if (!it->Ticket->TryGet(result))
+        const bool ready = it->Ticket && it->Ticket->TryGet(result);
+        const Video::MovieFrameQueue::Readback state = ready ? Video::MovieFrameQueue::Readback::Ready
+                                                       : !it->Ticket || it->Ticket->IsConsumed()
+                                                           ? Video::MovieFrameQueue::Readback::Dead
+                                                           : Video::MovieFrameQueue::Readback::Waiting;
+        const Video::MovieFrameQueue::Step step = m_MovieFrames.Head(state);
+        if (step == Video::MovieFrameQueue::Step::Wait)
         {
-            if (it->Ticket->IsConsumed())
-            {
-                // The readback died (declaring frame abandoned, or the device
-                // was rebuilt): it can never resolve. Drop the frame instead of
-                // wedging the in-order drain at the head forever.
-                it = m_MovieReadbacks.erase(it);
-                continue;
-            }
             // GPU readbacks do not guarantee completion order. Preserve the
             // rendered frame order instead of encoding a later frame first.
             break;
+        }
+        if (step == Video::MovieFrameQueue::Step::Drop)
+        {
+            // The readback died (declaring frame abandoned, device rebuilt, or no
+            // completion information): it can never resolve. A later frame takes its place.
+            it = m_MovieReadbacks.erase(it);
+            continue;
         }
 
         if (!EnsureMovieRecorder(result.width, result.height))
         {
             it = m_MovieReadbacks.erase(it);
-            continue;
+            return;
         }
 
         // The declaration stamped SrgbAuthored (the encode pass's output), so the
@@ -1089,12 +1176,13 @@ void PlayerApplication::PollMovieFrames()
         std::vector<uint8_t> rgba8 = Rendering::ReadbackToRgba8Srgb(result, it->Space);
         if (rgba8.empty())
         {
-            Logger::Log::Error("Player: Movie capture got unsupported readback format {}", static_cast<uint32_t>(result.format));
-            m_MovieOptions.reset();
+            const std::string reason = std::format(
+                "Movie capture got unsupported readback format {}.", static_cast<uint32_t>(result.format));
+            Logger::Log::Error("Player: {}", reason);
             it = m_MovieReadbacks.erase(it);
-            // Return, not continue: the reset above ended the recording, and a
-            // later readback resolving in this same drain would dereference the
-            // null options below.
+            // Return, not continue: FailMovieCapture ends the recording, and a
+            // later readback resolving in this same drain would dereference null options.
+            FailMovieCapture(reason);
             return;
         }
 
@@ -1117,31 +1205,41 @@ void PlayerApplication::PollMovieFrames()
         switch (TrySubmitMovieFrame(frame))
         {
         case Video::SubmitResult::Accepted:
-            ++m_MovieFramesWritten;
+            m_MovieFrames.Accepted();
             it = m_MovieReadbacks.erase(it);
             break;
         case Video::SubmitResult::QueueFull:
             // Encoder is behind: hold this frame, stop draining, retry next poll.
             // Backpressure stalls scheduling rather than ending the recording.
+            m_MovieFrames.Held();
             m_PendingMovieEncodeFrame = std::move(frame);
             it = m_MovieReadbacks.erase(it);
             return;
         case Video::SubmitResult::Rejected:
-            Logger::Log::Error("Player: Movie capture ended at frame {}: {}", m_MovieFramesWritten,
-                               MovieEncoderFailureReason());
-            m_MovieOptions.reset();
+        {
+            const std::string rawError = MovieEncoderRawFailureReason();
+            Logger::Log::Error("Player: Movie capture ended at frame {}: {}", m_MovieFrames.FramesWritten(),
+                               FormatPlayerMovieError(rawError));
             it = m_MovieReadbacks.erase(it);
+            FailMovieCapture(rawError);
             return;
+        }
         }
     }
 
-    if (m_MovieFrameLimit > 0 &&
-        m_MovieFramesScheduled >= m_MovieFrameLimit &&
-        m_MovieFramesWritten >= m_MovieFrameLimit &&
-        m_MovieReadbacks.empty())
+    if (m_MovieFrames.HeadLost())
     {
-        RequestExit();
+        const uint64_t frameNumber = m_MovieFrames.FramesWritten();
+        const std::string reason = std::format(
+            "Movie frame {} did not come back from the graphics card in {} rendered frames. The movie keeps the {} "
+            "frames before it.",
+            frameNumber, Video::MovieFrameQueue::kMaxFramesWithoutPicture, frameNumber);
+        Logger::Log::Error("Player: Movie capture ended: {}", reason);
+        FailMovieCapture(reason);
+        return;
     }
+    if (m_MovieFrames.Finished())
+        RequestExit();
 }
 
 bool PlayerApplication::AcceptMovieSourceExtent(const Rendering::RenderGraph::RGResourceDesc& sourceDesc)
@@ -1156,6 +1254,9 @@ bool PlayerApplication::AcceptMovieSourceExtent(const Rendering::RenderGraph::RG
     // Refused rather than resampled: capture reads an already-dithered image, so
     // rescaling it here destroys the dither instead of resizing the movie. The
     // resize belongs in an encoder-side scaler, which this build does not have.
+    const std::string reason = std::format(
+        "Movie capture extent {}x{} does not match rendered frame {}x{}.",
+        m_MovieOptions->width, m_MovieOptions->height, sourceDesc.Width, sourceDesc.Height);
     Logger::Log::Error(
         "Player: Refusing to record '{}' at {}x{}: the frame is rendered at {}x{} and movie "
         "resize is not implemented. Resizing a captured frame here would resample an "
@@ -1164,8 +1265,7 @@ bool PlayerApplication::AcceptMovieSourceExtent(const Rendering::RenderGraph::RG
         "them to that size, and do not resize the window while it records.",
         m_MovieOptions->path, m_MovieOptions->width, m_MovieOptions->height, sourceDesc.Width,
         sourceDesc.Height, sourceDesc.Width, sourceDesc.Height);
-    m_MovieOptions.reset();
-    RequestExit();
+    FailMovieCapture(reason);
     return false;
 }
 
@@ -1191,17 +1291,18 @@ bool PlayerApplication::EnsureMovieRecorder(uint32_t width, uint32_t height)
 
     if (!Video::VideoWriter::IsCodecSupported(options.codec))
     {
-        Logger::Log::Error("Player: Movie codec '{}' is not supported by this platform/build", Video::ToString(options.codec));
-        m_MovieOptions.reset();
+        const std::string reason = UnsupportedMovieCodecReason(options.codec);
+        Logger::Log::Error("Player: {}", reason);
+        FailMovieCapture(reason);
         return false;
     }
 
-    auto recorder = std::make_shared<Video::AsyncVideoRecorder>();
+    auto recorder = std::make_shared<Video::AsyncVideoRecorder>(EngineCore::GetInstance().GetVideoEncodeChannel());
     std::string error;
     if (!recorder->Start(options, {}, &error))
     {
         Logger::Log::Error("Player: Failed to open movie recorder '{}': {}", options.path, error);
-        m_MovieOptions.reset();
+        FailMovieCapture(error.empty() ? "Failed to open movie recorder." : error);
         return false;
     }
     {
@@ -1338,6 +1439,12 @@ void PlayerApplication::ClearPendingMovieAudio()
 void PlayerApplication::FinishMovieCapture()
 {
     PollMovieFrames();
+    if (m_MovieFrames.FramesDropped() > 0)
+    {
+        Logger::Log::Warning("Player: Movie capture lost {} frame(s) whose picture did not come back from the "
+                             "graphics card; later frames took their places.",
+                             m_MovieFrames.FramesDropped());
+    }
     std::shared_ptr<Video::AsyncVideoRecorder> recorder;
     {
         std::lock_guard<std::mutex> lock(m_MovieRecorderMutex);
@@ -1352,17 +1459,33 @@ void PlayerApplication::FinishMovieCapture()
         frame.StrideBytes = m_LastMovieFrameStrideBytes;
         frame.Format = m_LastMovieFrameFormat;
         const std::string path = m_MovieOptions ? m_MovieOptions->path : std::string{};
-        const uint64_t framesWritten = m_MovieFramesWritten;
+        const uint64_t framesWritten = m_MovieFrames.FramesWritten();
+        bool finishOk = true;
+        std::string finishError;
         recorder->Finish(
             std::move(frame),
             "Recording finished.",
-            [path, framesWritten](bool ok, const std::string& message) {
+            [path, framesWritten, &finishOk, &finishError](bool ok, const std::string& message) {
                 if (ok)
+                {
                     Logger::Log::Info("Player: Finished movie capture '{}' ({} frames)", path, framesWritten);
+                }
                 else
-                    Logger::Log::Error("Player: Failed to finish movie '{}': {}", path, message);
+                {
+                    finishOk = false;
+                    finishError = message;
+                    Logger::Log::Error("Player: Failed to finish movie '{}': {}", path, FormatPlayerMovieError(message));
+                }
             },
             true);
+        if (!finishOk)
+        {
+            RecordMovieFailure(finishError.empty() ? "Movie finalization failed." : std::move(finishError));
+            if (GetExitCode() == 0)
+            {
+                SetExitCode(1);
+            }
+        }
     }
     m_MovieReadbacks.clear();
     m_PendingMovieEncodeFrame.reset();

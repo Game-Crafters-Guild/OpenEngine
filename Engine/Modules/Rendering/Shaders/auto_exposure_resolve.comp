@@ -10,6 +10,7 @@
 // colour by its pre-exposure P before binning, and the lights reading is computed from the lights,
 // never from scene colour, so it never carries P.
 // The clamp, the bias (compensation), the compensation curve and the smoothing are the same for both.
+// The smoothing starts at the first frame that the player sees complete (resetHistory below).
 //
 // Compensation curve (Components::ExposureCompensationCurve.h): stops added to the exposure as a function
 // of the metered scene EV, read at the meter's unclamped reading and applied after the clamp, like the
@@ -18,7 +19,7 @@
 // State lives in a PERSISTENT/imported SSBO (RGFrame::ImportPersistentBuffer) so it survives across
 // frames; transient pool buffers alias and MUST NOT be used here.
 //
-// Picture metering rule (design: GameEngine-Workbench designs/rendering/auto-exposure.md):
+// Picture metering rule:
 //   the meter reads the geometry; the sky is a ceiling, not part of the average. With G and S the
 //   10-90 % log-averages of the geometry and sky histograms and f the sky's share of the metered
 //   pixels,
@@ -78,6 +79,8 @@ layout(push_constant) uniform PC {
     float maxExposure;   // linear clamp (from MinEv, bias pre-applied)
     uint  exposureMeter; // Components::ExposureMeter: 0 = picture, 1 = lights
     float lightsLogLuminance; // lights meter: the metered log2 luminance
+    uint  resetHistory;  // 1: set the exposure to this frame's target. AutoExposureNode sets it until a
+                         // frame that the player sees complete has written the exposure.
     float compensationStartLogLuminance; // the metered log2 luminance of the first sample
     float compensationSamplesPerStop;    // sample spacing; 0 = a constant curve (the first sample)
     vec4  compensationStops[4];          // kCompensationSampleCount samples, stops (+ brightens)
@@ -190,16 +193,16 @@ void main()
     loScale *= compensationRange.x;
     hiScale *= compensationRange.y;
 
-    // Snap on the first frame OR when the persistent state reads back garbage. The persistent buffer
-    // is not zero-initialized, and an evicted view's buffer can be recycled with a stale valid==1, so
-    // do not trust `valid` alone: also reject a non-finite/non-positive previous exposure, and clamp a
-    // finite-but-stale value into range before smoothing so it can never flash.
+    // Snap on a reset (resetHistory), on the first frame, or on a garbage state: a recycled buffer can
+    // hold a stale valid==1, so also reject a non-finite or non-positive previous exposure, and clamp a
+    // finite stale value into range before smoothing so that it never flashes.
     float prev = state.exposureScale;
 #if defined(GE_COMPAT_PROFILE)
     // naga has no OpIsNan/OpIsInf: NaN is self-inequal, Inf exceeds FLT_MAX.
-    bool snap = (state.valid != 1u) || (prev != prev) || (abs(prev) >= 3.4e38) || prev <= 0.0;
+    bool snap = (pc.resetHistory != 0u) || (state.valid != 1u) || (prev != prev) || (abs(prev) >= 3.4e38) ||
+                prev <= 0.0;
 #else
-    bool snap = (state.valid != 1u) || isnan(prev) || isinf(prev) || prev <= 0.0;
+    bool snap = (pc.resetHistory != 0u) || (state.valid != 1u) || isnan(prev) || isinf(prev) || prev <= 0.0;
 #endif
 
     float resolved;

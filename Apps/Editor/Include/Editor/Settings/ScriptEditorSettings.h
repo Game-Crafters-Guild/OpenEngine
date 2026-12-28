@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Editor/Settings/SettingsStore.h"
+#include "Events/Event.h"
 
 #include <algorithm>
 
@@ -109,6 +110,8 @@ private:
     bool  m_OpenShaderGraphGlslInMaterialGraph = true;
     float m_LineHeight = 1.0f;
     float m_TextScalePercent = 100.0f;
+
+    EventSubscription m_PreferencesRepaired = SubscribePreferencesRepaired([this] { Load(); });
 };
 
 } // namespace GameEngine::Editor

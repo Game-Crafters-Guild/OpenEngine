@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -188,11 +189,10 @@ bool WriteFloatComponents(const nlohmann::json& value, const ECS::FieldInfo& fie
     TElement composite{};
     if (!ECS::ReadFieldElement(field, std::span<const std::byte>(bytes), element, composite))
         return false;
-    std::array<float, kComponents> components{};
-    std::memcpy(components.data(), &composite, sizeof(TElement));
+    auto components = std::bit_cast<std::array<float, kComponents>>(composite);
     for (std::size_t i = 0; i < value.size(); ++i)
         components[i] = value[i].get<float>();
-    std::memcpy(&composite, components.data(), sizeof(TElement));
+    composite = std::bit_cast<TElement>(components);
     return ECS::WriteFieldElement(field, bytes, element, composite);
 }
 
@@ -313,7 +313,7 @@ bool WriteElementValue(const nlohmann::json& value, const ECS::FieldInfo& field,
     }
 }
 
-// A String field is one text of at most Size - 1 bytes; a longer text is cut to fit.
+// A String field is one text of at most Size - 1 bytes; a longer text is cut to fit, between two characters.
 bool WriteStringField(const nlohmann::json& value, const ECS::FieldInfo& field, std::span<std::byte> component,
                       std::string& outError)
 {
@@ -324,10 +324,9 @@ bool WriteStringField(const nlohmann::json& value, const ECS::FieldInfo& field, 
         outError = std::string(field.Name) + " (String) has no storage in the component";
         return false;
     }
-    const std::string& text = value.get_ref<const std::string&>();
-    const std::size_t length = std::min<std::size_t>(text.size(), field.Size - 1);
-    std::memcpy(component.data() + field.Offset, text.data(), length);
-    component[field.Offset + length] = std::byte{0};
+    const std::string_view text = Utf8Prefix(value.get_ref<const std::string&>(), field.Size - 1);
+    std::memcpy(component.data() + field.Offset, text.data(), text.size());
+    component[field.Offset + text.size()] = std::byte{0};
     return true;
 }
 

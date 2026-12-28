@@ -1,17 +1,18 @@
 #include "Core/CommandLine.h"
 #include "Core/Application.h"
+#include "Types/PathUtils.h"
 
-#include <algorithm>
-#include <cctype>
 #include <filesystem>
+#include <string_view>
+#include <system_error>
 
 namespace GameEngine {
 
 namespace {
-    static bool ToBool(std::string_view v, bool defaultValue) {
-        if (v.empty()) return defaultValue; // flag present with no value
-        if (v == "1" || v == "true" || v == "TRUE" || v == "on" || v == "ON") return true;
-        if (v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF") return false;
+    bool ToBool(std::string_view value, bool defaultValue) {
+        if (value.empty()) return defaultValue; // flag present with no value
+        if (value == "1" || value == "true" || value == "TRUE" || value == "on" || value == "ON") return true;
+        if (value == "0" || value == "false" || value == "FALSE" || value == "off" || value == "OFF") return false;
         return defaultValue;
     }
 }
@@ -20,28 +21,28 @@ EngineArgs ParseEngineArgs(int argc, char** argv) {
     EngineArgs args{};
 
     for (int i = 1; i < argc; ++i) {
-        std::string_view a{argv[i] ? argv[i] : ""};
-        if (a.rfind("--engine-", 0) != 0) {
+        const std::string_view argument{argv[i] ? argv[i] : ""};
+        if (!argument.starts_with("--engine-")) {
             continue; // not an engine flag
         }
 
         // --engine-disable-clr[=value]
-        if (a.rfind("--engine-disable-clr", 0) == 0) {
-            std::string_view v;
-            auto eq = a.find('=');
-            if (eq != std::string_view::npos) v = a.substr(eq + 1);
-            args.DisableClr = ToBool(v, true);
+        if (argument.starts_with("--engine-disable-clr")) {
+            std::string_view value;
+            const std::size_t equals = argument.find('=');
+            if (equals != std::string_view::npos) value = argument.substr(equals + 1);
+            args.DisableClr = ToBool(value, true);
             continue;
         }
 
         // --engine-assets=<path>
-        if (a.rfind("--engine-assets=", 0) == 0) {
-            auto v = a.substr(std::string_view("--engine-assets=").size());
-            if (!v.empty()) {
-                std::filesystem::path p{std::string(v)};
-                std::error_code ec;
-                auto abs = std::filesystem::absolute(p, ec);
-                args.AssetDirectory = ec ? std::string{p.string()} : std::string{abs.string()};
+        if (argument.starts_with("--engine-assets=")) {
+            const std::string_view value = argument.substr(std::string_view("--engine-assets=").size());
+            if (!value.empty()) {
+                const std::filesystem::path assetDirectory = PathFromUtf8(value);
+                std::error_code error;
+                const std::filesystem::path absolute = std::filesystem::absolute(assetDirectory, error);
+                args.AssetDirectory = error ? assetDirectory : absolute;
             }
             continue;
         }

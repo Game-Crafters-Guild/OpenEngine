@@ -1,8 +1,11 @@
 #include "SceneView/SelectionOutlineContributors.h"
 
+#include "Components/Rendering/MeshRenderer.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
+#include "Engine/Rendering/MeshGPURegistry.h"
 #include "SceneView/SceneViewEye.h"
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
 
@@ -48,6 +51,17 @@ void CollectSelectionOutlineContributors(ECS::World& world, const SelectionOutli
     for (const ECS::EntityHandle descendant : sources.HoveredDescendants)
         if (!listedAsSelected(descendant) && DrawsSelectionOutline(world, descendant))
             outContributors.push_back(descendant);
+}
+
+uint64 AddOutlinedMeshToKey(uint64 key, const Components::MeshRenderer& renderer, bool isRendererEnabled,
+                            const Rendering::MeshGPURegistry& meshes)
+{
+    const Rendering::MeshGPUEntry* entry = meshes.Find(Rendering::MeshGPUHandle(renderer.meshGpuHandleId));
+    const uint64 contentHash = entry ? entry->contentHash : 0u;
+    const bool drawable = entry && meshes.IsEntryDrawable(*entry);
+    key = Hashing::Fnv1a64Value(key, renderer.meshGpuHandleId);
+    key = Hashing::Fnv1a64Value(key, contentHash);
+    return Hashing::Fnv1a64Value(key, (isRendererEnabled ? 1u : 0u) | (drawable ? 2u : 0u));
 }
 
 } // namespace GameEngine::Editor

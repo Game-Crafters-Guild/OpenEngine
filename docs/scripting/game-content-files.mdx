@@ -1,0 +1,110 @@
+---
+title: Game content files
+description: Read a game's own data files, such as level or balance tables, in C++ and C#, so that the same code reads them in the editor and from an exported game's packed file.
+---
+
+A game often ships files that no engine asset type reads, for example `Data/levels.json`. Read them through the engine, not through the system's file calls. The engine's readers serve the game's mounted content first: in an exported game that is its packed file, `Content.gepak`. Then they read the disk, which in the editor and in a development run holds the project's folders. `std::ifstream`, `fopen`, `File.ReadAllBytes`, and `StreamReader` see only the disk, so they do not find a file that an export packed.
+
+## Read a file
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="FileSystem/SharedFileRead.h"
+bool ReadFileBytesShared(const std::filesystem::path& path, ByteBuffer& outBytes);
+bool ReadFileTextShared(const std::filesystem::path& path, String& outText);
+```
+
+Make the path with `AssetManager::ResolveAssetPath`:
+
+```cpp title="Read the levels table"
+const std::filesystem::path file =
+    EngineCore::GetInstance().GetAssetManager().ResolveAssetPath("Data/levels.json");
+String text;
+if (!ReadFileTextShared(file, text))
+    return; // no such file, or it did not read
+```
+
+::::
+::::tab[C#]
+
+```csharp title="GameEngine.Scripting.ABI.dll"
+public static byte[]? GameContent.ReadFile(string path);
+```
+
+```csharp title="Read the levels table"
+using System.Text;
+using GameEngine.Scripting;
+
+byte[]? bytes = GameContent.ReadFile("Data/levels.json");
+if (bytes == null)
+    return; // the game has no such file
+string text = Encoding.UTF8.GetString(bytes);
+```
+
+`ReadFile` returns null when the game has no file at the path. It throws `ArgumentNullException` when the path is null, and `ArgumentException` when the path is empty, is not a path of the game's content (see [Paths](#paths)), or names a package alias that the game does not have. It throws `InvalidOperationException` when no engine runs. It also throws it, with a message that names the file, when the file is there and does not read, when the file is 2 GiB or more, or when the file changes size while it is read. You can call it from any thread while the engine runs, with a package alias in the path or without. A thread of your own must finish its reads before the engine shuts down. When the editor removes a package during a read of its file, the read gives the file, the answer for a package that the game does not have, or null when the package's folder is gone.
+
+`Encoding.UTF8.GetString` keeps a byte order mark at the start of a file. `File.ReadAllText` removes it.
+
+::::
+:::::
+
+## List a folder
+
+The listing holds the files and the folders directly in one folder, those on the disk and those in the packed file, in name order, ASCII letter case ignored. A name that both have is listed once. The disk can also hold files that the game does not read, such as `.DS_Store` on macOS, so pick the files by their extension. A folder that the game does not have gives empty lists. `Directory.GetFiles` and `std::filesystem::directory_iterator` see only the disk.
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="FileSystem/Content/ContentSources.h"
+FolderListing ListContentOrDiskFolder(const std::filesystem::path& folder);
+```
+
+```cpp title="Load every map file of Data/maps"
+const std::filesystem::path maps = EngineCore::GetInstance().GetAssetManager().ResolveAssetPath("Data/maps");
+for (const std::filesystem::path& file : FileSystem::ListContentOrDiskFolder(maps).Files)
+{
+    if (file.extension() == ".json")
+        LoadMap(file);
+}
+```
+
+::::
+::::tab[C#]
+
+```csharp title="GameEngine.Scripting.ABI.dll"
+public static ContentFolderListing GameContent.ListFolder(string path);
+```
+
+```csharp title="Load every map file of Data/maps"
+using System;
+using GameEngine.Scripting;
+
+foreach (string file in GameContent.ListFolder("Data/maps").Files)
+{
+    if (!file.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        continue;
+    byte[]? bytes = GameContent.ReadFile(file);
+    if (bytes != null) // null when the file was removed after the listing
+        LoadMap(bytes);
+}
+```
+
+Each path in `Files` and `Folders` is the folder's path, a slash, and the name, so `ReadFile` and `ListFolder` take it as it is. `ListFolder` throws as `ReadFile` throws, and you call it from the same threads.
+
+::::
+:::::
+
+## Paths
+
+A path is relative to the project's asset root, as scene paths are: `Data/levels.json` is the file `Assets/Data/levels.json` of the project. `Assets/Data/levels.json` names the same file. A package's file takes the package's alias, for example `mypackage:Data/levels.json`. Use forward slashes, and no slash at the start. A folder's path may end in one slash; a file's path does not, so `ReadFile("Data/levels.json/")` throws. List the asset root with `.`: the paths it gives have no `./` at their start. `Assets` lists the asset root too, and the paths it gives start with `Assets/`. List a package's root with its alias and a dot, such as `mypackage:.` (not `mypackage:/.`): the paths it gives start with the alias, such as `mypackage:Data`.
+
+The C# calls read the game's content only: after the asset root or the package's alias, each name between two slashes is one that Windows, macOS and Linux all accept, so it is not empty, does not end in a dot or a space (`.` and `..` included), does not start with `..` (macOS reads `..namedfork` as a part of a file), is no Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0` to `COM9`, `LPT0` to `LPT9`, and `COM` or `LPT` with a superscript `¹`, `²` or `³`, in any letter case and with any extension, such as `nul.json`), and holds none of `< > : " | ? * \` and no control character. Any other path, and a name before the first colon that is no package alias (white space around it included), throws `ArgumentException` on every platform, with a message that names the path, the name and the reason. `ListFolder` lists the files on the disk as they are, so on macOS or Linux it can list a name such as `a:b.json` that `ReadFile` then refuses: rename such a file. On Windows a short name, such as `LEVELS~1.JSO` for `levels-old.json`, can read another file of the same folder in a development run, and an export does not find it: use each file's full name. Read a file elsewhere on the disk with `System.IO`, and a game's saves with the [save files](save-files.mdx) calls. The C++ readers take any path and read a path outside the content from the disk. On every platform their asset resolver finds no file for a relative path with a colon after its first slash (or backslash, on Windows) or with a second colon, such as `Assets/C:x` or `mypackage:C:x`: on Windows such a colon starts a drive or a file stream. An export does not ship a file there.
+
+Letter case: the packed file finds a name in any ASCII letter case. The disk of the editor and of a development run can be stricter: Linux finds only the exact case. Write each path in the case of its file.
+
+The web player runs no C#.
+
+## Files a game writes
+
+Files that a game writes, such as save games and settings, are not content. Use [save files](save-files.mdx) for them.

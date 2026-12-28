@@ -1,27 +1,20 @@
 #ifndef GE_NATIVE_SCRIPTING_ABI_H
 #define GE_NATIVE_SCRIPTING_ABI_H
 
-// NativeScriptingABI.h — the C ABI contract between the engine host and a native
-// user-script DLL. Phase 2 commit C9 (skeleton): the load/unload handshake only.
+// NativeScriptingABI.h — the contract between the engine host and a native user module.
 //
-// Design (the "hybrid" model): a user DLL links the Engine import lib and calls the
-// engine's real C++ API directly for the bulk of its work (world.View<T>(),
-// GE_REGISTER_COMPONENT, etc.) — exactly like an Unreal module. This header is NOT
-// a wrapper over that API. It is the small, mangling-stable, C-only seatbelt that
-// makes safe hot-reload possible:
+// A module links the Engine import lib and calls the engine's real C++ API directly
+// (world.View<T>(), GE_REGISTER_COMPONENT, etc.). This header is not a wrapper over that API.
+// It holds what the host needs before and after that:
 //
-//   * Version + toolchain handshake. The host MUST be able to verify a freshly
-//     built DLL is ABI-compatible BEFORE running any of its C++ — because if the
-//     STL/CRT ABI differs, even calling a C++ function to ask "are you compatible?"
-//     can corrupt memory. AbiVersion / ToolchainFingerprint are plain integers, so
-//     they are safe to call across a mismatched toolchain. Mismatch -> refuse +
-//     unload, with nothing corrupted.
-//   * Register / Unregister bracket the user DLL's lifetime so the engine can
-//     attach on load and sever every cached reference into the DLL before unload.
+//   * GE_ModuleMark. The module and the engine compile the same public headers into two files,
+//     so both must have the same version of them. The code of a module runs as soon as the system
+//     loads the file. The host therefore reads the mark from the file and refuses another version
+//     before that, when nothing can be corrupted yet.
+//   * Register / Unregister bracket the module's lifetime, so the engine can attach on load and
+//     cut every cached reference into the module before unload.
 //
-// Everything here is C-compatible (no STL, no C++ types) so the contract is stable
-// across compilers and toolchains. The bulk gameplay API lives in the normal
-// engine headers the user links against, not here.
+// All types are C-compatible (no STL, no C++ types), so their layout is the same for each compiler.
 
 #include <stdint.h>
 
@@ -38,15 +31,8 @@
 extern "C" {
 #endif
 
-// Bumped whenever this ABI changes shape. A DLL built against a different value is
-// refused at load with a precise diagnostic.
-// Version 2 adds optional post-simulation dispatch and the exclusive ECS
-// system execution contract to the hybrid C++ interface.
-// Version 3 adds IUserSystem::Order, the order user systems run in.
-#define GE_USERMODULE_ABI_VERSION 3u
-
-// Export attribute for the four required user-DLL entry points. The host resolves
-// them with GetProcAddress / dlsym, so there is no import side.
+// Export attribute for what a user DLL gives to the host. The host resolves the functions with
+// GetProcAddress / dlsym, so there is no import side.
 #if defined(_WIN32)
 #  define GE_USERAPI __declspec(dllexport)
 #else
@@ -54,13 +40,9 @@ extern "C" {
 #endif
 
 // ---------------------------------------------------------------------------
-// Toolchain fingerprint — catches "same engine version, incompatible build".
-//
-// ABI version catches a stale DLL against a newer engine. It does NOT catch the
-// worse class: same engine, different MSVC update, a different _ITERATOR_DEBUG_LEVEL
-// (Debug vs Release STL changes container layouts!), or differing /Zc flags. Those
-// load and then crash on the first STL operation, far from the cause. The host
-// compares each field on load and refuses with the specific field that differs.
+// Toolchain fingerprint — the same engine version, and another compiler, C runtime or standard
+// library. A different MSVC update, _ITERATOR_DEBUG_LEVEL (Debug and Release STL lay containers out
+// differently) or /Zc flag loads and then crashes on the first STL operation, far from the cause.
 typedef struct GE_ToolchainFingerprint
 {
     uint32_t CompilerVendor;       // GE_COMPILER_* enum (MSVC / Clang / GCC)
@@ -86,24 +68,15 @@ typedef struct GE_ToolchainFingerprint
 #define GE_ZC_FLAG_RTTI           0x4u // /GR: _CPPRTTI / __GXX_RTTI
 #define GE_ZC_FLAG_CHAR_UNSIGNED  0x8u // /J: _CHAR_UNSIGNED
 
-// Populate `out` from the CALLING translation unit's compiler / CRT / STL macros.
-// Compiled into both sides of the boundary — the user DLL's UserModuleEntry.cpp and
-// the engine host — so each captures the toolchain it was actually built with, and
-// a field-by-field compare is exact. static inline (not an export): the whole point
-// is that the values are baked per-binary at compile time.
-static inline void GE_FillToolchainFingerprint(GE_ToolchainFingerprint* out)
-{
-    if (!out)
-        return;
-    out->CompilerVendor = GE_COMPILER_UNKNOWN;
-    out->CompilerVersionMajor = 0u;
-    out->CompilerVersionMinor = 0u;
-    out->CrtId = 0u;
-    out->IteratorDebugLevel = 0u;
-    out->ZcFlags = 0u;
-    out->StdLibAbiTag = 0u;
-    out->_Padding = 0u;
+#ifdef __cplusplus
+} // extern "C"
 
+// The compiler, C runtime and standard library of the translation unit that calls it. The mark of a
+// module and the engine host each compile it, so each has the toolchain it was built with.
+constexpr GE_ToolchainFingerprint GE_ThisToolchainFingerprint()
+{
+    GE_ToolchainFingerprint fingerprint{};
+    GE_ToolchainFingerprint* const out = &fingerprint;
 #if defined(__clang__)
     out->CompilerVendor = GE_COMPILER_CLANG;
     out->CompilerVersionMajor = (uint32_t)__clang_major__;
@@ -157,7 +130,28 @@ static inline void GE_FillToolchainFingerprint(GE_ToolchainFingerprint* out)
 #elif defined(_GLIBCXX_RELEASE)
     out->StdLibAbiTag = (uint32_t)_GLIBCXX_RELEASE;
 #endif
+    return fingerprint;
 }
+
+extern "C" {
+#endif
+
+// ---------------------------------------------------------------------------
+// The mark of a module: what it was compiled for. NativeScripting/UserModuleMark.inl defines it in
+// each module as GE_UserModule_Mark. The host finds it in the module's file by its first bytes
+// (NativeScripting/ModuleMark.h), so a change of this layout needs other bytes there.
+#define GE_MODULE_MARK_MAGIC "GE\x9d\x1fmodmark\xe3\x07\x11\x5a"
+
+typedef struct GE_ModuleMark
+{
+    char     Magic[16];            // GE_MODULE_MARK_MAGIC with its closing zero
+    uint64_t EngineInterface;      // GE_ENGINE_INTERFACE of the engine's headers it was compiled with
+    uint64_t EditorInterface;      // GE_EDITOR_INTERFACE for an Editor-kind module, 0 for a runtime module
+    uint64_t PackageDefinitions;   // hash of the GE_PACKAGE_... definitions it was compiled with
+    uint32_t DebugInstrumentation; // its GE_DEBUG_INSTRUMENTATION: engine headers declare members under it
+    uint32_t _Padding;
+    GE_ToolchainFingerprint Toolchain;
+} GE_ModuleMark;
 
 // ---------------------------------------------------------------------------
 // Service discovery — the host hands the user DLL a registry it can query for the
@@ -170,37 +164,47 @@ typedef uint64_t GE_ServiceId;
 typedef struct GE_ServiceRegistry
 {
     uint32_t StructSize;  // sizeof(GE_ServiceRegistry) the host built — growth guard
-    uint32_t AbiVersion;  // GE_USERMODULE_ABI_VERSION the host speaks
+    uint32_t _Padding;
 
     // Return a pointer to a versioned host-service interface (its own struct of
     // function pointers), or null if the service is unknown or older than minVersion.
     const void* (*GetService)(GE_ServiceId id, uint32_t minVersion);
 } GE_ServiceRegistry;
 
-// Passed to Register_v1 / Unregister_v1. Carries the version the host speaks and
-// the service registry. The user DLL shares the engine's singletons through the
-// Engine import lib it links, so no engine context pointer is needed here.
+// Windows only; elsewhere such a failure ends the process. How the start code of a module failed: the constructors of
+// its global objects, and of a component for its default values, which run while the system loads the module. The
+// SDK's UserModuleEntry.cpp fills it, never the code of a module.
+typedef struct GE_ModuleStartFailure
+{
+    uint32_t Code;       // the exception code of Windows; 0 when the DllMain of the module refused the load
+    uint32_t FrameCount; // used entries of Frames
+    uint64_t Frames[62]; // the stack from the instruction that failed outward
+} GE_ModuleStartFailure;
+
+// The result of GE_UserModule_Register_v1 when the start code failed. The host takes back what the module registered
+// until then, which needs the module's code, so the module stays in the process.
+#define GE_MODULE_START_FAILED 0x5AF1
+
+// Passed to Register_v1 / Unregister_v1. Carries the service registry. The user DLL shares the
+// engine's singletons through the Engine import lib it links, so no engine context pointer is needed here.
 typedef struct GE_UserModuleHostApi
 {
     uint32_t                  StructSize; // sizeof(GE_UserModuleHostApi) — growth guard
-    uint32_t                  AbiVersion; // GE_USERMODULE_ABI_VERSION the host speaks
+    uint32_t                  _Padding;
     const GE_ServiceRegistry* Services;
+    GE_ModuleStartFailure*    StartFailure; // never null; filled when Register_v1 returns GE_MODULE_START_FAILED
 } GE_UserModuleHostApi;
 
 // ---------------------------------------------------------------------------
-// The four required exports a native user-script DLL must provide.
+// The two functions a native user-script DLL must provide, beside GE_UserModule_Mark.
 //
-//   AbiVersion / ToolchainFingerprint : pre-flight checks, called BEFORE any of the
-//     DLL's C++ runs. Plain integers only — safe across a mismatched toolchain.
-//   Register   : called once after the checks pass; the DLL wires its components/
+//   Register   : called once after the load; the DLL wires its components/
 //                systems into the engine (in C9 this is just the contract).
 //   Unregister : called immediately before FreeLibrary/dlclose so the DLL can drop
 //                anything the engine-side sweep cannot reach.
 //
 // Implementations live in the user DLL; the SDK header (later) provides default
 // definitions that walk the linker-collected registration section.
-GE_USERAPI uint32_t GE_UserModule_AbiVersion_v1(void);
-GE_USERAPI void     GE_UserModule_ToolchainFingerprint_v1(GE_ToolchainFingerprint* out);
 GE_USERAPI int      GE_UserModule_Register_v1(const GE_UserModuleHostApi* host);
 GE_USERAPI void     GE_UserModule_Unregister_v1(const GE_UserModuleHostApi* host);
 

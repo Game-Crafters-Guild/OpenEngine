@@ -35,6 +35,9 @@ struct SplineObservedInputs
     bool operator==(const SplineObservedInputs& other) const;
 };
 
+// Whether the spline that `seen` names has another version or validity now.
+[[nodiscard]] bool SplineChangedSince(const SplineECS::SplineService& splineService, const SplineObservedInputs& seen);
+
 // Reads the spline data a recipe entity binds (version and validity) alongside its
 // handle and frame. The SplineData pointer is read only within this call on
 // the main thread, never held across a CreateSpline, per SplineService's
@@ -111,7 +114,12 @@ public:
     }
 
     // Back to never-built, so the first-build wait starts over too: a spent budget
-    // carried across would cut the next wait short.
+    // carried across would cut the next wait short. `seen` is what the recipe has now, which gives nothing to build.
+    void MarkUnbuilt(const ObservedT& seen)
+    {
+        m_LastSeen = seen;
+        MarkUnbuilt();
+    }
     void MarkUnbuilt()
     {
         m_AppliedOnce = false;
@@ -120,6 +128,10 @@ public:
     }
 
     [[nodiscard]] bool AppliedOnce() const { return m_AppliedOnce; }
+    // The recipe's inputs as the last update that observed it saw them.
+    [[nodiscard]] const ObservedT& LastSeen() const { return m_LastSeen; }
+    // Whether the output stands for the last seen inputs: nothing settles and no first build waits.
+    [[nodiscard]] bool AtRest() const { return m_AppliedOnce && m_Applied == m_LastSeen; }
     [[nodiscard]] const ObservedT& Applied() const { return m_Applied; }
 
 private:

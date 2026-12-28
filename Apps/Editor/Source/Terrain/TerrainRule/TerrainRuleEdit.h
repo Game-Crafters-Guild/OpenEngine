@@ -21,6 +21,7 @@ struct RuleEditTarget
 {
     ECS::World* World = nullptr;
     std::shared_ptr<std::function<ECS::World*()>> GetWorld;
+    std::shared_ptr<std::function<Editor::EditWindowScope*()>> EditWindows; // InspectorContext::EditWindows
     ECS::EntityHandle Entity{};
     Editor::EditorChangeNotifications* Notifications = nullptr;
     Editor::UndoRedoService* Undo = nullptr;

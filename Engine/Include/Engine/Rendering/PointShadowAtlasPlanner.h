@@ -217,8 +217,8 @@ struct PointShadowLightReach
     PointShadowInfluence Influence{};
 };
 
-/// The slots of `lights` that a deforming caster reaches: a caster's sphere, widened as the culling
-/// widens it (DeformedCullRadius), meets the light's range sphere. `deformingCasters` holds indices
+/// The slots of `lights` that a deforming caster reaches: the sphere that the caster can draw into
+/// (CasterReachRadius) meets the light's range sphere. `deformingCasters` holds indices
 /// into `instances`; `lights` holds at most one light per slot, so at most kMaxPointShadowSlots.
 uint32_t FindSlotsReachedByDeformingCasters(std::span<const uint32_t> deformingCasters,
                                             std::span<const Rendering::GPUInstance> instances,

@@ -133,9 +133,9 @@ export const tools: ToolDef[] = [
   proxyTool({
     name: "open_settings",
     category: "ui",
-    description: "Open the Settings panel at a registered settings page, as a click on that page in the Settings tree does. An unknown page is refused, and the refusal lists the registered page ids.",
+    description: "Open the Settings panel at a settings page (built-in or registered), as a click on that page in the Settings tree does. An unknown page is refused, and the refusal lists every valid page id.",
     schema: {
-      category: z.string().describe("The page's registered id, e.g. \"build\", \"recording\""),
+      category: z.string().describe("The page id, e.g. \"tags\", \"build\", \"recording\""),
     },
   }),
 

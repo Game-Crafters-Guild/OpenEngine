@@ -37,7 +37,6 @@ const char* KernelDebugName(CBTKernel k)
     case CBTKernel::PrepareSimplify: return "CBT.PrepareSimplify";
     case CBTKernel::Simplify: return "CBT.Simplify";
     case CBTKernel::PropagateSimplify: return "CBT.PropagateSimplify";
-    case CBTKernel::ReducePrePass: return "CBT.ReducePrePass";
     case CBTKernel::ReduceFirstPass: return "CBT.ReduceFirstPass";
     case CBTKernel::ReduceSecondPass: return "CBT.ReduceSecondPass";
     case CBTKernel::BisectorIndexation: return "CBT.BisectorIndexation";

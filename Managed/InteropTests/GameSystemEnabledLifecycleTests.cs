@@ -134,15 +134,15 @@ namespace GameEngine.ManagedInteropTests
                 GameSystemRunner.Initialize(world.Handle);
                 Assert.That(probe, Is.Not.Null);
 
-                GameSystemRunner.Tick(0.016f);
+                GameSystemRunner.Tick(0.016f, 0.016f);
                 Assert.That(probe!.UpdateCount, Is.EqualTo(1));
 
                 Assert.That(GameSystemRunner.SetSystemEnabled(name, false), Is.True);
-                GameSystemRunner.Tick(0.016f);
+                GameSystemRunner.Tick(0.016f, 0.016f);
                 Assert.That(probe.UpdateCount, Is.EqualTo(1), "disabled system must be skipped");
 
                 Assert.That(GameSystemRunner.SetSystemEnabled(name, true), Is.True);
-                GameSystemRunner.Tick(0.016f);
+                GameSystemRunner.Tick(0.016f, 0.016f);
                 Assert.That(probe.UpdateCount, Is.EqualTo(2), "re-enabled system must resume");
             }
             finally

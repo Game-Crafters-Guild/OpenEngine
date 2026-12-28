@@ -97,23 +97,26 @@ bool OceanClipSim::Initialize(IDevice* device)
     auto shaderBytes = std::make_shared<const std::vector<uint8_t>>(std::move(it->second));
 
     // Layout: UBO(0), output-clip storage image(1).
-    m_Layout = DescriptorSetLayoutDesc{};
-    m_Layout.debugName = "OceanClip_Set0";
+    m_SetDesc = {};
+    m_SetDesc.transient = true;
+    m_SetDesc.debugName = "OceanClip_DS";
+    auto& layout = m_SetDesc.layout;
+    layout.debugName = "OceanClip_Set0";
     auto addBinding = [&](uint32 binding, DescriptorType type) {
         DescriptorBinding b{};
         b.binding = binding;
         b.type = type;
         b.count = 1;
         b.shaderStages = kShaderStageCompute;
-        m_Layout.bindings.push_back(b);
+        layout.bindings.push_back(b);
     };
     addBinding(0, DescriptorType::UniformBuffer);
     addBinding(1, DescriptorType::StorageImage);
 
     ComputePipelineDesc cd{};
     cd.ComputeShader = shaderBytes;
-    Rendering::ApplyMetaImageShapeToLayout(result.meta, m_Layout);
-    cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(m_Layout));
+    Rendering::ApplyMetaImageShapeToLayout(result.meta, layout);
+    cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(layout));
     cd.DebugName = "OceanClip";
     m_Pipe = m_Device->InternComputePipeline(cd);
     if (!m_Pipe.IsValid())
@@ -121,6 +124,26 @@ bool OceanClipSim::Initialize(IDevice* device)
 
     m_Ready = true;
     Logger::Log::Info("OceanClipSim: ready ({}x{} x{} LODs)", m_Resolution, m_Resolution, m_LodCount);
+    return true;
+}
+
+bool OceanClipSim::TryGetSampledRectangle(Mathematics::Vector4& bounds) const
+{
+    if (m_Params.DefaultClippingState != 1.0f || m_HasSpline || m_Params.PolygonCount != 0u ||
+        m_Params.SourceCount != 1u || m_LodCount == 0u || m_Resolution < 32u)
+        return false;
+
+    const auto& rect = m_Params.Sources[0].OriginExtent;
+    if (!(rect.z > 0.0f && rect.w > 0.0f))
+        return false;
+
+    // ocean_clip_sim writes the default outside the rectangle. Include one bilinear footprint
+    // of the widest cascade. Twice the full span bounds the anchored span / kSampledBand,
+    // and cameraSpan covers the minimum scale from the camera.
+    const float cameraSpan = m_Clip.GetBaseScale() * static_cast<float>(1u << (m_LodCount - 1u));
+    const float anchorSpan = 4.0f * std::max(rect.z, rect.w);
+    const float pad = std::max(cameraSpan, anchorSpan) / static_cast<float>(m_Resolution);
+    bounds = {rect.x - rect.z - pad, rect.y - rect.w - pad, rect.x + rect.z + pad, rect.y + rect.w + pad};
     return true;
 }
 
@@ -206,11 +229,7 @@ void OceanClipSim::RecordDispatch(IDevice* device, CommandList* cl,
 
     cl->SetPipeline(pipe);
 
-    DescriptorSetDesc dsDesc{};
-    dsDesc.layout = m_Layout;
-    dsDesc.transient = true;
-    dsDesc.debugName = "OceanClip_DS";
-    DescriptorSetHandle ds = device->CreateDescriptorSet(dsDesc);
+    DescriptorSetHandle ds = device->CreateDescriptorSet(m_SetDesc);
 
     device->UpdateBufferBinding(ds, 0, paramsBuffer, paramsOffset, sizeof(OceanClipParamsGPU));
     device->UpdateStorageImageBinding(ds, 1, clip);

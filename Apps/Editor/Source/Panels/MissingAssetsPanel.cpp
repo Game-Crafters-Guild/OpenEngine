@@ -1,5 +1,6 @@
 #include "Panels/MissingAssetsPanel.h"
 
+#include "Assets/AssetsShownByPath.h"
 #include "EditorPanelIds.h"
 #include "MissingAssetTracker.h"
 #include "Logger/Logger.h"
@@ -11,6 +12,9 @@
 #include "UI/UIManager.h"
 
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace GameEngine
 {
@@ -116,6 +120,47 @@ void MissingAssetsPanel::OnRefreshClicked()
     m_Tracker->RescanActive();
 }
 
+std::string MissingAssetsPanel::StatusText(std::size_t missing, std::size_t shownByPath)
+{
+    const std::string count = std::to_string(missing) + " missing asset reference(s)";
+    if (shownByPath == 0)
+        return missing == 0 ? "No missing assets detected." : count + ":";
+    return (missing == 0 ? "No missing assets" : count) + ", " + std::to_string(shownByPath) + " found by path only:";
+}
+
+void MissingAssetsPanel::AddShownByPath(const std::vector<AssetShownByPath>& shown)
+{
+    if (shown.empty())
+        return;
+    const auto addLabel = [](UIElement& parent, const char* styleClass, std::string text)
+    {
+        auto label = std::make_unique<Label>();
+        label->AddClass(styleClass);
+        label->SetText(std::move(text));
+        parent.AddChild(std::move(label));
+    };
+    auto section = std::make_unique<UIElement>();
+    section->AddClass("missing-assets-section");
+    addLabel(*section, "missing-assets-row-title", "Found by path only");
+    addLabel(*section, "missing-assets-hint",
+             "These assets are used because their files are at the saved path. The project does not know the assets "
+             "that were saved there, so each of these can be the right one or another one.");
+    m_ListContainer->AddChild(std::move(section));
+    for (const AssetShownByPath& asset : shown)
+    {
+        auto row = std::make_unique<UIElement>();
+        row->AddClass("missing-assets-row");
+        std::string title = asset.UserName;
+        if (asset.Places > 1)
+            title += "  •  " + std::to_string(asset.Places) + " places";
+        addLabel(*row, "missing-assets-row-title", std::move(title));
+        addLabel(*row, "missing-assets-row-path", "uses: " + asset.ShownFile);
+        addLabel(*row, "missing-assets-hint", asset.Advice);
+        row->SetTooltip("uses: " + asset.ShownFile + "\nsaved guid: " + asset.Guid.ToString());
+        m_ListContainer->AddChild(std::move(row));
+    }
+}
+
 void MissingAssetsPanel::RebuildList()
 {
     if (!m_ListContainer)
@@ -131,22 +176,17 @@ void MissingAssetsPanel::RebuildList()
     }
 
     const auto entries = m_Tracker->GetMissing();
+    const std::vector<AssetShownByPath> shownByPath = m_Tracker->GetShownByPath();
     if (m_StatusLabel)
-    {
-        if (entries.empty())
-            m_StatusLabel->SetText("No missing assets detected.");
-        else
-            m_StatusLabel->SetText(std::to_string(entries.size()) + " missing asset reference(s):");
-    }
+        m_StatusLabel->SetText(StatusText(entries.size(), shownByPath.size()));
 
     // Push count badge into the dock tab. The tab is a child of the docking
     // root, looked up by id "tab:<panelId>" — there's no automatic title→tab
     // sync today, so we mutate the tab's Label directly. Falls back silently
     // if the tab hasn't materialized yet (panel not docked / not opened).
     const std::string baseTitle = "Missing Assets";
-    const std::string tabText = entries.empty()
-                                    ? baseTitle
-                                    : baseTitle + " (" + std::to_string(entries.size()) + ")";
+    const std::size_t rowCount = entries.size() + shownByPath.size();
+    const std::string tabText = rowCount == 0 ? baseTitle : baseTitle + " (" + std::to_string(rowCount) + ")";
     SetTitle(tabText);
     if (auto* mgr = GetOwnerManager())
     {
@@ -163,7 +203,7 @@ void MissingAssetsPanel::RebuildList()
         row->AddClass("missing-assets-row");
 
         // Header: entity name + component.property
-        std::string header = e.EntityTag.empty() ? std::string("<entity>") : e.EntityTag;
+        std::string header = e.EntityName;
         header += "  •  ";
         header += e.ComponentName;
         if (!e.PropertyName.empty())
@@ -173,18 +213,9 @@ void MissingAssetsPanel::RebuildList()
         headerLabel->SetText(header);
         row->AddChild(std::move(headerLabel));
 
-        // Path line: what the reference pointed at, best source first. The
-        // authored path comes from the scene text (only schemas that keep it
-        // supply one); the last-known path comes from the registry's tombstone
-        // for a GUID this project once had. Neither exists for a reference
-        // authored in another project — say so rather than showing a blank row.
-        std::string pathText;
-        if (!e.AuthoredPath.empty())
-            pathText = "path: " + e.AuthoredPath;
-        else if (!e.LastKnownPath.empty())
-            pathText = "last known path: " + e.LastKnownPath;
-        else
-            pathText = "last known path: unknown (no registry record)";
+        // A reference that was authored in another project can have no path.
+        const std::string pathText =
+            e.Path().empty() ? "path: unknown (the project has no record of it)" : "path: " + e.Path();
         auto pathLabel = std::make_unique<Label>();
         pathLabel->AddClass("missing-assets-row-path");
         pathLabel->SetText(pathText);
@@ -198,6 +229,7 @@ void MissingAssetsPanel::RebuildList()
 
         m_ListContainer->AddChild(std::move(row));
     }
+    AddShownByPath(shownByPath);
 }
 
 } // namespace GameEngine

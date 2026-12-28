@@ -1,4 +1,6 @@
 #include "Components/Animation/Animator.h"
+#include "Components/Animation/AnimatorRef.h"
+#include "Components/Hierarchy.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
@@ -125,6 +127,43 @@ TEST(AnimatorInputAbi, NonFiniteSeekIsIgnoredAndLoggedPerRequest)
         Logger::Log::Flush();
         EXPECT_EQ(TestLog::CountLinesContaining(lines, "Animator seek capture is live"), 1u);
         EXPECT_EQ(TestLog::CountLinesContaining(lines, "AnimatorApi.Seek ignored non-finite"), requests);
+    }
+    engine.Shutdown();
+}
+
+TEST(AnimatorInputAbi, GetTimeReadsTheClipTimeOfAnAnimatorsPartAndRefusesAnEntityThatPlaysNoClip)
+{
+    ApplicationConfig config{};
+    config.AssetDirectory = TestPaths::StagedEngineAssetsDir().string();
+    ScriptsConfig scripts{};
+    scripts.disableClr = true;
+    scripts.enableHotReload = false;
+    scripts.enableAsyncHotReload = false;
+    scripts.enableAutoProjectGeneration = false;
+    auto& engine = EngineCore::GetInstance();
+    engine.SetScriptsConfig(scripts);
+    ASSERT_TRUE(engine.Initialize(config));
+    {
+        ECS::World world(nullptr);
+        Engine::Renderer::RegisterRenderWorldHooks(world);
+        const auto root = world.CreateEntity();
+        world.AddComponentImmediate(root, Components::Animator{});
+        const auto part = world.CreateEntity();
+        world.AddComponentImmediate(part, Components::Parent{root});
+        Components::AnimatorRef animatorRef{};
+        animatorRef.AnchorTime = 0.25f;
+        world.AddComponentImmediate(part, animatorRef);
+        const auto lone = world.CreateEntity();
+
+        for (const auto entity : {root, part})
+        {
+            float timeSeconds = -1.0f;
+            EXPECT_EQ(GE_Animator_GetTimeOnEntity(HandleOf(&world), AbiEntity(entity), &timeSeconds), GE_Result_Ok);
+            EXPECT_FLOAT_EQ(timeSeconds, 0.25f);
+        }
+        float timeSeconds = -1.0f;
+        EXPECT_EQ(GE_Animator_GetTimeOnEntity(HandleOf(&world), AbiEntity(lone), &timeSeconds), GE_Result_NotFound);
+        EXPECT_FLOAT_EQ(timeSeconds, 0.0f);
     }
     engine.Shutdown();
 }

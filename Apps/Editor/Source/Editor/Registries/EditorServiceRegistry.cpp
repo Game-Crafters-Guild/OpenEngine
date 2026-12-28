@@ -3,6 +3,7 @@
 #include "Editor/Registries/EditorService.h"
 #include "FarRepresentation/FarRepresentationEditorService.h"
 #include "Placement/RecipeEditorHooks.h"
+#include "Terrain/TerrainEditorHooks.h"
 
 #include <cassert>
 
@@ -13,6 +14,7 @@ EditorServiceRegistry::EditorServiceRegistry()
 {
     Register(&RecipeEditorHooks::Create);
     Register(&FarRepresentationEditorService::Create);
+    Register(&TerrainEditorHooks::Create);
 }
 
 EditorServiceRegistry::~EditorServiceRegistry()

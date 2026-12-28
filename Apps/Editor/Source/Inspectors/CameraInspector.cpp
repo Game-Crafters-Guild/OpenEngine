@@ -10,6 +10,7 @@
 #include "Mathematics/Interpolation.h"
 #include "Panels/CameraCustomAspectModal.h"
 
+#include "Inspectors/EditWindows/EditWindowScope.h"
 #include "Inspectors/ExposureCompensationCurveRow.h"
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
 #include "Inspectors/InspectorDragHelpers.h"
@@ -21,6 +22,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -69,6 +71,7 @@ static constexpr EnumEntry<Components::ExposureMeter> kExposureMeters[] = {
 
 CameraCustomAspectModal* g_CustomAspectModal = nullptr;
 bool g_CustomAspectModalMounted = false;
+uint32_t g_CustomAspectOpenings = 0; // the dialog is one for all cameras: the last opening owns it
 
 void EnsureCustomAspectModal(UIElement* anchor)
 {
@@ -433,7 +436,8 @@ void RegisterCameraInspector()
                 kAspectOptions,
                 selectedIndex,
                 "Target projection aspect ratio. Non-native presets add black bars in Game View, Player, and Scene View (2D/orthographic).");
-            aspectDropdown->SetOnValueChanged([w, e, n, undo, extras, aspectDropdown](const std::string& value)
+            aspectDropdown->SetOnValueChanged([w, e, n, undo, extras, aspectDropdown,
+                                               editWindows = ctx.EditWindows](const std::string& value)
             {
                 auto* comp = w->GetComponent<Components::Camera>(e);
                 if (!comp)
@@ -442,11 +446,33 @@ void RegisterCameraInspector()
                 const std::string previousValue = GetCameraAspectPresetDropdownValue(*comp);
                 if (value == "custom")
                 {
-                    if (!g_CustomAspectModal)
+                    Editor::EditWindowScope* scope = editWindows ? editWindows() : nullptr;
+                    if (!g_CustomAspectModal || (editWindows && !scope))
                         return;
-
-                    g_CustomAspectModal->SetOnCommit([w, e, n, undo, extras, aspectDropdown](float width, float height)
+                    // The dialog outlives the row: a rebuild of the Inspector destroys the dropdown. A set value with a
+                    // notification would commit the preset again, into the camera that has this handle then.
+                    const auto showInRow = [row = UIElement::MakeWeakRef(aspectDropdown)](const std::string& preset)
                     {
+                        if (Dropdown* dropdown = row.Get())
+                            dropdown->SetSelectedIndexWithoutNotify(
+                                InspectorUI::OptionIndexOfValue(kAspectOptions, preset));
+                    };
+                    const uint32_t opening = ++g_CustomAspectOpenings;
+                    if (scope)
+                        scope->AddCloseAction([opening, showInRow, previousValue,
+                                               dialog = UIElement::MakeWeakRef(g_CustomAspectModal)] {
+                            CameraCustomAspectModal* open = dialog.Get();
+                            if (!open || opening != g_CustomAspectOpenings || !open->IsVisible())
+                                return;
+                            open->Hide();
+                            showInRow(previousValue);
+                        });
+                    const std::function<bool()> isOpen = scope ? scope->OpenCheck() : [] { return true; };
+                    g_CustomAspectModal->SetOnCommit([w, e, n, undo, extras, showInRow,
+                                                      isOpen](float width, float height)
+                    {
+                        if (!isOpen())
+                            return;
                         CommitCameraAspectPreset(
                             w,
                             e,
@@ -456,12 +482,9 @@ void RegisterCameraInspector()
                             CameraAspectPreset::Custom,
                             width,
                             height);
-                        aspectDropdown->SetSelectedValue("custom");
+                        showInRow("custom");
                     });
-                    g_CustomAspectModal->SetOnCancel([aspectDropdown, previousValue]()
-                    {
-                        aspectDropdown->SetSelectedValue(previousValue);
-                    });
+                    g_CustomAspectModal->SetOnCancel([showInRow, previousValue]() { showInRow(previousValue); });
                     g_CustomAspectModal->Show(comp->CustomAspectWidth, comp->CustomAspectHeight);
                     return;
                 }

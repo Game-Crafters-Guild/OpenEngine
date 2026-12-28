@@ -7,6 +7,7 @@
 #include "Image/Decode.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Interpolation.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -37,7 +38,7 @@ bool DecodeSourceImageToRgba8(const std::filesystem::path& path,
     if (!ReadFileBytesShared(path, bytes) || bytes.Size() == 0)
         return false;
 
-    const Image::Image8 decoded = Image::Decode8(bytes, path.string(), Image::DecodeChannels::Rgba);
+    const Image::Image8 decoded = Image::Decode8(bytes, PathToNativeUtf8(path), Image::DecodeChannels::Rgba);
     if (!decoded.Valid || decoded.Width == 0 || decoded.Height == 0)
         return false;
 
@@ -95,7 +96,7 @@ Rendering::TextureHandle UploadBackgroundImageFromAsset(Rendering::IDevice* devi
             if (!sWarnedBlockCompressedOnce)
             {
                 Logger::Log::Warning("UIManager: failed to re-decode block-compressed texture '{}' for UI preview.",
-                                     assetPath.string());
+                                     PathToNativeUtf8(assetPath));
                 sWarnedBlockCompressedOnce = true;
             }
             return Rendering::TextureHandle{};
@@ -186,7 +187,7 @@ Rendering::TextureHandle UploadBackgroundImageFromAsset(Rendering::IDevice* devi
         static bool sWarnedOnce = false;
         if (!sWarnedOnce)
         {
-            Logger::Log::Warning("UIManager: background image texture '{}' has unsupported format for UI backgrounds; expected 8-bit LDR or HDR float texture. Background will not render.", texA->GetPath().string());
+            Logger::Log::Warning("UIManager: background image texture '{}' has unsupported format for UI backgrounds; expected 8-bit LDR or HDR float texture. Background will not render.", PathToNativeUtf8(texA->GetPath()));
             sWarnedOnce = true;
         }
         return Rendering::TextureHandle{};

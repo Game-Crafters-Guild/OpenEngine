@@ -19,18 +19,15 @@
 // all rays; because octahedral decode is well-defined outside the unit
 // square (the fold in GE_OctDecode), a border texel's direction naturally
 // matches its wrapped interior counterpart's, so this needs no special-cased
-// border copy pass. Uniform-sphere ray set => the standard estimator
-// E(n) ~= (4*pi/N) * sum(max(dot(n,w_i),0) * L(w_i)).
+// border copy pass. Uniform-sphere ray set => self-normalized estimator
+// E(n)/pi ~= sum(w_i * L(w_i)) / sum(w_i) with w_i = max(dot(n, w_i), 0),
+// omitting single-sided back-face rays from both numerator and weight sum.
 //
-// Depth moments use a DIFFERENT normalization than irradiance: they are a
-// weighted AVERAGE distance (divide by their own weight sum), not a
-// Monte-Carlo estimate of a radiometric integral (irradiance's 4*pi/N
-// scale) — averaging distance and integrating radiance are different
-// quantities. They also use a DIFFERENT weight: the irradiance cosine raised
-// to uParams1.x (DDGIVolume::DepthSharpness), which narrows the gather toward
-// the texel's own direction so the stored distance tracks the nearest
-// occluder there rather than a hemisphere average. At sharpness 1 the two
-// weights coincide and this is exactly the plain cosine-weighted mean.
+// Depth moments gather ALL rays (including single-sided back-face hits, decoded
+// to their real hit distance) using the irradiance cosine raised to uParams1.x
+// (DDGIVolume::DepthSharpness), which narrows the gather toward the texel's own
+// direction so the stored distance tracks the nearest occluder there rather
+// than a hemisphere average. At sharpness 1 the two weights coincide.
 
 #include "Includes/ddgi_common.glsl"
 
@@ -90,7 +87,7 @@ const float GE_DDGI_TEMPORAL_MAX_HISTORY = 64.0;     // n at which the running m
 
 layout(std430, set = 0, binding = 1) readonly buffer DDGIRayBufferRO
 {
-    vec4 ge_ddgiRays[];  // xyz=radiance, w=hitT (unused by blend; classify/M3 reads it)
+    vec4 ge_ddgiRays[];  // xyz=radiance, w=hitT (>=0 front/double-sided hit, -1 sky miss, <=-2 single-sided back-face hit)
 };
 
 // Persistent irradiance state (read_write): one GE_DDGI_TILE x GE_DDGI_TILE
@@ -212,7 +209,7 @@ void main()
     float maxDist = GE_DDGIProbeMaxDistance(grid);
     for (uint r = 0u; r < raysPerProbe; ++r)
     {
-        vec4 ray = GE_DDGIFiniteRay(ge_ddgiRays[rayBase + r]);
+        vec4 ray = GE_DDGIValidRay(ge_ddgiRays[rayBase + r]);
         // Ray directions are recomputed here rather than stored (halves the
         // ray buffer's size): GE_DDGIRayDirection is a pure function of
         // (rayIndex, raysPerProbe, basis) shared verbatim with
@@ -221,11 +218,17 @@ void main()
         // frameIndex this tick.
         vec3 rayDir = GE_DDGIRayDirection(r, raysPerProbe, basis);
         float w = max(dot(texelDir, rayDir), 0.0);
-        gathered += ray.rgb * w;
-        weightSum += w;
-        float rayLuma = dot(ray.rgb, kLuma);
-        lumaAcc += rayLuma * w;
-        lumaAcc2 += rayLuma * rayLuma * w;
+        // Single-sided back-face rays (ray.w <= -2) carry no valid irradiance and
+        // are excluded from weightSum so active probes near single-sided walls do
+        // not darken; depth moments still decode their real hit distance below.
+        if (!GE_DDGIRayIsBackface(ray.w))
+        {
+            gathered += ray.rgb * w;
+            weightSum += w;
+            float rayLuma = dot(ray.rgb, kLuma);
+            lumaAcc += rayLuma * w;
+            lumaAcc2 += rayLuma * rayLuma * w;
+        }
         // Sky and far geometry share a local distance cap, keeping distant
         // samples from overwhelming the moments of nearby occluders.
         float dist = GE_DDGIBoundedProbeDistance(ray.w, maxDist);
@@ -235,24 +238,14 @@ void main()
         gatheredReflectionDepth += vec2(reflectionDist, reflectionDist * reflectionDist) * dw;
         depthWeightSum += dw;
     }
-    // Monte-Carlo hemisphere estimator, in the engine's E/PI convention.
-    //
-    // The rays are uniform over the full sphere (spherical Fibonacci), so the
-    // unbiased estimator of E = integral(L cos) is (4*PI/N) * sum(L*cos). This
-    // stores E/PI, i.e. (4/N) * sum(L*cos) — matching ge_irradianceCube, which
-    // holds E/PI for exactly the same reason (sky_diffuse_convolve.comp) and is
-    // the form the Lambert consumer wants: ibl.glsl does `irr * baseColor` with
-    // no 1/PI of its own, and GE_SampleDDGIIrradiance REPLACES that cube sample,
-    // so the two must agree on units or DDGI reads PI times too bright.
-    //
-    // This is also what makes the field converge. The trace kernels' recursive
-    // term is `bounce = albedo * <this atlas>`, which is Lambert outgoing
-    // radiance albedo*E/PI only if the atlas is E/PI. Storing raw E instead
-    // made the per-cycle gain PI*albedo (~2.8 at the default material's
-    // baseColor of 1.0) — far above 1, so total irradiance grew every tick
-    // until the scene washed out, which is exactly the runaway this fixes.
-    // GE_DDGI_MAX_BOUNCE_ALBEDO caps the remaining gain strictly below 1.
-    float estimate = 4.0 / float(max(raysPerProbe, 1u));
+    // Self-normalized cosine-weighted hemisphere estimator, in the engine's
+    // E/PI convention: sum(L * cos) / sum(cos) estimates integral(L cos) / pi
+    // = E/PI — matching ge_irradianceCube (sky_diffuse_convolve.comp) and the
+    // Lambert consumer contract (ibl.glsl applies no 1/PI of its own; trace
+    // bounce `albedo * atlas` keeps per-cycle gain <= GE_DDGI_MAX_BOUNCE_ALBEDO
+    // < 1). Excluding back-face rays from both numerator and weightSum avoids
+    // darkening active probes; a texel whose cosine hemisphere holds only
+    // back-face rays (weightSum <= 1e-5) gets zero irradiance.
     // Intensity is NOT applied here — it belongs solely to the consumer
     // (Includes/ddgi_probes.glsl's GE_DDGISampleC0/C1, "before it reaches the
     // forward pass's ambient term" per DDGIVolume.h's tooltip), so it stays
@@ -260,14 +253,16 @@ void main()
     // silently square it (bake-time * consume-time) — a real bug this
     // comment exists to prevent recurring; grid.intensity is populated in
     // the UBO but deliberately unused in this kernel.
-    vec3 newIrr = gathered * estimate;
+    bool hasValidRays = weightSum > 1.0e-5;
+    vec3 newIrr = hasValidRays ? (gathered / weightSum) : vec3(0.0);
     vec4 newDepth = vec4(gatheredDepth, gatheredReflectionDepth) / max(depthWeightSum, 1.0e-5);
 
     uint stateBase = uint(probeIdx) * uint(GE_DDGI_TILE * GE_DDGI_TILE);
     uint stateIdx = stateBase + texel.y * uint(GE_DDGI_TILE) + texel.x;
     vec4 prevState = ge_ddgiIrradianceState[stateIdx];
-    // Reset poisoned history before arithmetic: mix(finite, NaN, 0) is NaN.
-    if (!GE_DDGIFinite(prevState))
+    // Reset poisoned history before arithmetic: mix(finite, NaN, 0) is NaN, and
+    // a negative channel passes the luma-only change tests below unchanged.
+    if (!GE_DDGIValidRadiance(prevState.rgb) || !GE_DDGIFinite(vec4(prevState.w)))
         prevState = vec4(0.0);
     vec3 prevIrr = prevState.rgb;
     vec4 prevDepth = gatherDepth ? ge_ddgiDepthState[stateIdx] : vec4(0.0);
@@ -279,20 +274,11 @@ void main()
     if (!GE_DDGIFinite(vec4(prevCount)))
         prevCount = 0.0;
 
-    // Carry the luminance moments from the ray domain into the irradiance
-    // domain this buffer stores, so sigma and the state's own luminance are
-    // directly comparable. newIrr = (gathered/weightSum) * momentScale by
-    // construction, and luminance is linear, so the mean carries by that
-    // factor and the standard deviation by the same one (sd(cX) = c*sd(X)).
-    // For a cosine-weighted gather over a uniform sphere weightSum ~= N/4, so
-    // momentScale sits near 1 and the absolute variance floor above is in the
-    // units it was authored in.
-    float weightSumSafe = max(weightSum, 1.0e-5);
-    float momentScale = estimate * weightSumSafe;
-    float curLumaRaw = lumaAcc / weightSumSafe;
-    float curM2Raw = lumaAcc2 / weightSumSafe;
-    float curLuma = curLumaRaw * momentScale;
-    float curM2 = curM2Raw * momentScale * momentScale;
+    // Cosine-weighted luminance moments over the valid (non-backface) rays that
+    // form newIrr, directly in the E/PI irradiance domain this buffer stores so
+    // sigma and the state's own luminance share the same units.
+    float curLuma = hasValidRays ? (lumaAcc / weightSum) : 0.0;
+    float curM2 = hasValidRays ? (lumaAcc2 / weightSum) : 0.0;
     float curVar = max(curM2 - curLuma * curLuma, 0.0);
 
     float prevLuma = dot(prevIrr, kLuma);

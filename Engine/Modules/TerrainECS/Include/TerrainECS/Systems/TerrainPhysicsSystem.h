@@ -6,6 +6,11 @@
 #include <memory>
 #include <vector>
 
+namespace GameEngine
+{
+class SceneLoadTracker;
+}
+
 namespace GameEngine::Components
 {
 struct HeightFieldColliderShape;
@@ -18,6 +23,9 @@ namespace GameEngine::TerrainECS
 class TerrainService;
 struct PlanetPageFill;
 struct PlanetColliderScratch;
+struct PlanetCpuView;
+class TerrainPages;
+class TerrainPendingGround;
 struct PageColliderScratch;
 
 // A planar terrain's collider describes it when it reads the terrain's current
@@ -32,11 +40,17 @@ bool ColliderMatchesTerrain(const Components::HeightFieldColliderShape& shape, c
 class TerrainPhysicsSystem : public ECS::ISystem
 {
 public:
+    // The limit of a wait for ground with no work under way also runs while the game is paused: a load can wait for it.
+    static constexpr ECS::SystemTime Time = ECS::SystemTime::Real;
+
     TerrainPhysicsSystem();
     ~TerrainPhysicsSystem() override;
 
     const char* GetName() const override { return "TerrainPhysicsSystem"; }
     void Update(ECS::World& world, float32 deltaTime) override;
+
+    // Registers the gate of the ground under the characters on `tracker`. Update does it with the engine's tracker.
+    void ReportLoadingWork(SceneLoadTracker& tracker);
 
 private:
     // Provisions a streamed planet's page bodies (design page-streaming-planets-r4-colliders 5): one per
@@ -49,6 +63,10 @@ private:
     // restart of the terrain's page stream, a built collider of the old stream stays until the new
     // colliders under it are built. A terrain whose pages have no source yet (its height store still cooking) gets none.
     void UpdatePageColliders(ECS::World& world, TerrainService& service);
+
+    // Names the body pages of the planet that have no built body yet.
+    void NamePendingPlanetPages(ECS::World& world, const TerrainPages& pages, ECS::EntityHandle planet,
+                                const PlanetCpuView& view);
 
     // Removes the collider of a terrain that lost its planar data with no
     // planar replacement: the Terrain component was removed, or the terrain
@@ -74,6 +92,8 @@ private:
     std::unique_ptr<PlanetColliderScratch> m_PlanetScratch;
     // The tiled terrain pass's per-update containers.
     std::unique_ptr<PageColliderScratch> m_PageScratch;
+    // The ground without a collider, given to the physics at the end of each update.
+    std::unique_ptr<TerrainPendingGround> m_PendingGround;
 };
 
 } // namespace GameEngine::TerrainECS

@@ -36,6 +36,7 @@
 #define GE_DDGI_HIT_SHADE_GLSL
 
 #include "ddgi_common.glsl"
+#include "ddgi_trace_common.glsl"
 // GE_EMISSION_PAPERWHITE_NITS — the emission authoring anchor. Included from
 // the raster path's own header rather than restated here so the two can never
 // drift; a GI lane that anchored emission anywhere else would light the scene
@@ -46,290 +47,107 @@ const float GE_DDGI_PI = 3.14159265358979323846;
 
 #ifndef GE_DDGI_SOFTWARE_TRACE
 
-// Per-mesh geometry descriptor row — GLSL mirror of
-// SceneAccelerationStructureService::MeshGeometryDescGPU (std430, 32 B,
-// C++-side static_assert-locked). VertexAddress/IndexAddress are raw
-// uint64_t device addresses, wrapped into buffer_reference pointers
-// (GE_DDGIPositionsF32 / GE_DDGIIndices16 / GE_DDGIIndices32 below) at the
-// point of use. Declared here (not ddgi_common.glsl) because uint64_t needs
-// GL_EXT_shader_explicit_arithmetic_types_int64, which only this file's
-// includers enable — see ddgi_common.glsl's note.
-struct GE_MeshGeometryDesc
-{
-    uint64_t VertexAddress;
-    uint64_t IndexAddress;
-    uint VertexStrideBytes;
-    uint FirstVertex;
-    uint FirstIndex;
-    uint IndexKind;         // 0 = uint16, 1 = uint32 (matches Rendering::IndexType)
-    uint UV0OffsetBytes;    // byte offset of UV0 inside the interleaved core vertex;
-                            // GE_DDGI_NO_UV0 when the mesh carries no UV0 stream
-    uint Pad;
-};
-
-// UV0OffsetBytes sentinel: the mesh has no UV0 in its core stream, so a hit on
-// it shades with the flat base-colour factor whatever its material's map says.
-const uint GE_DDGI_NO_UV0 = 0xFFFFFFFFu;
-
-// GPUInstance mirror — same field list GPUScene.h locks (gpu_instance_fields.glsl).
-// Mirrors Rendering::kInstanceFlagGIEmitter. This instance's emissive is
-// published as a type-3 sphere-proxy light record, so per-hit emissive must be
-// suppressed for it or the same energy lands in the probe field twice.
+// Mirrors Rendering::kInstanceFlagGIEmitter (GE_DDGIInstance lives in Includes/ddgi_trace_common.glsl).
+// This instance's emissive is published as a type-3 sphere-proxy light record, so per-hit emissive
+// must be suppressed for it or the same energy lands in the probe field twice.
 const uint GE_DDGI_INSTANCE_FLAG_GI_EMITTER = 64u;
 
-struct GE_DDGIInstance
-{
-#include "gpu_instance_fields.glsl"
-};
+// 6-bit GI TLAS instance mask bits (mirrored in DDGISceneService.h; new classes take spare bit 6 or 7).
+const uint GE_GI_TRACE_MASK_STATIC  = 0x01u;
+const uint GE_GI_TRACE_MASK_MOVER   = 0x02u;
+const uint GE_GI_TRACE_MASK_SKINNED = 0x04u;
+const uint GE_GI_TRACE_MASK_GLASS   = 0x08u;
+const uint GE_GI_TRACE_MASK_FOLIAGE = 0x10u;
+const uint GE_GI_TRACE_MASK_TERRAIN = 0x20u;
+
+// Composite ray cull masks over the 6 GI layers; emitter-proxy shadow rays read GE_GI_RAY_MASK_OPAQUE_SHADOW (skips glass).
+// Probe and classify rays trace 0xFFu; non-static hits bypass cache lookup/insertion in ddgi_trace_hw.comp.
+const uint GE_GI_RAY_MASK_PROBE         = 0x39u;
+const uint GE_GI_RAY_MASK_GATHER        = 0x3Fu;
+const uint GE_GI_RAY_MASK_OPAQUE_SHADOW = 0x37u;
+
 layout(std430, set = 0, binding = 0) readonly buffer DDGIInstanceBuffer
 {
     GE_DDGIInstance ge_ddgiInstances[];
 };
 
-// Material param block — same field list + stride as the forward pass's
-// MaterialParamsSSBO (Includes/material_params.glsl), binding the identical
-// buffer. Hit shading reads lane 0 (base colour), lane 1.x (metallic) and lane
-// 19 (emission) through the accessors below; the rest exists to keep the
-// struct's byte stride correct for indexing.
-struct GE_DDGIMaterialData
+// Fetches a GPUScene instance row after rejecting terrain-tagged custom indices.
+bool GE_DDGITryFetchInstance(uint instanceIdx, out GE_DDGIInstance outInst)
 {
-#define GE_FIELD(type, name) type name;
-#include "material_params.glsl"
-#undef GE_FIELD
-    uint TextureIndices[8];
-    vec4 TextureST[8];
-    vec4 TextureST2[8];
-    uint SamplerIndices;
-    uint NormalVarianceIndex; // bindless index of the normal map's BC4 variance companion (black when none)
-};
+    if (GE_GIIsTerrainCustomIndex(instanceIdx))
+        return false;
+    outInst = ge_ddgiInstances[instanceIdx];
+    return true;
+}
+
 layout(std430, set = 0, binding = 1) readonly buffer DDGIMaterialBuffer
 {
     GE_DDGIMaterialData ge_ddgiMaterials[];
 };
 #include "material_row_index.glsl"
 
-// The block is a bare vec4 lane array; the lane names the engine surfaces use
-// live in Includes/material_param_lanes.glsl (uBaseColor = lane 0, uParamsN =
-// lane N+1). Spelled here as accessors rather than by including those alias
-// macros, because a tracing shader also declares its own DDGIParams UBO with
-// uParams0/uParams1 fields the macros would rewrite.
-//
-// These are fixed lanes, so they are only correct for a surface that addresses
-// the block by lane name. A surface with `// @property` declarations packs them
-// in declaration order and these read whatever landed there; the CPU bake
-// (DDGISceneService) follows the declaration instead, so the two tracing lanes
-// disagree on such a material. Closing that needs a per-material lane map in
-// GE_DDGIMaterialData or a reserved-name rule — design doc §10.
-vec4 GE_DDGIMatBaseColor(GE_DDGIMaterialData m) { return m.uParams[0]; }
-vec4 GE_DDGIMatMetalRough(GE_DDGIMaterialData m) { return m.uParams[1]; }  // x=metallic, y=roughness
-vec4 GE_DDGIMatEmission(GE_DDGIMaterialData m) { return m.uParams[19]; }   // rgb=tint, w=nits
-
 #endif // !GE_DDGI_SOFTWARE_TRACE
 
-// The field list of GE_LightPacked (light_packed_fields.glsl) over DDGI's own light buffer of world positions
-// (DDGIProbeFeature.cpp), not the forward LightBuffer. Declared here: clustered_lighting.glsl also declares
-// cluster and shadow bindings this ray-hit context does not use.
-struct GE_DDGILightPacked
-{
-#include "light_packed_fields.glsl"
-};
+// DDGI's own light buffer of world positions (DDGIProbeFeature.cpp).
 layout(std430, set = 0, binding = 2) readonly buffer DDGILightBuffer
 {
     uvec4 ge_ddgiLightHeader;  // x = light count
     GE_DDGILightPacked ge_ddgiLights[];
 };
 
-// Same falloff curve the forward pass's clustered lighting uses
-// (clustered_lighting.glsl's GE_LocalLightAttenuation) — kept here rather
-// than shared via include so this file has no dependency on the cluster
-// bindings; duplicated logic, single source of truth is the comment there.
-float GE_DDGILocalLightAttenuation(float dist, float range, float decay, float falloffMode)
-{
-    uint mode = uint(clamp(floor(falloffMode + 0.5), 0.0, 3.0));
-    if (mode == 1u)  // Linear
-        return max(1.0 - dist / max(range, 0.001), 0.0);
-    float distNorm = dist / max(range, 0.001);
-    float rangeAtten = max(1.0 - distNorm * distNorm, 0.0);
-    rangeAtten *= rangeAtten;
-    if (mode == 2u)  // Smooth Range
-        return rangeAtten;
-    float safeDist = max(dist, 1.0);
-    if (mode == 3u)  // Custom
-    {
-        if (decay > 0.01)
-            rangeAtten /= pow(safeDist, decay * 0.5);
-        return rangeAtten;
-    }
-    return rangeAtten / (safeDist * safeDist);  // Physical / inverse square
-}
-
 layout(set = 0, binding = 3) uniform samplerCube ge_ddgiSkyIrradiance;
 
-// Material map atlas: every participating material's base-colour, emissive and
-// metallic-roughness textures resampled to one square layer each
-// (DDGIMaterialMapAtlas, engine side; filled by ddgi_map_atlas_blit.comp). One
-// array holds every kind, deduplicated by source texture. Contents are LINEAR —
-// the blit samples the source through its own sRGB-aware view, so no decode
-// belongs here.
-//
-// Shared by BOTH trace kernels deliberately: textured albedo is the whole
-// source of colour bleed and a textured emitter is the whole source of its own
-// light, so a lane that shaded either differently from the other would make the
-// two lanes' images incomparable. Only where the layer indices come from
-// differs (software: the packed uber-material record's slots 12 and 16;
-// hardware: the map table below, keyed the same way its material lookup is).
+// Material map atlas: 64x64 mipmapped RGBA8 array texture holding baked diffuse
+// (baseColor * albedo * (1 - metalness), alpha preserved) and emissive layers.
 layout(set = 0, binding = 14) uniform sampler2DArray ge_ddgiMapAtlas;
 
-// Both samplers below use textureLod, never texture(): probe tracing is compute
-// with no implicit derivatives, and the atlas is single-mip by construction.
-// `layer` is carried as a float because the software lane reads it out of a
-// float record; negative means "no map", the same encoding the reference packer
-// uses.
-
-// Modulates a material's flat base-colour factor by its atlas layer, if it has
-// one.
-vec3 GE_DDGIApplyAlbedoMap(vec3 baseColorFactor, float layer, vec2 uv)
+// Decodes a 24-bit linear RGB8 mean diffuse stored as -float(rgb24 + 1u) in [-16777216, -1].
+vec3 GE_DDGIUnpackMeanDiffuse(float encoded)
 {
-    if (layer < 0.0)
-        return baseColorFactor;
-    return baseColorFactor * textureLod(ge_ddgiMapAtlas, vec3(uv, layer), 0.0).rgb;
+    return GE_DDGIDecodeMeanDiffuse(encoded);
 }
 
-// Metalness the way the raster surface composes it (Surfaces/standard_pbr.glsl):
-// the flat factor times the metallic-roughness map's blue channel. glTF leaves
-// metallicFactor at 1 and puts the real value in the map, so the factor alone
-// would read stone and cloth as metal and the Lambert term below would go
-// black — texture colour would never leave the surface.
-float GE_DDGIApplyMetallicMap(float metallicFactor, float layer, vec2 uv)
+// Resolves linear diffuse albedo from a baked diffuse layer (>=0), overflow mean (<-2.5), or flat factors.
+vec3 GE_DDGIResolveDiffuseAlbedo(vec3 baseColorFactor, float metallicFactor, float diffuseLayer,
+                                 float meanDiffusePacked, vec2 uv, float lod)
 {
-    if (layer < 0.0)
-        return metallicFactor;
-    return metallicFactor * textureLod(ge_ddgiMapAtlas, vec3(uv, layer), 0.0).b;
+#ifndef GE_DDGI_SOFTWARE_TRACE
+    return GE_DDGIResolveDiffuseAlbedoFromAtlas(ge_ddgiMapAtlas, baseColorFactor, metallicFactor,
+                                                diffuseLayer, meanDiffusePacked, uv, lod);
+#else
+    if (diffuseLayer >= 0.0)
+        return textureLod(ge_ddgiMapAtlas, vec3(uv, diffuseLayer), clamp(lod, 0.0, 6.0)).rgb;
+    if (diffuseLayer < -2.5)
+        return GE_DDGIUnpackMeanDiffuse(meanDiffusePacked);
+    return GE_DDGIDiffuseAlbedo(baseColorFactor, metallicFactor);
+#endif
 }
 
-// Lambert energy that actually re-emits into the probe field. Metals have no
-// diffuse lobe, so the reference probe kernel uses
-// kd = albedo * (1 - metalness) (then ShapeBounce's peak cap).
-vec3 GE_DDGIDiffuseAlbedo(vec3 albedo, float metalness)
+// Scene-linear emitted radiance at a hit, sampling the emissive atlas layer at `lod` when bound.
+// Layer -1 uses flat emissiveFactor; layer -2 (kAwaitedLayer) emits black.
+vec3 GE_DDGIApplyEmissiveMapLod(vec3 emissiveFactor, float layer, vec2 uv, float lod)
 {
-    return max(albedo * (1.0 - clamp(metalness, 0.0, 1.0)), vec3(0.0));
-}
-
-// Scene-linear emitted radiance at a hit, composed the way the RASTER surface
-// composes it (Surfaces/standard_pbr.glsl): the emissive map multiplies the
-// material's emission colour, which carries the authored emission luminance
-// folded into scene-linear by the reference-white anchor.
-//
-// `emissiveFactor` is ALREADY scene-linear (colour x nits / 203): each lane
-// divides the authored nits by the reference-white anchor
-// (GE_EMISSION_PAPERWHITE_NITS) at the point it materialises it — the software
-// lane in its CPU uber-material bake (DDGISceneService), the hardware lane where
-// it reads lane 19 through GE_DDGIMatEmission. Without a map (layer -1) the texel
-// is white, and with a map assigned but not resident (layer -2,
-// DDGIMaterialMapAtlas::kAwaitedLayer) it is black, as on the raster surface.
-vec3 GE_DDGIApplyEmissiveMap(vec3 emissiveFactor, float layer, vec2 uv)
-{
+#ifndef GE_DDGI_SOFTWARE_TRACE
+    return GE_DDGIApplyEmissiveMapFromAtlas(ge_ddgiMapAtlas, emissiveFactor, layer, uv, lod);
+#else
     if (layer < -1.5)
         return vec3(0.0);
     if (layer < 0.0)
         return emissiveFactor;
-    return emissiveFactor * textureLod(ge_ddgiMapAtlas, vec3(uv, layer), 0.0).rgb;
+    return emissiveFactor * textureLod(ge_ddgiMapAtlas, vec3(uv, layer), clamp(lod, 0.0, 6.0)).rgb;
+#endif
 }
 
-// The recursive one-bounce-behind term: this tick's hit re-emits last tick's
-// blended irradiance at the hit point. Shared by both trace lanes so they
-// cannot drift; the ONLY place either kernel is allowed to shape that term.
-//
-// Both of its bounds are HUE-PRESERVING, and that is the point. The two jobs
-// they do are different and neither substitutes for the other:
-//
-// 1. GAIN BOUND (convergence). Per channel the field obeys
-//    A' = (1-h)*(D + g*Abar) + h*A, where Abar is the trilinear/Chebyshev
-//    gather — a convex combination of atlas texels, so |Abar|inf <= |A|inf.
-//    A finite fixed point exists iff max_c g_c < 1; see
-//    GE_DDGI_MAX_BOUNCE_ALBEDO. The gain vector is therefore rescaled
-//    UNIFORMLY by MAX/peak-channel rather than clamped per channel: the
-//    largest channel lands exactly on MAX in both branches — the identical
-//    bound a per-channel min() gives — but the ratios between channels
-//    survive. A per-channel min() instead pulls the vector toward grey as
-//    soon as any one channel saturates, so a saturated red wall's bounce
-//    lost its hue exactly when BounceIntensity was raised to strengthen it.
-//    Below the threshold the rescale is an exact identity (MAX/max(peak,MAX)
-//    == 1), so this is not a new attenuation, only a different direction of
-//    clipping for the cases that already clipped.
-//
-// 2. LUMINANCE CEILING (firefly rejection), carried from the reference
-//    library: scale the whole colour by clamp/luminance once luminance
-//    exceeds the clamp, so a single blown-out bounce sample cannot smear a
-//    bright dot through the temporal history — without clipping saturated
-//    hues the way a per-channel cap would. Being a multiplier in (0,1]
-//    applied AFTER the gain, it can only shrink the term: it cannot restore
-//    divergence, and it cannot substitute for the gain bound either (a
-//    ceiling alone leaves a gain of 1 ramping the field UP to the ceiling
-//    instead of converging to a physical value).
-//
-// radianceClamp is a ceiling in the field's own units, so 0 means "no bounce
-// admitted at all", not "unbounded" — DDGIVolume::RadianceClamp says so too.
-// The 1e-6 floor keeps clamp=0 against a black bounce from evaluating 0/0 and
-// poisoning the temporal history with NaN.
-vec3 GE_DDGIShapeBounce(vec3 albedo, float bounceIntensity, vec3 incomingIrradiance,
-                        float radianceClamp)
-{
-    vec3 gain = max(albedo * bounceIntensity, vec3(0.0));
-    float peak = max(gain.r, max(gain.g, gain.b));
-    gain *= GE_DDGI_MAX_BOUNCE_ALBEDO / max(peak, GE_DDGI_MAX_BOUNCE_ALBEDO);
-
-    vec3 bounce = gain * incomingIrradiance;
-    float luma = dot(bounce, vec3(0.2126, 0.7152, 0.0722));
-    return bounce * (radianceClamp / max(max(radianceClamp, luma), 1.0e-6));
-}
+// GE_DDGIShapeBounce lives in Includes/ddgi_common.glsl (included above) so both
+// trace lanes and the world radiance cache share the exact same hue-preserving
+// gain bound (GE_DDGI_MAX_BOUNCE_ALBEDO) and luminance ceiling (radianceClamp).
 
 #ifndef GE_DDGI_SOFTWARE_TRACE
 
-// Per-material map lookup for the HARDWARE lane, indexed by
-// GPUInstance.materialIndex — the same key ge_ddgiMaterials is indexed by, so
-// one hit does both lookups with one index. The software lane needs no
-// counterpart: its uber-material record already carries these values in the
-// reference's own slots (12 albedo layer, 16 emissive layer, 18/19 uv scale,
-// 20/21 uv offset).
-//
-// ONE uv transform serves both layers, because the software lane's record has
-// exactly one and the two lanes must sample a map at the same place.
-struct GE_DDGIMaterialMapRecord
-{
-    vec4 Layers;       // x = albedo, y = emissive, z = metallic-roughness layer (<0 = none)
-    vec4 UvTransform;  // xy = uv scale, zw = uv offset
-};
+// Per-material map lookup for the hardware lane, indexed by GPUInstance.materialIndex.
 layout(std430, set = 0, binding = 15) readonly buffer DDGIMapTable
 {
     GE_DDGIMaterialMapRecord ge_ddgiMapTable[];
-};
-
-// Per-mesh vertex position fetch via device address (GL_EXT_buffer_reference).
-// Only position is read — DDGI M2 computes a flat geometric (per-triangle)
-// normal from the three hit-triangle vertices rather than fetching the full
-// interleaved vertex attribute stream, which would need per-mesh
-// VertexAttributeFlags awareness this compute context does not have. A flat
-// bounce normal is a standard, visually reasonable simplification for
-// diffuse-only indirect light (Lumen and similar systems make the same
-// trade at this tier).
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer GE_DDGIPositionsF32
-{
-    float values[];
-};
-// 16-bit indices read as packed 32-bit words (two indices per word) rather
-// than a native uint16_t buffer_reference — avoids requiring
-// GL_EXT_shader_explicit_arithmetic_types_int16 (a second, narrower
-// int-width extension beyond the int64 this file already needs), which is
-// less consistently supported than plain ray query on otherwise-capable
-// hardware. Portable across any GL_EXT_buffer_reference-capable GPU.
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer GE_DDGIIndices16Packed
-{
-    uint values[];
-};
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer GE_DDGIIndices32
-{
-    uint values[];
 };
 
 layout(std430, set = 0, binding = 4) readonly buffer DDGIMeshGeometryBuffer
@@ -337,143 +155,66 @@ layout(std430, set = 0, binding = 4) readonly buffer DDGIMeshGeometryBuffer
     GE_MeshGeometryDesc ge_ddgiMeshGeometry[];
 };
 
-uint GE_DDGIFetchIndex(GE_MeshGeometryDesc mesh, uint indexInTriangle)
+// Evaluates direct NEE for one light index against `tlas`. Negative `intensityOverride` uses lp.dirIntensity.w.
+vec3 GE_DDGIEvaluateSingleLightNEE(accelerationStructureEXT tlas, vec3 hitPosWS, vec3 hitNormalWS,
+                                   vec3 albedo, uint lightIdx, float traceBiasWS, float intensityOverride)
 {
-    uint idx = mesh.FirstIndex + indexInTriangle;
-    if (mesh.IndexKind == 0u)
+    GE_DDGILightPacked lp = ge_ddgiLights[lightIdx];
+    if (lp.meta.w == 0u)
+        return vec3(0.0);
+    uint type = lp.meta.x;  // 0=dir,1=point,2=spot,3=emitter proxy,4=area
+    vec3 toLight;
+    float dist = GE_DDGI_T_MAX;
+    if (type == 0u)
     {
-        GE_DDGIIndices16Packed ib = GE_DDGIIndices16Packed(mesh.IndexAddress);
-        uint packed = ib.values[idx >> 1u];
-        return (idx & 1u) == 0u ? (packed & 0xFFFFu) : (packed >> 16u);
+        toLight = normalize(-lp.dirIntensity.xyz);
     }
-    GE_DDGIIndices32 ib = GE_DDGIIndices32(mesh.IndexAddress);
-    return ib.values[idx];
+    else
+    {
+        vec3 delta = lp.posRange.xyz - hitPosWS;
+        dist = length(delta);
+        if (dist < 1e-5 || dist > lp.posRange.w)
+            return vec3(0.0);
+        toLight = delta / dist;
+    }
+    float ndotl = dot(hitNormalWS, toLight);
+    if (ndotl <= 0.0)
+        return vec3(0.0);
+    if (type == 2u)
+    {
+        float cosAngle = dot(normalize(lp.dirIntensity.xyz), -toLight);
+        if (cosAngle < lp.spotParams.x)
+            return vec3(0.0);
+    }
+
+    vec3 origin = hitPosWS + hitNormalWS * traceBiasWS;
+    float shadowT = (type == 0u) ? GE_DDGI_T_MAX : (dist - traceBiasWS * 2.0);
+    if (type == 3u)
+        shadowT = max(dist - lp.areaParams.y - traceBiasWS * 2.0, GE_DDGI_RAY_EPS);
+    // A proxy's light passes transmissive instances (glass) untinted; other lights' rays stop there.
+    uint shadowMask = (type == 3u) ? GE_GI_RAY_MASK_OPAQUE_SHADOW : 0xFFu;
+    rayQueryEXT shadowRq;
+    rayQueryInitializeEXT(shadowRq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                          shadowMask, origin, GE_DDGI_RAY_EPS, toLight, shadowT);
+    while (rayQueryProceedEXT(shadowRq)) { }
+    if (rayQueryGetIntersectionTypeEXT(shadowRq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+        return vec3(0.0);
+
+    float atten = (type == 0u)
+        ? 1.0
+        : GE_DDGILocalLightAttenuation(dist, lp.posRange.w, lp.areaParams.z, lp.areaUp.w);
+    float intensity = (intensityOverride >= 0.0) ? intensityOverride : lp.dirIntensity.w;
+    vec3 radiance = lp.colorAreaWidth.rgb * intensity * atten;
+    return (albedo / GE_DDGI_PI) * radiance * ndotl;
 }
 
-// Fetches vertex `poolVertexIndex` (pool-space, i.e. already includes
-// FirstVertex) position from the interleaved core vertex stream. Position
-// leads every interleaved vertex (VertexAttributeFlags binding-0 contract,
-// same as BlasTriangleGeometry's doc) — reading the first 3 floats of the
-// strided record is always valid regardless of what attributes follow.
-vec3 GE_DDGIFetchPosition(GE_MeshGeometryDesc mesh, uint poolVertexIndex)
-{
-    GE_DDGIPositionsF32 vb = GE_DDGIPositionsF32(mesh.VertexAddress);
-    uint strideFloats = max(mesh.VertexStrideBytes / 4u, 3u);
-    uint base = poolVertexIndex * strideFloats;
-    return vec3(vb.values[base + 0u], vb.values[base + 1u], vb.values[base + 2u]);
-}
-
-// Fetches vertex `poolVertexIndex`'s UV0 from the interleaved core vertex
-// stream. Unlike position (which always leads the record), UV0's offset varies
-// with the mesh's VertexAttributeFlags, so it is published per mesh.
-vec2 GE_DDGIFetchUV0(GE_MeshGeometryDesc mesh, uint poolVertexIndex)
-{
-    GE_DDGIPositionsF32 vb = GE_DDGIPositionsF32(mesh.VertexAddress);
-    uint strideFloats = max(mesh.VertexStrideBytes / 4u, 3u);
-    uint base = poolVertexIndex * strideFloats + mesh.UV0OffsetBytes / 4u;
-    return vec2(vb.values[base + 0u], vb.values[base + 1u]);
-}
-
-// Barycentric-interpolated UV0 at a ray-query hit. `bary` is the pair the
-// ray query reports (weights of vertices 1 and 2; vertex 0 takes the
-// remainder). Returns (0,0) for a mesh with no UV0 stream — the caller's
-// albedo layer is what decides whether that value is ever sampled.
-vec2 GE_DDGITriangleUV(GE_MeshGeometryDesc mesh, uint primitiveIndex, vec2 bary)
-{
-    if (mesh.UV0OffsetBytes == GE_DDGI_NO_UV0)
-        return vec2(0.0);
-    uint i0 = GE_DDGIFetchIndex(mesh, primitiveIndex * 3u + 0u);
-    uint i1 = GE_DDGIFetchIndex(mesh, primitiveIndex * 3u + 1u);
-    uint i2 = GE_DDGIFetchIndex(mesh, primitiveIndex * 3u + 2u);
-    vec2 uv0 = GE_DDGIFetchUV0(mesh, mesh.FirstVertex + i0);
-    vec2 uv1 = GE_DDGIFetchUV0(mesh, mesh.FirstVertex + i1);
-    vec2 uv2 = GE_DDGIFetchUV0(mesh, mesh.FirstVertex + i2);
-    return uv0 * (1.0 - bary.x - bary.y) + uv1 * bary.x + uv2 * bary.y;
-}
-
-// Flat (per-triangle) object-space geometric normal for primitive
-// `primitiveIndex` of `mesh`, transformed to world space by `normalMatrix`.
-vec3 GE_DDGITriangleNormalWS(GE_MeshGeometryDesc mesh, uint primitiveIndex, mat3 normalMatrix)
-{
-    uint i0 = GE_DDGIFetchIndex(mesh, primitiveIndex * 3u + 0u);
-    uint i1 = GE_DDGIFetchIndex(mesh, primitiveIndex * 3u + 1u);
-    uint i2 = GE_DDGIFetchIndex(mesh, primitiveIndex * 3u + 2u);
-    vec3 p0 = GE_DDGIFetchPosition(mesh, mesh.FirstVertex + i0);
-    vec3 p1 = GE_DDGIFetchPosition(mesh, mesh.FirstVertex + i1);
-    vec3 p2 = GE_DDGIFetchPosition(mesh, mesh.FirstVertex + i2);
-    vec3 nOS = cross(p1 - p0, p2 - p0);
-    float len = length(nOS);
-    if (len < 1e-12)
-        return vec3(0.0, 1.0, 0.0);  // degenerate triangle: arbitrary stable fallback, never NaN
-    return normalize(normalMatrix * (nOS / len));
-}
-
-// NEE direct lighting at a hit point: loops the packed light array, shadow-
-// tests each emitting light against `tlas`, and accumulates a Lambertian
-// (albedo/PI) response. Bounded by `lightCount` (ge_ddgiLightHeader.x) — no
-// clustering, since a world-space probe hit has no screen-space cluster to
-// consult; every light in the scene is a candidate. Cost (rays x lights x
-// probes) is the field the M4 "reactivity + budget" milestone is expected
-// to tune.
+// Fallback linear NEE direct lighting over the full light array.
 vec3 GE_DDGIEvaluateDirectNEE(accelerationStructureEXT tlas, vec3 hitPosWS, vec3 hitNormalWS,
                               vec3 albedo, uint lightCount, float traceBiasWS)
 {
-    vec3 origin = hitPosWS + hitNormalWS * traceBiasWS;
     vec3 result = vec3(0.0);
     for (uint i = 0u; i < lightCount; ++i)
-    {
-        GE_DDGILightPacked lp = ge_ddgiLights[i];
-        if (lp.meta.w == 0u)  // castsLight
-            continue;
-        uint type = lp.meta.x;  // 0=dir,1=point,2=spot,3=emitter proxy,4=area
-        vec3 toLight;
-        float dist = GE_DDGI_T_MAX;
-        if (type == 0u)
-        {
-            toLight = normalize(-lp.dirIntensity.xyz);
-        }
-        else
-        {
-            vec3 delta = lp.posRange.xyz - hitPosWS;
-            dist = length(delta);
-            if (dist < 1e-5 || dist > lp.posRange.w)
-                continue;
-            toLight = delta / dist;
-        }
-        float ndotl = dot(hitNormalWS, toLight);
-        if (ndotl <= 0.0)
-            continue;
-        if (type == 2u)  // spot cone — hard cutoff at the outer cone (spotParams.x); the
-                        // inner/outer smoothstep blend the raster path applies is left for
-                        // a later pass, a hard cutoff is still physically defensible for NEE
-        {
-            float cosAngle = dot(normalize(lp.dirIntensity.xyz), -toLight);
-            if (cosAngle < lp.spotParams.x)
-                continue;
-        }
-
-        // A type-3 emitter proxy's CENTER sits inside its own geometry, so a
-        // shadow ray aimed at it is occluded by the emitter itself and every
-        // sample is rejected — the surface goes black instead of lighting the
-        // room. Stop the ray at the proxy's surface (areaParams.z is the source
-        // radius) rather than its centre. Point and spot lights have no such
-        // body and keep the centre-distance cutoff.
-        float shadowT = (type == 0u) ? GE_DDGI_T_MAX : (dist - traceBiasWS * 2.0);
-        if (type == 3u)
-            shadowT = max(dist - lp.areaParams.z - traceBiasWS * 2.0, GE_DDGI_RAY_EPS);
-        rayQueryEXT shadowRq;
-        rayQueryInitializeEXT(shadowRq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
-                              0xFFu, origin, GE_DDGI_RAY_EPS, toLight, shadowT);
-        while (rayQueryProceedEXT(shadowRq)) { }
-        if (rayQueryGetIntersectionTypeEXT(shadowRq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
-            continue;  // occluded
-
-        float atten = (type == 0u)
-            ? 1.0
-            : GE_DDGILocalLightAttenuation(dist, lp.posRange.w, lp.areaParams.z, lp.areaUp.w);
-        vec3 radiance = lp.colorAreaWidth.rgb * lp.dirIntensity.w * atten;
-        result += (albedo / GE_DDGI_PI) * radiance * ndotl;
-    }
+        result += GE_DDGIEvaluateSingleLightNEE(tlas, hitPosWS, hitNormalWS, albedo, i, traceBiasWS, -1.0);
     return result;
 }
 

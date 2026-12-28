@@ -9,6 +9,7 @@
 #include "ECS/Systems.h"
 #include "Types/Types.h"
 
+#include <atomic>
 #include <memory>
 
 namespace GameEngine
@@ -41,6 +42,7 @@ class FarPlacementSystem : public ECS::ISystem
     void ReleaseState();
 
     RenderServices* m_RenderServices = nullptr;
+    std::weak_ptr<std::atomic<bool>> m_ServicesAlive;
     std::unique_ptr<FarPlacementResults> m_Results;
     // The far rows and the part bindings of the followed world; made with the far form feature.
     std::unique_ptr<FarDrawGroups> m_Groups;

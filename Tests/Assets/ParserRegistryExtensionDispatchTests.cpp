@@ -84,7 +84,7 @@ TEST(ParserRegistry, DoesNotProbeParsersForOtherExtensions_ParseAsset)
 
     AssetManager mgr; // not initialized; ParseAsset should return early and not touch it.
     AssetMetadata md{};
-    md.Path = "dummy.bar";
+    md.Path = std::filesystem::path("dummy.bar");
     md.Extension = ".bar";
 
     AssetParseResult r = reg.ParseAsset(md, mgr);

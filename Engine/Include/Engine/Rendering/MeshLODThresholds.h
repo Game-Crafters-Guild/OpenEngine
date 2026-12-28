@@ -60,6 +60,7 @@
 #include <cstdint>
 #include <iterator>
 #include <numbers>
+#include <span>
 #include <string_view>
 
 namespace GameEngine
@@ -144,8 +145,8 @@ inline constexpr float kMinLodError = 0.001f;
 // below the ERROR budget, and crediting that surplus drives the derived
 // threshold toward infinity — 1 / e is unbounded as e -> 0. Two cooked
 // corpora measured 2026-07-25 put every non-sloppy generated level below its
-// slot's floor (ElvenRealm v3: median e ~ 1e-4; Synty AncientEmpire: slot0
-// median 0.0123, max 0.0200), and a floorless mapping would have made the
+// slot's floor (one with a median e ~ 1e-4, the other with a slot0
+// median of 0.0123, max 0.0200), and a floorless mapping would have made the
 // coarser level engage at EVERY on-screen size for 61-100% of them — LOD0
 // unreachable, the exact failure that introduced this floor. A
 // better-than-floor error therefore never engages a level earlier than the
@@ -158,6 +159,12 @@ inline constexpr float kMinLodError = 0.001f;
 // folds weighted attribute deviation, so raising weights inflates every error
 // by roughly the same factor. Change the weights and these together.
 inline constexpr float kLodErrorFloor[] = {0.04f, 0.10f, 0.20f, 0.20f};
+// The floor of a generated chain that poses deform (a skinned mesh). The generator measures its levels in the bind
+// pose, and a stride can open a gap that this pose hides: cloth thinned to few triangles lets the leg under it
+// through. The fewer triangles a level keeps, the farther away it starts.
+inline constexpr float kPosedLodErrorFloor[] = {0.04f, 0.16f, 0.64f, 0.64f};
+// The first level of such a chain that starts by its error only, because the density need does not see that gap.
+inline constexpr std::uint32_t kPosedFirstErrorOnlyLevel = 2;
 // Hard ceiling on any SSE slot's EFFECTIVE coverage switch point, applied in
 // the scatter (where the per-view budget is known). 0.5 is the default
 // LOD0->LOD1 switch (MeshGPURegistry::kDefaultLODThresholds[0]) — the earliest
@@ -179,22 +186,12 @@ inline constexpr float kLodThresholdCeil = static_cast<float>(GE_LOD_THRESHOLD_C
 // flag, never inferred from the error (a degenerate cook can legitimately
 // achieve a sloppy error of exactly 0.0).
 //
-// History: shipped at 0.1; dropped to 0.03 (2026-07-21 triage) when sloppy
-// shells were proven ATTRIBUTE-corrupted — position-only simplify over
-// original indices smeared UVs across atlas islands (rainbow noise) and
-// inherited garbage normals (black facets). Generator v4 rebuilt sloppy
-// levels as attribute-honest own-vertex shells (per-face flat normals,
-// area-dominant island-snapped UVs), deleting the chromatic damage class —
-// yet the cap STAYS 0.03: the re-raise experiment (real 0.06 + emulated
-// 0.05/0.045 at the triage poses) showed the residual artifact class,
-// thin multi-chart props amalgamating into their largest chart (banners
-// fading to plaster-white, moored boats to pale hulls), remains salient
-// down to ~0.03 regardless of shell honesty. The salience floor is a
-// property of one-step LOD chains on that prop family, not of shell
-// quality; raising the cap re-opens the complaint for ~0.3-0.7 ms at the
-// worst pose. Re-raising is a deliberate act gated on real mid LOD levels
-// (the seam-aware mid-tier arc) plus fresh A/B evidence at the triage
-// poses (SloppyCapValuePinnedAtSalienceFloor pins the contract).
+// The cap is a salience floor. Above ~0.03, thin multi-chart props amalgamate
+// into their largest chart (banners fade to plaster-white, moored boats to pale
+// hulls), however honest the shell's attributes are: it is a property of
+// one-step LOD chains on that prop family. A higher cap saves ~0.3-0.7 ms at
+// the worst pose and brings the artifact back, so it needs real mid LOD levels
+// first (SloppyCapValuePinnedAtSalienceFloor pins the contract).
 inline constexpr float kLodSloppyThresholdCap = 0.03f;
 // Strict-descend clamp step: a slot that is not strictly below its predecessor
 // is pulled down to predecessor * this factor (keeps values positive). Shared with
@@ -211,7 +208,7 @@ inline constexpr float kLodThresholdDescendFactor = static_cast<float>(GE_LOD_TH
 // for one mesh shape: the budget a mesh implicitly spent was 0.01 * viewportH *
 // (maxExtent / boundingRadius), i.e. proportional to its own shape factor. That
 // factor spans [2/sqrt(3), 2] by construction, and over the 435 own-vertex
-// AABBs in the ElvenRealm cook (measured 2026-07-25) it ran min 1.16, median
+// AABBs in one cooked corpus (measured 2026-07-25) it ran min 1.16, median
 // 1.54, p90 1.86 — so the old table really spent 10.5 to 18.0 px, median 13.9,
 // at a 902 px viewport. Collapsing that spread to one number is the POINT of
 // the reformulation; which number is a cost/quality choice:
@@ -502,9 +499,10 @@ inline void DeriveLODThresholdsCoverage(const float* lodError,
 // lodError / lodSloppy are indexed by ABSOLUTE LOD level (lodError[0]==0 for
 // LOD0). outThreshold[k] governs leaving LOD k for LOD k+1, so it is derived
 // from the error of LOD k+1:
-//   - SSE slot:  boundingRadius / (max(err, kLodErrorFloor[k]) * maxExtent)
+//   - SSE slot:  boundingRadius / (max(err, errorFloor[k]) * maxExtent)
 //   - sloppy:    min(defaultThresholds[k], kLodSloppyThresholdCap)  [coverage]
 //   - no data (err == 0) or degenerate bounds: defaultThresholds[k] [coverage]
+// errorFloor is kLodErrorFloor, or kPosedLodErrorFloor for a skinned chain.
 // defaultThresholds is the descending fallback table; the coarsest present
 // slot and absent slots stay 0 (always match). All arrays have `maxLods`
 // capacity.
@@ -518,7 +516,7 @@ inline void DeriveLODThresholdsCoverage(const float* lodError,
 // the tuned default table exactly (amendment #13), all in coverage space.
 // Provenance is EXPLICIT — it must never be inferred from error values,
 // because a generated sloppy level can legitimately achieve error 0.0
-// (ElvenRealm v3 corpus: a 1-triangle sloppy cook with error exactly 0.0).
+// (in one cooked corpus: a 1-triangle sloppy cook with error exactly 0.0).
 // Authored chains WITH switch coverages take ApplyAuthoredLODCoverage instead
 // and never reach this path.
 inline std::uint32_t DeriveLODThresholds(const float* lodError,
@@ -529,7 +527,8 @@ inline std::uint32_t DeriveLODThresholds(const float* lodError,
                                          float maxExtent,
                                          const float* defaultThresholds,
                                          std::uint32_t maxLods,
-                                         float* outThreshold)
+                                         float* outThreshold,
+                                         std::span<const float> errorFloor = kLodErrorFloor)
 {
     const bool boundsUsable = boundingRadius > 0.0f && maxExtent > 0.0f;
     std::uint32_t sseSlotMask = 0u;
@@ -565,9 +564,9 @@ inline std::uint32_t DeriveLODThresholds(const float* lodError,
             // as e -> 0, and meshopt routinely stops at the ratio budget with
             // an error far below what the level actually costs to engage.
             const std::uint32_t floorSlot = std::min<std::uint32_t>(
-                k, static_cast<std::uint32_t>(std::size(kLodErrorFloor)) - 1u);
+                k, static_cast<std::uint32_t>(errorFloor.size()) - 1u);
             const float e = std::max(lodError[k + 1u],
-                                     std::max(kMinLodError, kLodErrorFloor[floorSlot]));
+                                     std::max(kMinLodError, errorFloor[floorSlot]));
             outThreshold[k] = boundingRadius / (e * maxExtent);
             sseSlotMask |= 1u << k;
         }

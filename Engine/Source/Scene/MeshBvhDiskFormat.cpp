@@ -4,6 +4,7 @@
 #include "Logger/Logger.h"
 #include "Mathematics/Vector3.h"
 #include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 
 #include <format>
 #include <fstream>
@@ -48,7 +49,7 @@ std::filesystem::path SubmeshCachePath(const std::filesystem::path& cacheRoot,
 // each rejection is logged once.
 bool RejectLoad(const GUID& guid, uint32 submesh, const std::filesystem::path& path, std::string_view reason)
 {
-    Logger::Log::Info("[MeshBvh] disk miss {} submesh {}: {} ({})", guid.ToString(), submesh, reason, path.string());
+    Logger::Log::Info("[MeshBvh] disk miss {} submesh {}: {} ({})", guid.ToString(), submesh, reason, PathToNativeUtf8(path));
     return false;
 }
 
@@ -139,7 +140,7 @@ bool PersistBvh(const std::filesystem::path& cacheRoot,
     Logger::Log::Info("[MeshBvh] persisted {} submesh {} ({} bytes) to {}",
                       modelGuid.ToString(), submesh,
                       sizeof(FileHeader) + bvhBytes.size(),
-                      finalPath.string());
+                      PathToNativeUtf8(finalPath));
     return true;
 }
 
@@ -203,7 +204,7 @@ void InvalidateBvhCacheFiles(const std::filesystem::path& cacheRoot, const GUID&
     const auto dir = AssetCacheDir(cacheRoot, modelGuid);
     std::error_code ec;
     if (std::filesystem::exists(dir, ec) && std::filesystem::remove_all(dir, ec) > 0)
-        Logger::Log::Info("[MeshBvh] removed the cached BVH files of {} ({})", modelGuid.ToString(), dir.string());
+        Logger::Log::Info("[MeshBvh] removed the cached BVH files of {} ({})", modelGuid.ToString(), PathToNativeUtf8(dir));
 }
 
 }

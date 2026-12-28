@@ -4,9 +4,9 @@
 #include "Engine/Rendering/ModelEntityFactory.h"
 
 #include "Assets/ModelAsset.h"
-#include "Components/Animation/AnimatedNodeRef.h"
 #include "Components/Animation/Animator.h"
 #include "Components/Animation/AnimatorRef.h"
+#include "Components/Animation/BoneSocket.h"
 #include "Components/Animation/SkeletonRef.h"
 #include "Components/Hierarchy.h"
 #include "Components/Name.h"
@@ -24,9 +24,12 @@
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/ModelMaterialBridge.h"
 #include "Engine/Rendering/ModelMaterialState/ModelMaterialStateSetup.h"
+#include "Engine/Rendering/ModelNodeCarriers.h"
 #include "Engine/Rendering/ModelRenderSetup.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
 #include "Types/StringId.h"
 
 #include "Logger/Logger.h"
@@ -37,8 +40,6 @@
 #include <format>
 #include <memory>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 
 namespace GameEngine
 {
@@ -149,16 +150,16 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
     }
     result.skinned = hasSkinning;
 
-    // Allocate a per-instance skeleton runtime so each model instance can
-    // animate independently even if they share the same skeleton data. Every
-    // SkeletonRef written below takes its own reference (SkeletonStore.h
-    // ownership rule); this scope holds the construction reference so a
-    // failure path that writes none still releases the runtime.
+    // Each instance has its own runtime: Skin when the model draws a skinned mesh; Pose only when it has clips, because a
+    // still model gets one only on demand (ModelRenderSetup). Each SkeletonRef below takes its own reference; this scope
+    // holds the construction reference, so a failure path that writes none still releases the runtime.
+    const uint32 skeletonId = modelAsset.GetSkeletonId();
+    const SkeletonData* skeleton = Engine::Renderer::SkeletonStore::Instance().Get(skeletonId);
     uint32 instanceRuntimeId = 0;
-    if (hasSkinning && modelAsset.GetSkeletonId() != 0)
+    if (skeletonId != 0 && (hasSkinning || modelAsset.HasAnimations()))
     {
-        auto& skStore = Engine::Renderer::SkeletonStore::Instance();
-        instanceRuntimeId = skStore.CreateRuntime(modelAsset.GetSkeletonId());
+        const SkeletonRuntimeKind kind = hasSkinning ? SkeletonRuntimeKind::Skin : SkeletonRuntimeKind::Pose;
+        instanceRuntimeId = Engine::Renderer::SkeletonStore::Instance().CreateRuntime(skeletonId, kind);
     }
     struct ConstructionRef
     {
@@ -226,10 +227,7 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
         ECS::ComponentBundle rootBundle;
         rootBundle.Add(Components::Transform{});
 
-        Components::Name rootNm{};
-        std::strncpy(rootNm.value, baseName.c_str(), sizeof(rootNm.value) - 1);
-        rootNm.value[sizeof(rootNm.value) - 1] = '\0';
-        rootBundle.Add(rootNm);
+        rootBundle.Add(Components::MakeName(baseName));
 
         rootBundle.Add(ComputeModelBounds(modelAsset));
         rootBundle.Add(farMark);
@@ -243,52 +241,67 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
             rootBundle.Add(animator);
         }
 
+        // The root of a model with a skeleton names its model and owns the instance, so a socket under it finds the
+        // animated model. The root of a skinned model carries no AnimatorRef: the skinned meshes stay the producers of
+        // the pose. The root of a model that draws no skinned mesh is its one producer, so the clip writers find it.
+        const bool rootHasSkeletonRef = skeletonId != 0;
+        if (rootHasSkeletonRef)
+            rootBundle.Add(makeSkeletonRef());
+        if (rootHasSkeletonRef && !hasSkinning)
+        {
+            Components::AnimatorRef animator{};
+            animator.Flags = Components::AnimatorRef::kFlag_Loop;
+            rootBundle.Add(animator);
+        }
+
         result.rootEntity = world.CreateFromBundleHandle(rootBundle);
         if (!result.rootEntity.IsValid())
             return result;
+        if (rootHasSkeletonRef)
+            retainForSkeletonRef();
         if (auto* runtime = Engine::Renderer::SkeletonStore::Instance().GetRuntime(instanceRuntimeId))
             runtime->Source.InstanceOwner = result.rootEntity;
     }
 
-    std::unordered_map<int32, ECS::EntityHandle> sceneNodeEntities;
+    FlatMap<int32, ECS::EntityHandle> sceneNodeEntities;
     if (spawnImportedHelperNodes)
     {
         const auto& importedNodes = modelAsset.GetImportedSceneNodes();
-        sceneNodeEntities.reserve(importedNodes.size());
+        const FlatSet<int32> nodesAboveSkinnedMeshes = NodesAboveSkinnedMeshes(modelAsset);
+        sceneNodeEntities.Reserve(importedNodes.size());
 
         // Bone-ness is membership, not creation order: a parent index absent
         // from importedNodes is a skeleton bone (bones are never imported as
         // helper nodes), while a parent that is present but not yet created
         // this pass must defer, not fall back to the root with its world
         // transform.
-        std::unordered_set<int32> importedNodeIndices;
-        importedNodeIndices.reserve(importedNodes.size());
+        FlatSet<int32> importedNodeIndices;
         for (const auto& imported : importedNodes)
         {
             if (imported.SourceNodeIndex >= 0)
-                importedNodeIndices.insert(imported.SourceNodeIndex);
+                importedNodeIndices.Insert(imported.SourceNodeIndex);
         }
 
         bool madeProgress = true;
-        while (sceneNodeEntities.size() < importedNodes.size() && madeProgress)
+        while (sceneNodeEntities.Size() < importedNodes.size() && madeProgress)
         {
             madeProgress = false;
             for (const auto& imported : importedNodes)
             {
-                if (imported.SourceNodeIndex < 0 || sceneNodeEntities.find(imported.SourceNodeIndex) != sceneNodeEntities.end())
+                if (imported.SourceNodeIndex < 0 || sceneNodeEntities.Contains(imported.SourceNodeIndex))
                     continue;
                 ECS::EntityHandle parentEntity = result.rootEntity;
                 const bool parentIsImportedBone =
                     imported.ParentSourceNodeIndex >= 0
-                    && !importedNodeIndices.contains(imported.ParentSourceNodeIndex)
+                    && !importedNodeIndices.Contains(imported.ParentSourceNodeIndex)
                     && modelAsset.GetSkeletonId() != 0;
                 if (imported.ParentSourceNodeIndex >= 0)
                 {
-                    const auto parentIt = sceneNodeEntities.find(imported.ParentSourceNodeIndex);
-                    if (parentIt == sceneNodeEntities.end() && !parentIsImportedBone)
+                    const ECS::EntityHandle* importedParent = sceneNodeEntities.Find(imported.ParentSourceNodeIndex);
+                    if (!importedParent && !parentIsImportedBone)
                         continue;
-                    if (parentIt != sceneNodeEntities.end())
-                        parentEntity = parentIt->second;
+                    if (importedParent)
+                        parentEntity = *importedParent;
                 }
 
                 ECS::ComponentBundle bundle;
@@ -298,11 +311,12 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
                                                                                         : imported.Transform));
                 bundle.Add(xf);
 
-                Components::Name nm{};
-                const std::string nameStr = imported.Name.empty() ? (baseName + "_node") : imported.Name;
-                std::strncpy(nm.value, nameStr.c_str(), sizeof(nm.value) - 1);
-                nm.value[sizeof(nm.value) - 1] = '\0';
-                bundle.Add(nm);
+                // An unnamed helper takes its node key, the name that its socket selects.
+                const std::string_view key = NodeKeyOf(skeleton, imported.SourceNodeIndex);
+                const std::string nameStr = !imported.Name.empty() ? imported.Name
+                                            : !key.empty()          ? std::string(key)
+                                                                    : baseName + "_node";
+                bundle.Add(Components::MakeName(nameStr));
 
                 if (parentEntity.IsValid())
                 {
@@ -311,34 +325,22 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
                     bundle.Add(parent);
                 }
 
-                bool bundleHasSkeletonRef = false;
-                if (parentIsImportedBone || (modelAsset.GetSkeletonId() != 0 && imported.SourceNodeIndex >= 0))
-                {
-                    const auto skeletonRef = makeSkeletonRef();
-                    bundle.Add(skeletonRef);
-                    bundleHasSkeletonRef = true;
-
-                    Components::AnimatorRef animator{};
-                    animator.Flags = Components::AnimatorRef::kFlag_Loop;
-                    bundle.Add(animator);
-
-                    Components::AnimatedNodeRef nodeRef{};
-                    nodeRef.nodeIndex = static_cast<uint32>(imported.SourceNodeIndex);
-                    bundle.Add(nodeRef);
-                }
+                // A helper follows its node's pose through a factory socket. A helper above a skinned mesh stays plain:
+                // it is in the skinned model's pose subtree, which a socket would cut.
+                if (!key.empty() && !nodesAboveSkinnedMeshes.Contains(imported.SourceNodeIndex))
+                    bundle.Add(NodeSocket(key));
 
                 ECS::EntityHandle entity = world.CreateFromBundleHandle(bundle);
                 if (entity.IsValid())
                 {
-                    if (bundleHasSkeletonRef)
-                        retainForSkeletonRef();
-                    sceneNodeEntities[imported.SourceNodeIndex] = entity;
+                    sceneNodeEntities.InsertOrAssign(imported.SourceNodeIndex, entity);
                     madeProgress = true;
                 }
             }
         }
     }
 
+    NodeCarriers nodeCarriers(world, needsContainerRoot ? result.rootEntity : ECS::EntityHandle{}, skeleton);
     for (uint32 i = 0; i < meshCount; ++i)
     {
         const auto& mesh = modelAsset.GetMesh(i);
@@ -356,40 +358,40 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
             ECS::ComponentBundle bundle;
             bool bundleHasSkeletonRef = false;
 
-            // Transform.
+            // Transform. A rigid part of a node with no helper is an identity child of its node's carrier, so a user's
+            // edit of the part survives a load; with no carrier it takes the node's placement under the root.
+            const ECS::EntityHandle* helper = sourceNodeIndex >= 0 ? sceneNodeEntities.Find(sourceNodeIndex) : nullptr;
+            const bool hasHelper = helper && helper->IsValid();
+            const float* nodePlacement = extraPlacement ? extraPlacement->SourceNodeTransform : mesh.SourceNodeTransform;
+            const ECS::EntityHandle carrier = !mesh.IsSkinned() && sourceNodeIndex >= 0 && !hasHelper
+                                                  ? nodeCarriers.Of(sourceNodeIndex, nodePlacement)
+                                                  : ECS::EntityHandle{};
             Components::Transform xf{};
-            if (!mesh.IsSkinned() && sourceNodeIndex >= 0)
+            if (!mesh.IsSkinned() && sourceNodeIndex >= 0 && !carrier.IsValid())
             {
-                if (sceneNodeEntities.find(sourceNodeIndex) != sceneNodeEntities.end())
+                if (hasHelper)
                     xf = Components::Transform::FromMatrix4x4(Mathematics::Matrix4x4::FromColumnMajor(
                         extraPlacement ? extraPlacement->SourceNodeLocalTransform : mesh.SourceNodeLocalTransform));
                 else
-                    xf = Components::Transform::FromMatrix4x4(Mathematics::Matrix4x4::FromColumnMajor(
-                        extraPlacement ? extraPlacement->SourceNodeTransform : mesh.SourceNodeTransform));
+                    xf = Components::Transform::FromMatrix4x4(Mathematics::Matrix4x4::FromColumnMajor(nodePlacement));
             }
             bundle.Add(xf);
 
             // Name.
             {
-                Components::Name nm{};
                 std::string nameStr = multiSubmesh
                                           ? (baseName + "_submesh" + std::to_string(i))
                                           : baseName;
                 if (extraPlacement)
                     nameStr += "_" + std::to_string(placementIndex);
-                std::strncpy(nm.value, nameStr.c_str(), sizeof(nm.value) - 1);
-                nm.value[sizeof(nm.value) - 1] = '\0';
-                bundle.Add(nm);
+                bundle.Add(Components::MakeName(nameStr));
             }
 
-            // Parent (if this model uses a container root).
-            const auto sceneParentIt = sourceNodeIndex >= 0
-                ? sceneNodeEntities.find(sourceNodeIndex)
-                : sceneNodeEntities.end();
-            if (sceneParentIt != sceneNodeEntities.end() && sceneParentIt->second.IsValid())
+            // Parent: the node's helper or carrier, else the container root.
+            if (hasHelper || carrier.IsValid())
             {
                 Components::Parent parent{};
-                parent.Entity = sceneParentIt->second;
+                parent.Entity = hasHelper ? *helper : carrier;
                 bundle.Add(parent);
             }
             else if (needsContainerRoot && result.rootEntity.IsValid())
@@ -411,7 +413,6 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
                     Components::MorphTargetWeights::kMaxWeights);
                 for (uint32 wi = 0; wi < morph.weightCount && wi < mesh.MorphTargetDefaultWeights.size(); ++wi)
                     morph.weights[wi] = mesh.MorphTargetDefaultWeights[wi];
-                morph.version = 2;
                 morph.sourceMeshId = i;
                 morph.sourceMeshGpuHandleId = mr.meshGpuHandleId;
                 modelGuid.WriteBytes(morph.sourceModelGuid);
@@ -453,21 +454,6 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
                 PopulateMeshRenderer(mr, renderRes, i);
                 bundle.Add(mr);
                 addMorphTargetWeights(mr);
-
-                if (modelAsset.GetSkeletonId() != 0 && sourceNodeIndex >= 0)
-                {
-                    const auto skeletonRef = makeSkeletonRef();
-                    bundle.Add(skeletonRef);
-                    bundleHasSkeletonRef = true;
-
-                    Components::AnimatorRef animator{};
-                    animator.Flags = Components::AnimatorRef::kFlag_Loop;
-                    bundle.Add(animator);
-
-                    Components::AnimatedNodeRef nodeRef{};
-                    nodeRef.nodeIndex = static_cast<uint32>(sourceNodeIndex);
-                    bundle.Add(nodeRef);
-                }
             }
 
             // Bounds.
@@ -508,14 +494,6 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
         }
     }
 
-    auto addName = [](ECS::ComponentBundle& bundle, const std::string& nameStr)
-    {
-        Components::Name nm{};
-        std::strncpy(nm.value, nameStr.c_str(), sizeof(nm.value) - 1);
-        nm.value[sizeof(nm.value) - 1] = '\0';
-        bundle.Add(nm);
-    };
-
     auto addParent = [&](ECS::ComponentBundle& bundle)
     {
         if (!needsContainerRoot || !result.rootEntity.IsValid())
@@ -529,25 +507,23 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
     {
         for (const auto& imported : modelAsset.GetImportedCameras())
         {
-            if (imported.SourceNodeIndex >= 0)
+            if (const ECS::EntityHandle node =
+                    NodeEntityOf(sceneNodeEntities, nodeCarriers, imported.SourceNodeIndex, imported.Transform);
+                node.IsValid())
             {
-                const auto it = sceneNodeEntities.find(imported.SourceNodeIndex);
-                if (it != sceneNodeEntities.end() && it->second.IsValid())
-                {
-                    Components::Camera camera{};
-                    camera.Perspective = imported.Perspective;
-                    camera.FovY = imported.FovY;
-                    camera.OrthographicSize = imported.OrthographicSize;
-                    camera.NearZ = imported.NearZ;
-                    camera.FarZ = imported.FarZ;
-                    world.AddComponentImmediate(it->second, camera);
-                    continue;
-                }
+                Components::Camera camera{};
+                camera.Perspective = imported.Perspective;
+                camera.FovY = imported.FovY;
+                camera.OrthographicSize = imported.OrthographicSize;
+                camera.NearZ = imported.NearZ;
+                camera.FarZ = imported.FarZ;
+                world.AddComponentImmediate(node, camera);
+                continue;
             }
 
             ECS::ComponentBundle bundle;
             bundle.Add(Components::Transform::FromMatrix4x4(Mathematics::Matrix4x4::FromColumnMajor(imported.Transform)));
-            addName(bundle, imported.Name.empty() ? (baseName + "_camera") : imported.Name);
+            bundle.Add(Components::MakeName(imported.Name.empty() ? baseName + "_camera" : imported.Name));
             addParent(bundle);
 
             Components::Camera camera{};
@@ -568,7 +544,7 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
         {
             ECS::ComponentBundle bundle;
             bundle.Add(Components::Transform::FromMatrix4x4(Mathematics::Matrix4x4::FromColumnMajor(imported.Transform)));
-            addName(bundle, imported.Name.empty() ? (baseName + "_light") : imported.Name);
+            bundle.Add(Components::MakeName(imported.Name.empty() ? baseName + "_light" : imported.Name));
             addParent(bundle);
 
             Components::Light light{};
@@ -603,14 +579,12 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
             light.Decay = imported.Decay;
             light.CastsLight = imported.CastsLight;
             light.CastsShadows = imported.CastsShadows;
-            if (imported.SourceNodeIndex >= 0)
+            if (const ECS::EntityHandle node =
+                    NodeEntityOf(sceneNodeEntities, nodeCarriers, imported.SourceNodeIndex, imported.Transform);
+                node.IsValid())
             {
-                const auto it = sceneNodeEntities.find(imported.SourceNodeIndex);
-                if (it != sceneNodeEntities.end() && it->second.IsValid())
-                {
-                    world.AddComponentImmediate(it->second, light);
-                    continue;
-                }
+                world.AddComponentImmediate(node, light);
+                continue;
             }
 
             bundle.Add(light);

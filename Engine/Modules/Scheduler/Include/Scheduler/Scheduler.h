@@ -155,7 +155,11 @@ private:
 // Default implementation ------------------------------------------------
 class DefaultScheduler final : public IScheduler {
 public:
-    DefaultScheduler();
+    // Runs one task. An owner that must contain what its tasks throw passes its own; the
+    // default calls the task.
+    using TaskInvoker = void (*)(std::function<void()>& task);
+
+    explicit DefaultScheduler(TaskInvoker invoker = nullptr);
     ~DefaultScheduler() override = default;
 
     TaskToken ScheduleNext(std::function<void()> fn) override;
@@ -184,6 +188,7 @@ private:
 
     TaskId NextId();
 
+    TaskInvoker m_Invoker = nullptr;
     mutable std::mutex m_Mutex;
     std::unordered_map<TaskId, TaskEntry> m_Entries;
     std::vector<TaskId> m_NextTick;

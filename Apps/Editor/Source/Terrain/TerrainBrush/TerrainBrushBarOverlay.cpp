@@ -7,6 +7,7 @@
 #include "Terrain/TerrainRoleMaterials.h"
 
 #include "AssetCore/GUID.h"
+#include "Components/Hierarchy.h"
 #include "Components/Name.h"
 #include "Components/Terrain/Terrain.h"
 #include "ECS/ECS.h"
@@ -51,6 +52,16 @@ std::string_view NameOf(ECS::World& world, ECS::EntityHandle entity)
         return {};
     const auto* name = world.GetComponent<Components::Name>(entity);
     return name ? std::string_view(name->value) : std::string_view{};
+}
+
+// The name of the terrain of `zone` when that is not `brushTerrain`, the terrain under the brush; empty when it is.
+std::string_view OtherTerrainNameOf(ECS::World& world, ECS::EntityHandle zone, ECS::EntityHandle brushTerrain)
+{
+    const auto* parent = world.GetComponent<Components::Parent>(zone);
+    if (!parent || parent->Entity == brushTerrain)
+        return {};
+    const std::string_view name = NameOf(world, parent->Entity);
+    return name.empty() ? SceneTools::TerrainHandZones::kUnnamedTerrainName : name;
 }
 
 } // namespace
@@ -125,6 +136,7 @@ void TerrainBrushBarOverlay::UpdateBar(Placed& placed)
     {
         placed.Modifiers[index].Zone = placed.Choices[index];
         placed.Modifiers[index].Name.assign(NameOf(world, placed.Choices[index]));
+        placed.Modifiers[index].Terrain.assign(OtherTerrainNameOf(world, placed.Choices[index], terrainEntity));
     }
     bar->SetModifiers(placed.Modifiers, world.GetEntityHandleRun());
     const SceneTools::TerrainStrokeTarget target = brush->NextStrokeTarget();

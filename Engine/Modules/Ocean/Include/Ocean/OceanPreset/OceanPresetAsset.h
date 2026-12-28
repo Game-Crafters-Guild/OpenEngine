@@ -1,17 +1,17 @@
 #pragma once
 
 #include "AssetCore/DataAsset.h"
+#include "AssetCore/GUID.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
+#include "Types/FlatMap.h"
 #include "Types/Types.h"
 #include "Types/StringId.h"
 
-#include <array>
 #include <filesystem>
-#include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -42,30 +42,35 @@ public:
 
     void Set(std::string fieldPath, OceanPresetValue value);
     bool Remove(std::string_view fieldPath);
+    // The value at `fieldPath`, or null. The pointer is valid until the next Set, Remove or ParseJson.
     const OceanPresetValue* Find(std::string_view fieldPath) const;
 
     bool SaveJson(const std::filesystem::path& path, std::string* error = nullptr) const;
     // Reads the values from the text of a .oceanpreset file; false with the reason when it is not valid.
     bool ParseJson(std::string_view text, std::string* error = nullptr);
 
-    // Apply every value under `prefix` (for example "Renderer" or "Surface")
-    // through the registered component reflection table. A field named by one of
-    // the first kOceanPresetOverrideCapacity overrides keeps its scene value; the
-    // override names it by HashStringId of the full preset path, prefix included.
+    // Applies every value under `prefix` (for example "Renderer") through the component's reflected fields, with no
+    // heap request. A field that one of the first kOceanPresetOverrideCapacity overrides names keeps its scene value;
+    // an override names a field by HashStringId of its full preset path, prefix included.
     uint32 Apply(std::string_view prefix, ECS::ComponentTypeId typeId,
                  void* component, size_t componentBytes,
                  std::span<const Components::OceanPresetOverride> overrides) const;
 
 private:
-    // A preset value and the identity an override names its field by, hashed when
-    // the value is set or loaded so Apply compares integers.
+    // A preset value and the full path of its field. m_Values keys each entry by HashStringId of that path, the id that
+    // an override names the field by, so Apply finds a field and compares overrides with no path text.
     struct Entry
     {
+        Entry(std::string fieldPath, OceanPresetValue value);
+
+        std::string FieldPath;
         OceanPresetValue Value;
-        StringId FieldIdentifier = 0;
+        // The asset id that a text value names, read here so Apply parses no text: the null id for empty text. Absent
+        // for text that is not an asset id and for every other value.
+        std::optional<GUID> AssetId;
     };
 
-    std::unordered_map<std::string, Entry> m_Values;
+    FlatMap<StringId, Entry> m_Values;
 };
 
 // The scene overrides of `entity`'s OceanPresetBinding, read in place (the binding
@@ -73,25 +78,6 @@ private:
 // the entity has no binding.
 std::span<const Components::OceanPresetOverride> PresetOverridesOf(const ECS::World& world,
                                                                    ECS::EntityHandle entity);
-
-class OceanPresetInstance
-{
-public:
-    explicit OceanPresetInstance(std::shared_ptr<const OceanPresetAsset> base = {})
-        : m_Base(std::move(base)) {}
-
-    void SetBase(std::shared_ptr<const OceanPresetAsset> base) { m_Base = std::move(base); }
-    std::shared_ptr<const OceanPresetAsset> GetBase() const { return m_Base; }
-    void SetOverride(std::string fieldPath, OceanPresetValue value);
-    bool ResetField(std::string_view fieldPath);
-    void ResetAll();
-    bool IsOverridden(std::string_view fieldPath) const;
-    const OceanPresetValue* Resolve(std::string_view fieldPath) const;
-
-private:
-    std::shared_ptr<const OceanPresetAsset> m_Base;
-    std::unordered_map<std::string, OceanPresetValue> m_Overrides;
-};
 
 } // namespace GameEngine::Ocean
 

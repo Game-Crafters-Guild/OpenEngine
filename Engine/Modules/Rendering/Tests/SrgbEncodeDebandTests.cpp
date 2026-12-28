@@ -243,7 +243,7 @@ TEST(SrgbEncodeDeband, StaircaseCollapsesEdgesAndFlatsSurvive)
 
     // Offscreen dst → outEncoding=1 (manual sRGB): SDR dither step AND the
     // SDR deband threshold, exactly the screen's configuration. The filter is
-    // opt-in (baseline 0), so the test passes the reviewed 6-LSB gate the way
+    // opt-in (baseline 0), so the test passes the default 6-LSB gate the way
     // an enabling DebandEffect volume would.
     const RG::RGPass encodePass = Passes::AddSRGBEncodePassRG(
         frame, src, dst,

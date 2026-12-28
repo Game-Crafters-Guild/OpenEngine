@@ -295,8 +295,8 @@ TEST(SkySunReadout, ASunPlacedByHandHasNoMoonLine)
     EXPECT_EQ(SkyMoonNowLine(EarthDay(51.5f, Rendering::kMarchEquinoxDay, 100000.0f), placedByHand), "");
 }
 
-// Where the sun never rises the moon, which rides the sun's circle, never rises either, at any hour
-// of the night. An Earth card says it of tonight, a Custom card of its path; under a still sun every
+// Where the moon never rises, the card says so with no tie to the sun: the moon has its own
+// declination. An Earth card says it of tonight, a Custom card of its path; under a still sun every
 // hour is night, and there is no night to speak of apart from the day.
 TEST(SkySunReadout, WhereTheMoonNeverRisesTheCardSaysSoInItsOwnWords)
 {
@@ -311,18 +311,17 @@ TEST(SkySunReadout, WhereTheMoonNeverRisesTheCardSaysSoInItsOwnWords)
     polarMidnight.HandoverWeight = 1.0f;
 
     const SkySunDay earth = EarthDay(75.0f, 355, 100000.0f);
-    EXPECT_EQ(SkyMoonNowLine(earth, polarDusk), "The moon does not rise tonight either, so there is no moonlight.");
-    EXPECT_EQ(SkyMoonNowLine(earth, polarMidnight), "The moon does not rise tonight either, so there is no moonlight.");
+    EXPECT_EQ(SkyMoonNowLine(earth, polarDusk), "The moon does not rise tonight, so there is no moonlight.");
+    EXPECT_EQ(SkyMoonNowLine(earth, polarMidnight), "The moon does not rise tonight, so there is no moonlight.");
 
     SkySunDay custom = earth;
     custom.CustomPath = true;
-    EXPECT_EQ(SkyMoonNowLine(custom, polarDusk), "The moon does not rise on this path either: the night has no moonlight.");
-    EXPECT_EQ(SkyMoonNowLine(custom, polarMidnight),
-              "The moon does not rise on this path either: the night has no moonlight.");
+    EXPECT_EQ(SkyMoonNowLine(custom, polarDusk), "The moon does not rise on this path: the night has no moonlight.");
+    EXPECT_EQ(SkyMoonNowLine(custom, polarMidnight), "The moon does not rise on this path: the night has no moonlight.");
 
     SkySunDay still = custom;
     still.Kind = SkySunDayKind::StandsStill;
-    EXPECT_EQ(SkyMoonNowLine(still, polarDusk), "The moon does not rise on this path either: there is no moonlight.");
+    EXPECT_EQ(SkyMoonNowLine(still, polarDusk), "The moon does not rise on this path: there is no moonlight.");
 }
 
 // While the sky hands the light over, the line says which way the night is going: the sun climbs from
@@ -1110,8 +1109,11 @@ TEST(SkySunReadout, OnAPlanetTheDayLinesNameThePlanetsTop)
     EXPECT_EQ(CardAt(StillSkyAt(-90.0f, 9.0f), PlanetP2(), FarSide(), 0.0f).DayLine,
               "At the planet's top (+Y), the sun stands straight below all day.")
         << "a line that names the top says no \"you\"";
-    EXPECT_EQ(CardAt(StillSkyAt(-90.0f, 9.0f), PlanetP2(), FarSide(), 0.0f).MoonLine,
-              "At the planet's top (+Y), the moon does not rise on this path either: there is no moonlight.")
+    // A crescent (arc 0.1) under a sun straight below stands 54 degrees under the horizon all day.
+    Components::SkyEnvironment crescentBelow = StillSkyAt(-90.0f, 9.0f);
+    crescentBelow.MoonArcPosition = 0.1f;
+    EXPECT_EQ(CardAt(crescentBelow, PlanetP2(), FarSide(), 0.0f).MoonLine,
+              "At the planet's top (+Y), the moon does not rise on this path: there is no moonlight.")
         << "the moon line speaks of the top's night, and says so";
     EXPECT_EQ(CardAt(StillSkyAt(-90.0f, 9.0f), FlatWorld(), OnFlatGround(), 0.0f).DayLine,
               "The sun stands directly below you all day.");

@@ -5,18 +5,27 @@ set(EDITOR_SOURCES
     Source/Editor/Application/BuildConfigStatus.cpp
     Source/Editor/Application/EditorVersion.cpp
     Source/Editor/Application/MainWindowTitle.cpp
+    Source/Editor/Application/MainWindowTitleScene.cpp
     Source/Editor/Registries/EditorModuleRegistries.cpp
     Source/EditorApplication/EditorApplication.cpp
     Source/DeviceLossSurfacer.cpp
+    Source/Diagnostics/EditorDumpPath.cpp
+    Source/Diagnostics/HandlerFaultReporter.cpp
     Source/Diagnostics/MainThreadHangWatchdog.cpp
+    Source/Diagnostics/CpuProfile/CpuProfileCsv.cpp
+    Source/Diagnostics/CpuProfile/CpuProfileExport.cpp
+    Source/Diagnostics/CpuProfile/CpuProfileSlowFrames.cpp
+    Source/Panels/CpuProfiler/SlowFrames/SlowFrameMarks.cpp
+    Source/Panels/CpuProfiler/SlowFrames/SlowFrameNavigator.cpp
+    Source/Panels/CpuProfiler/SlowFrames/SlowFrameStrip.cpp
     Source/Diagnostics/FramePhase/FramePhaseHistory.cpp
     Source/Diagnostics/FramePhase/FramePhaseRecorder.cpp
     Source/EditorTreeTitleIconVars.cpp
     Source/Editor/Settings/Render/RenderPipelineSettings.cpp
-    Source/Editor/Assets/AssetRelativePath.cpp
     Source/Editor/BuildExporters/SteamDeck/SteamDeckBuildExporter.cpp
     Source/Editor/BuildExporters/SteamDeck/SteamDeckToolLaunches.cpp
     Source/Editor/BuildExporters/WebBuildExporter.cpp
+    Source/Editor/Settings/BrokenSettingsNotice.cpp
     Source/Editor/Settings/BuildRenderPipelineSettings.cpp
     Source/Editor/Settings/BuildSettingsPage.cpp
     Source/Editor/Settings/BuildSettingsStore.cpp
@@ -26,6 +35,7 @@ set(EDITOR_SOURCES
     Source/Editor/Settings/StartupSettingsPage.cpp
     Source/Editor/Settings/AssetPreviewSettings.cpp
     Source/Editor/Settings/ToggleAppearanceSettings.cpp
+    Source/Editor/Settings/UserSettingsFile.cpp
     Source/Editor/Settings/AudioEnabledSettings.cpp
     Source/Editor/Settings/LodProjectSettingsWriter.cpp
     Source/Editor/Settings/GameUIScaleSettingsPage.cpp
@@ -53,6 +63,7 @@ set(EDITOR_SOURCES
 	Source/Editor/Hierarchy/HierarchyNavigationBar.cpp
 	Source/Editor/Hierarchy/HierarchyRenderLayerEdit.cpp
 	Source/Editor/Hierarchy/HierarchyDataProvider.cpp
+	Source/Editor/Hierarchy/HierarchyRowReader.cpp
 	Source/Editor/Hierarchy/HierarchyReparentRules.cpp
 	Source/Startup/BuiltinAssetSync.cpp
 	Source/Startup/ChannelJobAfterLoad.cpp
@@ -66,18 +77,26 @@ set(EDITOR_SOURCES
 	Source/Automation/UiReplayRunner.cpp
 	Source/Telemetry/RGCsvSidecar.cpp
     Source/Assets/AssetCreation.cpp
+    Source/Assets/AssetDeletePathGuard.cpp
+    Source/Assets/ModelMaterialFiles.cpp
     Source/Assets/CreatedFileSelectionJoin.cpp
     Source/Assets/AssetPipelineCommands.cpp
     Source/Assets/AssetRename.cpp
     Source/Assets/AssetRenameController.cpp
+    Source/Assets/SourceAssetSaveFailure.cpp
+    Source/Assets/SourceFileChange.cpp
     Source/UndoRedo/GenericEditUndo.cpp
     Source/UndoRedo/EntityComponentsEdit.cpp
     Source/UndoRedo/RenameAssetCommand.cpp
+    Source/UndoRedo/ReplayRefusalNotice.cpp
+    Source/UndoRedo/MoveAssetPathsCommand.cpp
+    Source/UndoRedo/NotInTrashNotice.cpp
     Source/UndoRedo/SetAssetMetaValueCommand.cpp
     Source/UndoRedo/Spline/SplinePointEdits.cpp
     Source/UndoRedo/Spline/SplineNetworkRecordCommand.cpp
     Source/Assets/AsyncAssetHelpers.cpp
     Source/Assets/TexturePreparingStatusItem.cpp
+    Source/Editor/Vcs/VcsRemoteOperationStatusItem.cpp
     Source/Editor/Registries/BuiltInStatusBarItems.cpp
     Source/Assets/EntityMaterialTextureAssign.cpp
     Source/Assets/SpriteEntityFactory.cpp
@@ -85,7 +104,9 @@ set(EDITOR_SOURCES
     Source/Editor/Entities/ComponentRemoval.cpp
     Source/Editor/Entities/SkyboxEntityFactory.cpp
     Source/Assets/AssetsBrowserController.cpp
+    Source/Assets/AssetItemLook.cpp
     Source/Assets/AssetsDropDestination.cpp
+    Source/Assets/AssetPathPlacement.cpp
     Source/Assets/SystemFileDrag.cpp
     Source/Assets/AssetsFolderDropRegistry.cpp
     Source/Editor/Assets/EditorAssetActionsInstall.cpp
@@ -96,6 +117,7 @@ set(EDITOR_SOURCES
     Source/Assets/Polyhaven/PolyhavenPlaceholderFactory.cpp
     Source/Assets/Polyhaven/PolyhavenService.cpp
     Source/UI/InlineRenameSession.cpp
+    Source/UI/WindowInteraction.cpp
     Source/UI/SmartFolder/SmartFolder.cpp
     Source/UI/SmartFolder/SmartFolderController.cpp
     Source/UI/SmartFolder/SmartFolderManager.cpp
@@ -106,6 +128,8 @@ set(EDITOR_SOURCES
     Source/Panels/AssetsPanel.cpp
     Source/Panels/TodoPanel.cpp
     Source/Panels/BookmarksPanel.cpp
+    Source/Panels/UndoHistory/HistoryRow.cpp
+    Source/Panels/UndoHistory/HistoryRowPlan.cpp
     Source/Panels/UndoHistory/UndoHistoryPanel.cpp
     Source/Panels/BuildPanel.cpp
     Source/Panels/BuildPanel/StatusText.cpp
@@ -122,7 +146,12 @@ set(EDITOR_SOURCES
     Source/Inspectors/EntityHeader/InspectorEntityNameField.cpp
     Source/Editor/Hierarchy/HierarchyReparent.cpp
     Source/Panels/InspectorPanel.cpp
-    Source/Panels/AssetViewPanel.cpp
+    Source/Panels/Inspector/InspectorComponentSignature.cpp
+    Source/Panels/Inspector/InspectorFocusKeeper.cpp
+    Source/Panels/Inspector/InspectorFrameChecks.cpp
+    Source/Panels/Inspector/InspectorSearchFilter.cpp
+    Source/Panels/AssetView/AssetViewPanel.cpp
+    Source/Panels/AssetView/AssetViewBadgeRow.cpp
     Source/Panels/LogChannelPopover.cpp
     Source/Panels/LogModel.cpp
     Source/Panels/LogPanel.cpp
@@ -137,7 +166,7 @@ set(EDITOR_SOURCES
     Source/Panels/Scribe/ScribeWorkspace.cpp
     Source/Panels/MonitorsPanel.cpp
     Source/Panels/RenderGraphPanel.cpp
-    Source/Panels/CpuProfilerPanel.cpp
+    Source/Panels/CpuProfiler/CpuProfilerPanel.cpp
     Source/Panels/VisualProfilerPanel.cpp
     Source/Panels/BacktraceFrameView.cpp
     Source/Panels/VramPanel.cpp
@@ -148,9 +177,9 @@ set(EDITOR_SOURCES
     Source/Projects/ProjectCatalog.cpp
     Source/Projects/ProjectCatalogService.cpp
     Source/Projects/NewProjectLocation.cpp
+    Source/Projects/ProjectListText.cpp
     Source/Projects/ProjectAcquisition.cpp
     Source/Projects/ProjectStartupScene.cpp
-    Source/Projects/SubprocessStream.cpp
     Source/Panels/SaveSceneAsModal.cpp
     Source/Panels/DownloadInProgressModal.cpp
     Source/Panels/ConfirmActionModal.cpp
@@ -168,6 +197,8 @@ set(EDITOR_SOURCES
     Source/SceneView/SceneViewPanelQuad.cpp
     Source/Panels/SettingsPanel.cpp
     Source/Panels/SettingsPanelTreeScaling.cpp
+    Source/Panels/SettingsDialogs/SettingsImportModal.cpp
+    Source/Panels/SettingsDialogs/ShortcutConflictModal.cpp
 	Source/Panels/CompletionPopup.cpp
 	Source/Panels/Script/ScriptEditorPanel.cpp
 	Source/Panels/Script/ScriptSyntax.cpp
@@ -176,12 +207,15 @@ set(EDITOR_SOURCES
     Source/Panels/ColorPickerPopup.cpp
     Source/Panels/SceneCameraSettingsPopup.cpp
     Source/ColorPicker/ColorPickerPresenter.cpp
-    Source/ColorPicker/ColorPickerScope.cpp
     Source/ColorPicker/ColorPickerWindow/ColorPickerWindow.cpp
     Source/ColorPicker/ColorPickerEditorIntegration.cpp
     Source/ColorPicker/ColorPickerWindow/ColorPickerWindowInput.cpp
 	Source/Panels/DiffPanel.cpp
     Source/Panels/Animation/AnimationWindowPanel.cpp
+    Source/Panels/Animation/AnimationWindowKeyNumbers.cpp
+    Source/Panels/Animation/KeyDrag.cpp
+    Source/Panels/Animation/KeyNumberEdit.cpp
+    Source/Panels/Animation/AnimationWindowUnsavedFiles.cpp
     Source/Panels/Animation/ElementInstanceLedger.cpp
     Source/Panels/MixerPanel.cpp
     Source/Panels/TimelineBarElement.cpp
@@ -195,10 +229,14 @@ set(EDITOR_SOURCES
     Source/Panels/MissingAssetsPanel.cpp
     Source/Panels/PackageManagerPanel.cpp
     Source/MissingAssetTracker.cpp
+    Source/MissingAssets/SceneAssetReader.cpp
+    Source/Assets/AssetsShownByPath.cpp
     Source/Panels/WebPanel.cpp
     Source/PlayMode/PlayModeEntryGate.cpp
+    Source/PlayMode/PlayModeStageLog.cpp
     Source/PlayMode/PlayModeEntryModal.cpp
     Source/PlayMode/PlayModeManager.cpp
+    Source/PlayMode/PlayModeFullscreen.cpp
     Source/PlayMode/PlayModeGameViewFocus.cpp
     Source/PlayMode/ModelAnimationPlayMode.cpp
     Source/PlayMode/AnimationPlayModeHelpers.cpp
@@ -211,10 +249,16 @@ set(EDITOR_SOURCES
     Source/Scene/SceneAutoSaveSettings.cpp
     Source/Scene/SceneBackupRecovery.cpp
     Source/Scene/SceneDocumentManager.cpp
+    Source/Scene/ScenePayloadMoves.cpp
+    Source/Scene/ScenePayloadRoot.cpp
     Source/DrivenFields/DrivenLinesLeftOutLog.cpp
     Source/Scene/SceneLoadProgressOverlay.cpp
     Source/Scene/SceneEditorController.cpp
+    Source/UnsavedDocuments/ChangedFileQuestion.cpp
+    Source/UnsavedDocuments/UnsavedDocumentOwner.cpp
     Source/Scene/SceneThumbnailCapture.cpp
+    Source/Scene/SubsceneChanges/SubsceneChangeNotice.cpp
+    Source/Scene/SubsceneChanges/SubsceneChangeWatch.cpp
     Source/GameView/GameViewController.cpp
     Source/GameView/GameViewMovieCapture.cpp
     Source/GameView/GameViewRenderCoordinator.cpp
@@ -302,14 +346,25 @@ set(EDITOR_SOURCES
 	Source/Inspectors/Vector3Row.cpp
 	Source/Inspectors/BuiltInComponentTraits.cpp
 	Source/Inspectors/BuiltInInspectorRegistration.cpp
+	Source/Inspectors/ComponentClipboard/ClipboardOrigin.cpp
+	Source/Inspectors/ComponentClipboard/ComponentClipboardText.cpp
+	Source/Inspectors/ComponentClipboard/ComponentPaste.cpp
+	Source/Inspectors/ComponentClipboard/PastedGround.cpp
 	Source/Inspectors/ComponentIconClass.cpp
 	Source/Inspectors/ComponentPresets.cpp
 	Source/Inspectors/DefaultComponentInspector.cpp
 	Source/Inspectors/GeneratedEntityNotice.cpp
+	Source/Inspectors/LostSourceNotice.cpp
 	Source/Inspectors/InspectorEntityActivity.cpp
 	Source/Inspectors/InspectorOverrideRows.cpp
 	Source/Inspectors/InspectorSectionHosts.cpp
 	Source/Inspectors/PreservedFieldNotice.cpp
+	Source/Inspectors/UnloadedComponentSections.cpp
+	Source/Inspectors/InspectorComponent/ComponentTitle.cpp
+	Source/Inspectors/SavedComponentSettings/ComponentSettings.cpp
+	Source/Inspectors/SavedComponentSettings/FirstShownValues.cpp
+	Source/Inspectors/SavedComponentSettings/SavedComponentSettings.cpp
+	Source/Inspectors/SavedComponentSettings/UnreadTexts.cpp
 	Source/Inspectors/InspectorComponent/InspectorComponentSection.cpp
 	Source/Inspectors/MeshRendererInspector.cpp
 	Source/Inspectors/ShadowCastingRow.cpp
@@ -324,7 +379,15 @@ set(EDITOR_SOURCES
 	Source/Inspectors/AnimatorInspector.cpp
 	Source/Inspectors/ValueCurveInspector.cpp
 	Source/Inspectors/AnimationPreviewManager.cpp
+	Source/Inspectors/BoneSocket/BoneSocketAuthoringPose.cpp
+	Source/Inspectors/BoneSocket/BoneSocketBoneChoices.cpp
+	Source/Inspectors/BoneSocket/BoneSocketBoneField.cpp
+	Source/Inspectors/BoneSocket/BoneSocketBoneSearchProvider.cpp
+	Source/Inspectors/BoneSocket/BoneSocketInspector.cpp
+	Source/Inspectors/BoneSocket/BoneSocketPosePreview.cpp
 	Source/Inspectors/CameraInspector.cpp
+	Source/Inspectors/EditWindows/EditQuestion.cpp
+	Source/Inspectors/EditWindows/EntityEditWindows.cpp
 	Source/Inspectors/ExposureCompensationCurveRow.cpp
 	Source/Inspectors/LightInspector.cpp
 	Source/Inspectors/LensFlareSourceInspector.cpp
@@ -353,6 +416,7 @@ set(EDITOR_SOURCES
 	Source/Inspectors/RenderPipelineInspector.cpp
 	Source/Sky/SkyEnvironment/SkyEnvironmentInspector.cpp
 	Source/Inspectors/DayOfYearText.cpp
+	Source/Sky/SkyAerosolRows.cpp
 	Source/Sky/SkyDayCurveRow.cpp
 	Source/Inspectors/LuxText.cpp
 	Source/Sky/SkySun/SkySunCurveReference.cpp
@@ -377,7 +441,11 @@ set(EDITOR_SOURCES
 	Source/Inspectors/Particles/ParticleParameterFields.cpp
 	Source/Inspectors/Particles/ParticleProcessorSearchProvider.cpp
 	Source/Inspectors/Particles/ParticleEmitterStackSection.cpp
+	Source/Inspectors/Particles/ParticleTargetSection.cpp
 	Source/Inspectors/Particles/ParticleStack/ParticleStackReference.cpp
+	Source/Inspectors/Particles/ParticleSheet/ParticleSheetReference.cpp
+	Source/Inspectors/Particles/ParticleSheet/ParticleSheetCreation.cpp
+	Source/Inspectors/Particles/ParticleSheet/ParticleSheetInspector.cpp
 	Source/Inspectors/Particles/ParticleRendererInspector.cpp
 	Source/Inspectors/PostProcessVolumeInspector.cpp
 	Source/Inspectors/WindVolumeInspector.cpp
@@ -453,7 +521,12 @@ set(EDITOR_SOURCES
 	Source/Terrain/TerrainRule/TerrainRuleAddSearchProvider.cpp
 	Source/Terrain/TerrainRule/TerrainRuleEdit.cpp
 	Source/Terrain/TerrainInteractiveModifierEdit.cpp
+	Source/Terrain/ChangedTerrainFile.cpp
+	Source/Terrain/GroundFile.cpp
 	Source/Terrain/Planet/PlanetHeightLayerSaver.cpp
+	Source/Terrain/Planet/PlanetLayerReferences.cpp
+	Source/Terrain/Planet/PlanetSculptStrokeCommand.cpp
+	Source/Terrain/SharedSculptNotice.cpp
 	Source/Terrain/TerrainZonePayloadSaver.cpp
 	Source/Sky/SkyEnvironment/SkyEnvironmentComponentTraits.cpp
 	Source/Sky/SkyEnvironment/SkyEnvironmentCreation.cpp
@@ -465,6 +538,10 @@ set(EDITOR_SOURCES
 	Source/Sky/SkySun/SkySunPathSwitch.cpp
 	Source/Sky/SkyEnvironment/SkyEnvironmentEdit.cpp
 	Source/Inspectors/Spline/SplineInspector.cpp
+	Source/Inspectors/Spline/PointList/SplinePointFields.cpp
+	Source/Inspectors/Spline/PointList/SplinePointList.cpp
+	Source/Inspectors/Spline/PointList/SplinePointSection.cpp
+	Source/Inspectors/Spline/PointList/SplinePointTarget.cpp
 	Source/Inspectors/SplineFence/SplineFenceInspector.cpp
 	Source/Inspectors/SplineFence/SplineFencePartRow.cpp
 	Source/Inspectors/SplineFence/SplineFencePreview.cpp
@@ -538,15 +615,25 @@ set(EDITOR_SOURCES
 	# VCS glue (provider-agnostic; providers live in Packages/*-vcs)
 	Source/VersionControl/EditorVersionControlService.cpp
 	Source/VersionControl/EditorVersionControlUi.cpp
+	Source/VersionControl/SceneLockQuery.cpp
+	Source/VersionControl/SceneVersionControl.cpp
+	Source/VersionControl/SceneDiff/SceneBaselineRevert.cpp
 	Source/VersionControl/SceneDiff/SceneDiff.cpp
 	Source/VersionControl/SceneDiff/SceneDiffLiveOverlay.cpp
 	Source/VersionControl/SceneDiff/SceneDiffVcs.cpp
+	Source/VersionControl/SceneDiff/SceneEntityReader.cpp
+	Source/VersionControl/SceneDiff/SceneSections.cpp
 	Source/VersionControl/Ui/HierarchyVcsController.cpp
+	Source/VersionControl/Ui/SceneIdScan.cpp
 	Source/VersionControl/Ui/InspectorVcsController.cpp
 	Source/VersionControl/Ui/VcsCommitDialog.cpp
 	Source/VersionControl/Ui/VcsLogViewer.cpp
 
 	# Scene View tools + gizmos (GridGizmo, GizmoRenderContext-backed line/mesh accumulation, etc.).
+	Source/SceneView/Gizmos/GizmoLineShape.cpp
+	Source/SceneView/Gizmos/GizmoOverlayPass.cpp
+	Source/SceneView/Gizmos/GizmoOverlayStreams.cpp
+	Source/SceneView/Gizmos/GizmoUnitCircle.cpp
 	Source/SceneView/SceneViewGizmoThickLines.cpp
 	Source/SceneView/SceneViewGizmos.cpp
 	Source/SceneView/SceneViewTransformTool.cpp
@@ -570,6 +657,7 @@ set(EDITOR_SOURCES
 	Source/Terrain/TerrainBrush/TerrainBrushPointerHold.cpp
 	Source/Terrain/TerrainBrush/TerrainHandZones.cpp
 	Source/Terrain/TerrainBrush/TerrainHandZoneStroke.cpp
+	Source/Terrain/TerrainBrush/TerrainStrokeSaving.cpp
 	Source/Terrain/TerrainBrush/TerrainBrushBar.cpp
 	Source/Terrain/TerrainBrush/TerrainBrushBarOverlay.cpp
 	Source/SceneView/MeasureSceneGizmo.cpp
@@ -579,6 +667,7 @@ set(EDITOR_SOURCES
 	Source/SceneView/SplineTool/SplineSceneGizmo.cpp
 	Source/SceneView/SplineTool/SplineJunctionMarkers.cpp
 	Source/SceneView/SplineTool/SplineDrapePolylines.cpp
+	Source/SceneView/SplineTool/SplineDrapeCache.cpp
 	Source/SceneView/SceneViewDropPlacement.cpp
 	Source/SceneView/SceneViewport/SceneViewHoverPill.cpp
 	Source/SceneView/SceneViewport/SceneViewport.cpp
@@ -635,6 +724,7 @@ set(EDITOR_SOURCES
 	Source/Terrain/TerrainBrush/TerrainBrushToolStripEntry.cpp
 	Source/Terrain/TerrainPanel/TerrainModifierRow.cpp
 	Source/Terrain/TerrainPanel/TerrainPanel.cpp
+	Source/Terrain/TerrainEditorHooks.cpp
 	Source/Terrain/TerrainPresence.cpp
 	Source/SceneView/SceneViewProjection.cpp
 	Source/SceneView/SceneViewAutoExposure.cpp
@@ -668,6 +758,7 @@ set(EDITOR_SOURCES
 	Source/Prefabs/PrefabOverridesList/DiscardStaleOverrideCommand.cpp
 	Source/Prefabs/PrefabOverridesList/PrefabOverridesList.cpp
 	Source/Prefabs/PrefabOverridesList/PrefabOverridesListModel.cpp
+	Source/Prefabs/InstanceEntryWatch.cpp
 	Source/Prefabs/PrefabBar.cpp
 	Source/Prefabs/PrefabEditorRegistration.cpp
 	Source/Prefabs/PrefabHierarchyRows.cpp
@@ -695,6 +786,7 @@ set(EDITOR_SOURCES
 	Source/DebugServer/BuildStatusReport.cpp
 	Source/DebugServer/Components/ComponentValueReader.cpp
 	Source/DebugServer/Components/FieldValueReaders.cpp
+	Source/DebugServer/Components/ParentWrite.cpp
 	Source/DebugServer/Components/SchemaComponentApply.cpp
 	Source/DebugServer/AI/AiDebugHandlers.cpp
 	Source/DebugServer/AI/AiTraceReport.cpp
@@ -717,7 +809,9 @@ set(EDITOR_SOURCES
 	Source/DebugServer/WindDebugHandlers.cpp
 	Source/DebugServer/JobSystem/JobSystemDebugHandlers.cpp
 	Source/DebugServer/JobSystem/JobSystemReport.cpp
+	Source/DebugServer/SplineRecipe/SplineRecipeDebugHandlers.cpp
 	Source/DebugServer/MemoryDebugHandlers.cpp
+	Source/DebugServer/UndoDebugHandlers.cpp
 	Source/DebugServer/NavigationDebugHandlers.cpp
 	Source/DebugServer/SystemWaveTraceReport.cpp
 	Source/DebugServer/EcsSystemTimesReport.cpp
@@ -726,8 +820,11 @@ set(EDITOR_SOURCES
 	Source/DebugServer/GpuProfiler/GpuProfilerReport.cpp
 	Source/DebugServer/MarkupDebugHandlers.cpp
 	Source/DebugServer/SkyDebugHandlers.cpp
+	Source/DebugServer/GIReference/GIReferenceCaptureContract.cpp
+	Source/DebugServer/GIReference/GIReferenceDebugHandlers.cpp
 	Source/DebugServer/SunGlareDebugHandlers.cpp
 	Source/DebugServer/ThumbnailDebugHandlers.cpp
+	Source/DebugServer/PublishPackageRequest.cpp
 	Source/DebugServer/Parallax/ParallaxDebugHandlers.cpp
 	Source/DebugServer/Parallax/ParallaxStepsViewRequest.cpp
 	Source/DebugServer/InjectedInput.cpp
@@ -743,6 +840,7 @@ set(EDITOR_SOURCES
 	Source/DebugServer/RenderGraphResourceFilter.cpp
 	Source/DebugServer/ScreenshotCaptureWait.cpp
 	Source/DebugServer/ScrollSequence.cpp
+	Source/DebugServer/SettingsPageRequest.cpp
 	Source/DebugServer/Terrain/PlanetPageOverlayHandler.cpp
 	Source/DebugServer/Terrain/TerrainDebugHandlers.cpp
 	Source/DebugServer/Terrain/TerrainStrokeTarget.cpp
@@ -767,6 +865,7 @@ set(EDITOR_HEADERS
 	Source/DebugServer/LogQueryReport.h
 	Source/DebugServer/BuildStatusReport.h
 	Source/DebugServer/Components/ComponentValueReader.h
+	Source/DebugServer/Components/ParentWrite.h
 	Source/DebugServer/Components/SchemaComponentApply.h
 	Source/DebugServer/AI/AiDebugHandlers.h
 	Source/DebugServer/DebugHandlers.h
@@ -792,6 +891,7 @@ set(EDITOR_HEADERS
 	Source/DebugServer/FramePhase/FramePhaseReport.h
 	Source/DebugServer/GpuProfiler/GpuProfilerReport.h
 	Source/DebugServer/SkyDebugHandlers.h
+	Source/DebugServer/GIReference/GIReferenceDebugHandlers.h
 	Source/DebugServer/Parallax/ParallaxDebugHandlers.h
 	Source/DebugServer/Parallax/ParallaxStepsViewRequest.h
 	Source/DebugServer/InjectedInput.h
@@ -806,6 +906,7 @@ set(EDITOR_HEADERS
 	Source/DebugServer/SceneDegradedReport.h
 	Source/DebugServer/RenderGraphResourceFilter.h
 	Source/DebugServer/ScrollSequence.h
+	Source/DebugServer/SettingsPageRequest.h
 	Source/DebugServer/Terrain/TerrainDebugHandlers.h
 	Source/DebugServer/Terrain/TerrainStrokeTarget.h
 	Source/DebugServer/UITreeDump.h
@@ -834,15 +935,23 @@ set(EDITOR_HEADERS
 	Include/Editor/Registries/AssetOpenerRegistry.h
 	Include/Editor/Registries/BuiltInStatusBarItems.h
 	Include/Editor/Registries/StatusBarItemRegistry.h
+	Include/Editor/Vcs/VcsRemoteOperationStatusItem.h
 	Include/Editor/Settings/EditorHiDpiPlatformSettings.h
 	Include/Editor/Settings/CurveEditorSettings.h
+	Include/Editor/Settings/SettingsFiles.h
 	Include/Editor/Settings/SettingsStore.h
 	Include/Editor/Settings/AudioEnabledSettings.h
     Include/EditorInputActions.h
-    Include/UndoRedo/CreateTextFileCommand.h
+    Include/UndoRedo/CreateAssetFileCommand.h
     Include/UndoRedo/GenericEditUndo.h
     Include/UndoRedo/RenameAssetCommand.h
+    Include/UndoRedo/MoveAssetPathsCommand.h
+    Include/UndoRedo/NotInTrashNotice.h
+    Include/UndoRedo/SavedReferences.h
     Include/UndoRedo/SetAssetMetaValueCommand.h
+    Include/UndoRedo/UndoCompoundScope.h
+    Include/UndoRedo/UndoTrash/UndoTrash.h
+    Include/UndoRedo/UndoTrash/UndoTrashSweep.h
     Source/Inspectors/Model/ModelRigButtons.h
     Source/Inspectors/Model/ModelRigFile.h
     Include/Inspectors/ShipRules/SetShipRuleCommand.h
@@ -854,6 +963,7 @@ set(EDITOR_HEADERS
     Include/Inspectors/FarRepresentation/FarRepresentationInspectors.h
     Include/UndoRedo/DeleteAssetPathsCommand.h
     Include/PlayMode/PlayModeManager.h
+    Source/PlayMode/PlayModeFullscreen.h
     Source/PlayMode/PlayModeGameViewFocus.h
     Include/PlayMode/RuntimeInputConnection.h
     Include/PlayMode/PlayButtonMenu.h
@@ -869,10 +979,20 @@ set(EDITOR_HEADERS
 	Include/Inspectors/Navigation/NavigationAgentInspector.h
 	Include/Inspectors/Navigation/NavigationSurfaceInspector.h
 	Include/Inspectors/SkinnedMeshRendererInspector.h
+	Source/Inspectors/BoneSocket/BoneSocketAuthoringPose.h
+	Source/Inspectors/BoneSocket/BoneSocketBoneChoices.h
+	Source/Inspectors/BoneSocket/BoneSocketBoneField.h
+	Source/Inspectors/BoneSocket/BoneSocketBoneSearchProvider.h
+	Include/Inspectors/BoneSocket/BoneSocketInspector.h
+	Source/Inspectors/BoneSocket/BoneSocketPosePreview.h
 	Include/Inspectors/ValueCurveInspector.h
 	Include/Inspectors/CameraInspector.h
+	Include/Inspectors/EditWindows/EditQuestion.h
+	Include/Inspectors/EditWindows/EditWindowScope.h
+	Include/Inspectors/EditWindows/EntityEditWindows.h
 	Include/Inspectors/ExposureCompensationCurveRow.h
 	Include/Inspectors/LightInspector.h
+	Include/Inspectors/VolumetricCloudsShadowRows.h
 	Include/Inspectors/MeasureInspector.h
 	Include/Inspectors/Physics/PhysicsBodyInspector.h
 	Include/Inspectors/CharacterControllerInspector.h
@@ -913,7 +1033,10 @@ set(EDITOR_HEADERS
 	Include/Inspectors/Particles/ParticleProcessorSearchProvider.h
 	Include/Inspectors/Particles/ParticleStack/ParticleStackInspector.h
 	Include/Inspectors/Particles/ParticleEmitterStackSection.h
+	Include/Inspectors/Particles/ParticleTargetSection.h
 	Include/Inspectors/Particles/ParticleStack/ParticleStackReference.h
+	Include/Inspectors/Particles/ParticleSheet/ParticleSheetReference.h
+	Include/Inspectors/Particles/ParticleSheet/ParticleSheetRegistration.h
 	Include/Inspectors/Particles/ParticleRendererInspector.h
 	Include/Inspectors/WindVolumeInspector.h
 	Include/Inspectors/AudioInspector.h
@@ -926,6 +1049,7 @@ set(EDITOR_HEADERS
 	Include/UI/InspectorSection.h
 	Include/UI/EditorSearchBars.h
 	Include/UI/InlineRenameSession.h
+	Include/UI/WindowInteraction.h
 	Include/UI/UniversalSearchProvider.h
 	Include/Search/UniversalSearchController.h
 	Include/Packages/PackageManagerController.h
@@ -959,7 +1083,9 @@ set(EDITOR_HEADERS
     Include/Assets/AssetRename.h
     Include/Assets/AssetRenameController.h
     Include/Assets/AssetsBrowserController.h
+    Include/Assets/AssetItemLook.h
     Include/Assets/AssetsDropDestination.h
+    Include/Assets/AssetPathPlacement.h
     Include/Assets/AssetsFolderDropRegistry.h
     Include/Editor/Assets/EditorAssetActionsInstall.h
     Include/Assets/AssetsDataProviders.h
@@ -974,9 +1100,10 @@ set(EDITOR_HEADERS
     Include/Panels/TodoPanel.h
     Include/Panels/BookmarksPanel.h
     Include/Panels/BuiltInPanelTypes.h
+    Include/Panels/UndoHistory/HistoryRow.h
+    Include/Panels/UndoHistory/HistoryRowPlan.h
     Include/Panels/UndoHistory/UndoHistoryPanel.h
 		Include/Panels/HierarchyPanel.h
-		Include/Editor/Entities/CopiedEntityRuntimeRefs.h
 		Include/Editor/Entities/EntityDuplicate.h
 		Include/Editor/Hierarchy/HierarchyEntity/HierarchyEntityIcon.h
     Include/Panels/LogChannelPopover.h
@@ -991,6 +1118,8 @@ set(EDITOR_HEADERS
     Include/Panels/RenameLayoutModal.h
     Include/Panels/CameraCustomAspectModal.h
     Include/Panels/AddTagModal.h
+    Include/Panels/SettingsDialogs/SettingsImportModal.h
+    Include/Panels/SettingsDialogs/ShortcutConflictModal.h
     Include/Scripting/EditorScriptMenuRegistry.h
 	Include/Panels/InspectorPanel.h
     Include/Panels/PlayModeChangeReviewModal.h
@@ -1036,7 +1165,6 @@ set(EDITOR_HEADERS
 	Include/Panels/ColorPickerPopup.h
 	Include/Panels/SceneCameraSettingsPopup.h
 	Include/ColorPicker/ColorPickerPresenter.h
-	Include/ColorPicker/ColorPickerScope.h
 	Include/ColorPicker/ColorPickerWindow/ColorPickerWindow.h
 	Include/ColorPicker/ColorPickerContext.h
 	Source/ColorPicker/ColorPickerWindow/ColorPickerWindowInput.h
@@ -1053,11 +1181,16 @@ set(EDITOR_HEADERS
 	Include/Panels/UIDemoPanel.h
 	Include/Panels/MissingAssetsPanel.h
 	Include/MissingAssetTracker.h
+	Include/MissingAssets/SceneAssetReader.h
+	Include/Assets/AssetsShownByPath.h
 	Include/Panels/WebPanel.h
     Include/Scene/DefaultSceneEntities.h
     Include/Scene/SceneBackupRecovery.h
     Include/Scene/SceneDocumentManager.h
+    Include/Scene/ScenePayloadMoves.h
+    Include/Scene/ScenePayloadRoot.h
     Include/Scene/SceneEditorController.h
+    Include/Scene/SceneFileVersion.h
     Include/Scene/SceneThumbnailCapture.h
     Include/Scene/SceneWorldSnapshot.h
     Include/GameView/GameViewController.h
@@ -1133,11 +1266,17 @@ set(EDITOR_HEADERS
 # export ABI — presupposes dynamic linking the target does not have.
 set(EDITOR_SDK_SOURCES
 	Source/Editor/Registries/AssetOpenerRegistry.cpp
+	Source/UndoRedo/History/HistoryAssetFile.cpp
 	Source/UndoRedo/History/HistoryComponentTargets.cpp
+	Source/UndoRedo/History/HistoryFileStep.cpp
 	Source/UndoRedo/History/HistoryGraph.cpp
+	Source/UndoRedo/History/HistoryReplayScope.cpp
 	Source/UndoRedo/History/HistoryValueFormatter.cpp
 	Source/UndoRedo/History/HistoryWorldRef.cpp
+	Source/UndoRedo/SavedReferences.cpp
+	Source/UndoRedo/Spline/CopiedSpline.cpp
 	Source/UndoRedo/UndoRedoService.cpp
+	Source/UndoRedo/UndoTrash/UndoTrash.cpp
 	Source/Editor/Registries/BuildExporterRegistry.cpp
 	Source/Editor/Registries/DebugRequestGateRegistry.cpp
 	Source/Editor/Registries/EditorPluginRegistry.cpp
@@ -1156,6 +1295,7 @@ set(EDITOR_SDK_SOURCES
 	# UI/InfoCard.h reads it, and package modules build cards through that.
 	Source/Editor/Settings/InfoCardAppearanceSettings.cpp
 	Source/Editor/Vcs/EditorVcsProviderRegistry.cpp
+	Source/Editor/Vcs/VcsRemoteOperationRunner.cpp
 	# Inspector row rules that are pure functions of a material document, and
 	# the by-name hand-off of its textures to the runtime material — in the SDK
 	# so a headless test target can link and assert them.
@@ -1177,9 +1317,14 @@ set(EDITOR_SDK_SOURCES
 	Source/EditorPaths.cpp
 	# The layout loader and its text cache, in the SDK so every control that loads a layout shares one cache.
 	Source/UI/ControlLayoutLoader.cpp
+	Source/Editor/Settings/SettingsFiles.cpp
 	Source/Editor/Settings/SettingsStore.cpp
 	Source/InspectorRegistry.cpp
 	Source/Picking/EditorPickProviders.cpp
+	Source/Assets/AssetFileLook.cpp
+	Source/Assets/DocumentFile.cpp
+	Source/Assets/FollowedAsset.cpp
+	Source/Assets/FollowedAssetPath.cpp
 	Source/Assets/AssetSearch/AssetSearchProvider.cpp
 	Source/Assets/AssetSearch/AssetSearchRows.cpp
 	Source/Assets/AssetSearch/AssetSearchCounts.cpp
@@ -1195,6 +1340,8 @@ set(EDITOR_SDK_SOURCES
 	# offers choices as tiles and lists its setup steps.
 	Source/UI/Controls/PictureChoiceField.cpp
 	Source/UI/Controls/SetupStepList.cpp
+	# The status dot, in the SDK so a package panel shows a setup's state with the step marks' colors.
+	Source/UI/Controls/StatusDot.cpp
 	# The item size slider and the Resize Items gesture binding it reads, in the SDK so a
 	# package panel sizes its items with the same control and gesture as the built-in views.
 	Source/UI/Controls/ItemSizeSlider.cpp
@@ -1202,11 +1349,18 @@ set(EDITOR_SDK_SOURCES
 	Source/EditorInputActions.cpp
 	Source/UI/Controls/ReorderableSectionList.cpp
 	Source/UI/Controls/InspectorActionButton.cpp
+	Source/Inspectors/EditWindows/EditWindowScope.cpp
 	Source/UI/Controls/InspectorPickerButton.cpp
 	Source/UI/Controls/EntityLink.cpp
 	Source/UI/EntityField.cpp
 	Source/Editor/Entities/EntityDisplayName.cpp
 )
+
+if(EMSCRIPTEN)
+	list(APPEND EDITOR_SDK_SOURCES Source/UndoRedo/UndoTrash/UndoTrashSweep_Web.cpp)
+else()
+	list(APPEND EDITOR_SDK_SOURCES Source/UndoRedo/UndoTrash/UndoTrashSweep_Native.cpp)
+endif()
 
 # Vendored miniz, behind Editor/ZipArchiveReader.h: one static library, compiled quietly like
 # the engine's other vendored libraries. EditorSDK links it privately, so the SDK exports none
@@ -1317,7 +1471,9 @@ if(EMSCRIPTEN)
 		${CMAKE_SOURCE_DIR}/Engine/Modules/NativeScripting/GameSDK/Include
 	)
 	target_compile_features(WebEditor PRIVATE cxx_std_20)
-	target_link_libraries(WebEditor PRIVATE Engine Types Mathematics Noise Events AssetDatabaseSqlite EditorMiniz)
+	# WebFileSystem: the editor keeps its projects in the browser's storage.
+	target_link_libraries(WebEditor PRIVATE Engine Types Mathematics Noise Events AssetDatabaseSqlite EditorMiniz
+		WebFileSystem)
 	if(TARGET nlohmann_json::nlohmann_json)
 		target_link_libraries(WebEditor PRIVATE nlohmann_json::nlohmann_json)
 	endif()
@@ -1372,6 +1528,7 @@ if(EMSCRIPTEN)
 	set(_ge_webeditor_cook_stamp ${CMAKE_BINARY_DIR}/WebEditorShaders.stamp)
 	file(GLOB _ge_webeditor_desktop_shaderpkgs CONFIGURE_DEPENDS
 		"${GE_WEB_SHADERPKG_DIR}/*.shaderpkg")
+	ge_track_file_list(_ge_webeditor_desktop_shaderpkgs web-editor-shaderpkgs)
 	# Every module root ResolveShaderSource searches, not just Rendering/Shaders:
 	# a package whose sources another module owns (VolumetricClouds) would
 	# otherwise cook once and never again, and that staleness surfaces only as
@@ -1381,6 +1538,7 @@ if(EMSCRIPTEN)
 		${CMAKE_SOURCE_DIR}/Engine/Modules/*/Shaders/*.frag
 		${CMAKE_SOURCE_DIR}/Engine/Modules/*/Shaders/*.comp
 		${CMAKE_SOURCE_DIR}/Engine/Modules/*/Shaders/*.glsl)
+	ge_track_file_list(_ge_webeditor_shader_sources web-editor-shader-sources)
 	if(GE_WEB_SHADERPKG_DIR AND GE_PYTHON3)
 		add_custom_command(OUTPUT ${_ge_webeditor_cook_stamp}
 			COMMAND ${GE_PYTHON3} ${CMAKE_SOURCE_DIR}/Tools/Web/builtin_shader_cook.py
@@ -1454,6 +1612,10 @@ if(EMSCRIPTEN)
 		${CMAKE_SOURCE_DIR}/Packages/eztree/Assets/*.material)
 	file(GLOB_RECURSE _ge_webeditor_eztree_shaders CONFIGURE_DEPENDS
 		${CMAKE_SOURCE_DIR}/Packages/eztree/Assets/Shaders/*)
+	set(_ge_webeditor_material_inputs
+		${_ge_webeditor_seed_materials} ${_ge_webeditor_ddgi_materials}
+		${_ge_webeditor_eztree_materials} ${_ge_webeditor_eztree_shaders})
+	ge_track_file_list(_ge_webeditor_material_inputs web-editor-materials)
 	if(GE_WEB_MATERIAL_COOK AND GE_PYTHON3)
 		add_custom_command(OUTPUT ${_ge_webeditor_material_stamp}
 			# Rebuilt from nothing: the cache is content-addressed, so stale
@@ -1491,9 +1653,7 @@ if(EMSCRIPTEN)
 				${GE_WEB_MATERIAL_COOK}
 				${CMAKE_SOURCE_DIR}/Tools/ShaderCook/shadercook.py
 				${_ge_webeditor_shader_sources}
-				${_ge_webeditor_seed_materials} ${_ge_webeditor_ddgi_materials}
-				${_ge_webeditor_eztree_materials}
-				${_ge_webeditor_eztree_shaders}
+				${_ge_webeditor_material_inputs}
 			COMMENT "Cooking the web editor's material variants (seed project + built-in default PBR)"
 			VERBATIM)
 	else()
@@ -1666,10 +1826,6 @@ if(EMSCRIPTEN)
 		"SHELL:--exclude-file *_normal.png"
 		"SHELL:--preload-file ${GE_WEB_TREE_ALBEDO_DIR}/leaves@/Packages/eztree/Assets/Textures/EZTree/leaves"
 		"SHELL:--preload-file ${GE_WEB_TREE_ALBEDO_DIR}/bark@/Packages/eztree/Assets/Textures/EZTree/bark"
-		# Stored-identity paths are lowercase (`textures/eztree/leaves/...`).
-		# MEMFS is case-sensitive, so alias albedo bytes at that spelling.
-		"SHELL:--preload-file ${GE_WEB_TREE_ALBEDO_DIR}/leaves@/Packages/eztree/Assets/textures/eztree/leaves"
-		"SHELL:--preload-file ${GE_WEB_TREE_ALBEDO_DIR}/bark@/Packages/eztree/Assets/textures/eztree/bark"
 		# Editor-mount albedo fallback when the package source is not mounted yet.
 		"SHELL:--preload-file ${GE_WEB_TREE_ALBEDO_DIR}/leaves@/Assets/Textures/EZTree/leaves"
 		"SHELL:--preload-file ${GE_WEB_TREE_ALBEDO_DIR}/bark@/Assets/Textures/EZTree/bark"
@@ -1717,7 +1873,7 @@ if(EMSCRIPTEN)
 	# stylesheet or a font and ninja sees nothing to do: the build succeeds and
 	# ships the previous package. Listing the packaged trees as link
 	# dependencies is what makes an asset edit relink; CONFIGURE_DEPENDS
-	# re-globs when files are added or removed.
+	# re-globs when files are added or removed, and the list file then relinks.
 	file(GLOB_RECURSE _ge_webeditor_preload_files CONFIGURE_DEPENDS
 		"${CMAKE_CURRENT_SOURCE_DIR}/Assets/*"
 		"${CMAKE_CURRENT_SOURCE_DIR}/WebFonts/*"
@@ -1727,6 +1883,7 @@ if(EMSCRIPTEN)
 		"${CMAKE_SOURCE_DIR}/Packages/eztree/Assets/Textures/EZTree/leaves/*"
 		"${CMAKE_SOURCE_DIR}/Packages/eztree/Assets/Textures/EZTree/bark/*"
 		"${GE_EZTREE_PRESETS_SOURCE_DIR}/*")
+	ge_track_file_list(_ge_webeditor_preload_files web-editor-preload)
 	set_property(TARGET WebEditor APPEND PROPERTY
 		LINK_DEPENDS "${_ge_webeditor_preload_files}")
 	# The cooked shader tree is generated, so the glob above cannot see it. Its
@@ -1741,9 +1898,6 @@ if(EMSCRIPTEN)
 		# $funcNNNNN without this, and a hang report becomes actionable only
 		# when the frame names are readable. Costs binary size, no runtime.
 		"SHELL:--profiling-funcs"
-		# WASMFS + the forced JS library symbols: the editor keeps its projects
-		# on OPFS.
-		${GE_WASM_OPFS_LINK_OPTIONS}
 		# ASYNCIFY for the renderer, not for storage: WebGPU device bring-up
 		# pumps browser promises from a stack that has to unwind, and without it
 		# the editor aborts on emscripten_sleep before its first frame.
@@ -1804,7 +1958,7 @@ endif()
 # to an executable's name), and (c) this source list IS the curated ABI
 # surface. ge_stage_engine_sdk stages its import lib + the editor headers;
 # modules link it exactly like the Engine import lib, gated by the same
-# toolchain-fingerprint and ABI-digest checks.
+# mark (NativeScripting/ModuleMark.h).
 #
 # Only Engine (SHARED) and header-only INTERFACE libs may be linked here —
 # never engine OBJECT modules (that would clone their registry statics into
@@ -1819,17 +1973,13 @@ add_library(EditorSDK SHARED ${EDITOR_SDK_SOURCES})
 target_sources(EditorSDK PRIVATE $<TARGET_OBJECTS:VCSIntegration>)
 target_link_libraries(EditorSDK PRIVATE EditorMiniz)
 ge_add_production_allocation_hook(EditorSDK)
-# The engine-ABI digest of Editor-kind modules folds this binary's link stamp
-# (ReadBinaryLinkStamp); an ELF link writes one only when asked.
-if(UNIX AND NOT APPLE)
-	target_link_options(EditorSDK PRIVATE -Wl,--build-id=sha1)
-endif()
 target_include_directories(EditorSDK PUBLIC
 	${CMAKE_CURRENT_SOURCE_DIR}/Include
 	${CMAKE_SOURCE_DIR}/Engine/Modules/VCSIntegration/Include
 )
 target_link_libraries(EditorSDK PUBLIC Engine Types Mathematics Events)
 ge_windows_export_all_symbols(EditorSDK)
+ge_refresh_staged_copies(EditorSDK)
 set_target_properties(EditorSDK PROPERTIES FOLDER "Apps/Editor")
 if(MSVC)
 	target_compile_options(EditorSDK PRIVATE /wd4100)
@@ -1841,8 +1991,7 @@ endif()
 # package in the P3 prebuilt layout, so the first project open loads them
 # fingerprint-checked instead of paying a cmake+MSVC source compile per
 # package. Names follow PackageAssemblyName (+".Editor" for Editor-kind).
-# eztree's two modules get separate prebuilt subdirs — the engine_abi marker
-# is per platform dir, and the runtime/editor digests differ by construction.
+# eztree's two modules get separate prebuilt subdirs: a prebuilt root holds one module kind.
 # ---------------------------------------------------------------------------
 ge_add_engine_package_module(GePkgModule_Eztree
 	PACKAGE eztree
@@ -2116,7 +2265,6 @@ endif()
 
 # Stage runtime DLL dependencies (e.g. GameEngine.Native.dll, vcpkg DLLs) next to Editor.exe
 ge_stage_runtime_dependencies(Editor)
-ge_register_application_directory(Editor)
 
 # First-party packages (Packages/eztree, ...) staged next to Editor.exe;
 # the package resolver's implicit engine-package scan mounts them per project.
@@ -2378,7 +2526,6 @@ list(APPEND _GE_STAGE_INPUTS
 	"${CMAKE_SOURCE_DIR}/Engine/Modules/HeightFog/ThirdParty/SanielX-Height-Fog/UPSTREAM.md"
 	"${CMAKE_SOURCE_DIR}/Engine/Modules/GPUFogParticles/ThirdParty/MirzaBeig-GPU-Fog-Particles/UPSTREAM.md"
 	"${CMAKE_SOURCE_DIR}/Engine/Modules/Ocean/NOTICE"
-	"${CMAKE_SOURCE_DIR}/Engine/Modules/Graph/ThirdParty/visual-shader-upstream/UPSTREAM.md"
 	"${CMAKE_SOURCE_DIR}/ThirdParty/KhronosPbrNeutral/LICENSE.txt"
 	"${CMAKE_SOURCE_DIR}/ThirdParty/KhronosPbrNeutral/UPSTREAM.md"
 	"${CMAKE_SOURCE_DIR}/ThirdParty/MinimalAgX/LICENSE.txt"
@@ -2441,8 +2588,8 @@ _ge_editor_mirror_commands(_GE_EDITOR_MIRROR_COMMANDS
 # goes into the project as a copy.
 _ge_editor_mirror_commands(_GE_EDITOR_MIRROR_COMMANDS
 	"${CMAKE_SOURCE_DIR}/Engine/Assets/DayCycles" "${_GE_EDITOR_ASSETS_DEST}/DayCycles")
-# Engine-level Materials (Material v2 surfaces, templates, etc.) so `.material`
-# assets can reference surface shaders that live under Engine/Assets.
+# The engine's own `.material` assets. Their surface shaders live in the shader tree: a surface
+# file in this folder is resolved before that tree, so it would decide the slots of the material.
 _ge_editor_mirror_commands(_GE_EDITOR_MIRROR_COMMANDS
 	"${CMAKE_SOURCE_DIR}/Engine/Assets/Materials" "${_GE_EDITOR_ASSETS_DEST}/Materials")
 # Engine-level textures used by built-in materials and native modules.
@@ -2739,32 +2886,12 @@ include(${CMAKE_SOURCE_DIR}/cmake/GameEngineSDK.cmake)
 ge_stage_engine_sdk(Editor "$<TARGET_FILE_DIR:Editor>/SDK")
 
 # macOS: ensure the final on-disk Editor.app is codesigned *after* every
-# post-build mutation, including Engine SDK staging above and the engine_abi
-# markers below. Finder/Dock launches and strict verification reject bundles
-# whose sealed contents change later. The markers hash the SDK libraries' size
-# and modification time, and a library's first signature changes its size, so
-# those libraries are signed before the markers are written; the final signature
-# with the same identity keeps that size.
+# post-build mutation, including Engine SDK staging above. Finder/Dock launches
+# and strict verification reject bundles whose sealed contents change later.
 if(APPLE)
 	option(GE_CODESIGN_MAC_BUNDLE_POST_BUILD "Re-sign Editor.app after post-build staging so Finder/Dock launches work" ON)
 	set(GE_MAC_CODESIGN_IDENTITY "" CACHE STRING "Stable macOS codesign identity for Editor.app post-build signing; empty uses Xcode identity or ad-hoc")
-	if(GE_CODESIGN_MAC_BUNDLE_POST_BUILD)
-		add_custom_command(TARGET Editor POST_BUILD
-			COMMAND ${CMAKE_COMMAND}
-					-DGE_APP_BUNDLE=$<TARGET_BUNDLE_DIR:Editor>
-					-DGE_CODESIGN_IDENTITY=${GE_MAC_CODESIGN_IDENTITY}
-					-DGE_CODESIGN_SDK_LIBRARIES=ON
-					-P "${CMAKE_SOURCE_DIR}/cmake/CodesignMacAppBundle.cmake"
-			COMMENT "Signing the Editor SDK's libraries before the engine_abi markers (macOS)"
-			VERBATIM
-		)
-	endif()
 endif()
-
-# engine_abi markers for the prebuilt engine-package modules — after BOTH the
-# packages (DLLs) and the SDK (digest inputs) are staged and, on macOS, the SDK
-# libraries signed; POST_BUILD commands run in call order.
-ge_stage_engine_package_markers(Editor)
 
 if(APPLE)
 	if(GE_CODESIGN_MAC_BUNDLE_POST_BUILD)

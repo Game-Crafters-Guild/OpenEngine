@@ -193,15 +193,15 @@ CurveField* AddExposureCompensationCurveRow(const InspectorContext& ctx)
     if (!camera)
         return nullptr;
 
+    // The curve and its key rows take the whole row under the label at every width: beside the label the curve
+    // would get the value column, which is narrower than its 160 px minimum at the default Inspector widths.
     UIElement* row = InspectorUI::AddRow(ctx.Parent);
-    row->Style().Set(Style::AlignItems, AlignItems::FlexStart);
     if (Label* label = InspectorUI::AddLabel(row, "Compensation Curve", kRowTooltip))
         label->AddClass("inspector-label-no-drag");
-    UIElement* field = InspectorUI::AddFieldContainer(row);
-    field->Style()
-        .Set(Style::FlexDir, FlexDirection::Column)
-        .Set(Style::AlignItems, AlignItems::Stretch)
-        .Set(Style::Gap, StyleLength::Px(4.0f));
+    auto ownedBody = std::make_unique<UIElement>();
+    ownedBody->AddClass("inspector-curve-row-body");
+    UIElement* field = ownedBody.get();
+    ctx.Parent->AddChild(std::move(ownedBody));
 
     const EvAxis axis = AxisFor(*camera);
     std::unique_ptr<CurveField> ownedGraph = MakeCompensationGraph(*camera, axis);

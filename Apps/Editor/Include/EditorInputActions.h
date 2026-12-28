@@ -28,7 +28,7 @@ inline constexpr Input::ActionId kEditorToggleWindowFullscreen =
 // Diagnostics (Editor::DiagnosticShortcuts). Bare function keys, not reserved:
 // a game in Play that binds or polls one takes it first.
 #if GE_ENABLE_CPU_PROFILING
-// F2: enable the CPU profiler, then dump the last frame on each press.
+// F2: enable the CPU profiler, then export its reading on each press.
 inline constexpr Input::ActionId kEditorCpuProfiler = Input::HashInput("Editor.Global.CpuProfiler");
 // Shift+F2: disable the CPU profiler.
 inline constexpr Input::ActionId kEditorCpuProfilerOff = Input::HashInput("Editor.Global.CpuProfilerOff");

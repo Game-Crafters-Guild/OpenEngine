@@ -13,9 +13,11 @@
 #include <string_view>
 #include <vector>
 
+#include "Inspectors/InspectorRow.h"
 #include "Inspectors/Vector3Row.h"
 #include "Logger/Logger.h"
 #include "Types/FormatNumber.h"
+#include "Types/PathUtils.h"
 #include "UI/AssetField.h"
 #include "UI/Controls/CollapsibleInfoCard.h"
 #include "UI/Controls/Dropdown.h"
@@ -29,8 +31,10 @@
 #include "UI/Controls/TextArea.h"
 #include "UI/Controls/TextField.h"
 #include "UI/Controls/Toggle.h"
+#include "UI/Controls/Vector3Field.h"
 #include "UI/EntityField.h"
 #include "UI/InfoCard.h"
+#include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
 
 namespace GameEngine::InspectorUI
@@ -41,7 +45,7 @@ inline UIElement* AddRow(UIElement* parent)
 {
     if (!parent)
         return nullptr;
-    auto row = std::make_unique<UIElement>();
+    auto row = std::make_unique<InspectorRow>();
     row->AddClass("inspector-row");
     UIElement* raw = row.get();
     parent->AddChild(std::move(row));
@@ -104,10 +108,27 @@ Vector3RowParts<TField> AddVector3Row(UIElement* parent, const std::string& text
     return {rowRaw, fieldRaw};
 }
 
-/// Stylesheet setting the Inspector's row gap, indent, and label width custom properties on `.inspector-panel`.
+/// A row of a caption and the Editor's three-axis field showing `value`, as the Transform's rows show theirs. `id` names
+/// the field, and `id`.X, `id`.Y and `id`.Z its axes. Reset puts the field back to zero on each axis.
+inline Vector3RowParts<Vector3Field> AddVector3FieldRow(UIElement* parent, const std::string& text, const char* tooltip,
+                                                        const std::string& id, const Rendering::Vector3& value)
+{
+    auto field = std::make_unique<Vector3Field>();
+    field->AddClass("inspector-vector3");
+    field->ConfigureComponentIds(id);
+    field->SetValue(value);
+    field->SetDefaultValue(Rendering::Vector3(0.0f, 0.0f, 0.0f));
+    return AddVector3Row(parent, text, tooltip, std::move(field));
+}
+
+/// The default share of an Inspector row that its label column takes, in percent. The `:root` rule of
+/// inspector.css holds the same default.
+inline constexpr float kDefaultInspectorLabelWidthPercent = 45.0f;
+
+/// Stylesheet setting the Inspector's row gap, indent, and label width custom properties on `:root`.
 inline std::string InspectorRowStylesheet(float indentPx, float gapPx, float labelWidthPercent)
 {
-    return ".inspector-panel { --inspector-row-gap: " + FormatFixed(gapPx, 0) +
+    return ":root { --inspector-row-gap: " + FormatFixed(gapPx, 0) +
            "px; --inspector-row-indent: " + FormatFixed(indentPx, 0) +
            "px; --inspector-label-width: " + FormatFixed(labelWidthPercent, 0) + "%; }";
 }
@@ -556,7 +577,42 @@ inline void AddSourceFileRow(UIElement* parent, const std::filesystem::path& sou
         return;
 
     AddTextBlock(parent, "Source:", "inspector-section-subheader");
-    AddTextBlock(parent, sourcePath.string(), "inspector-source-path");
+    AddTextBlock(parent, PathToNativeUtf8(sourcePath), "inspector-source-path");
+}
+
+// Horizontal inset of the content of an asset.
+inline constexpr float kAssetContentHorizontalInsetPx = 16.0f;
+
+// The container for the content of the selected asset, in the content root of the Inspector. `ownClass` comes before
+// the shared class.
+inline UIElement* AddAssetContent(UIElement* contentRoot, const char* ownClass = nullptr)
+{
+    auto column = std::make_unique<UIElement>();
+    if (ownClass)
+        column->AddClass(ownClass);
+    column->AddClass("inspector-asset-content");
+    column->Style()
+        .Set(Style::Display, DisplayMode::Flex)
+        .Set(Style::FlexDir, FlexDirection::Column)
+        .Set(Style::PaddingLeft, StyleLength::Px(kAssetContentHorizontalInsetPx))
+        .Set(Style::PaddingRight, StyleLength::Px(kAssetContentHorizontalInsetPx));
+    UIElement* const added = column.get();
+    contentRoot->AddChild(std::move(column));
+    return added;
+}
+
+// The container for the rows of a selection of assets that belong to no type, such as Ship in builds. Its first class
+// is another one, so that InspectorFocusKeeper can tell the two containers apart.
+inline UIElement* AddAssetSelectionContent(UIElement* contentRoot)
+{
+    return AddAssetContent(contentRoot, "inspector-asset-selection-content");
+}
+
+/// The path line of an asset inspector: the file extension, with the full path in its tooltip, as UTF-8 text with the
+/// path's own separators. Returns the label, or null when `parent` is null.
+inline Label* AddAssetPathRow(UIElement* parent, const std::filesystem::path& assetPath)
+{
+    return AddTextBlock(parent, PathToNativeUtf8(assetPath), "inspector-asset-path");
 }
 
 // Explanatory copy in the panel's info-card treatment. A card reads as a note ABOUT the rows near

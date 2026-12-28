@@ -375,6 +375,29 @@ TEST_F(NavigationSurfaceDirtyTileTest, MarkDirtyRebakesTheTilesUnderTheBox)
     EXPECT_EQ(state.TilesDirty, 0u);
 }
 
+// A tile rebaked after MarkDirty takes its heights from the ground, as a first bake does: the mesh on a crate
+// that a game added is at the crate's top, and the mesh beside the crate is at the ground.
+TEST_F(NavigationSurfaceDirtyTileTest, ATileRebakedAfterMarkDirtyIsAtTheGroundsHeight)
+{
+    Testing::CreateGroundPlane(*world);
+    auto surface = CreateSurface(48.0f);
+    BakeAndSettle(surface);
+
+    // A crate 10 m on a side and 0.3 m high, a step that an agent climbs, about (-25, -25) in tile (0, 0).
+    constexpr float32 kCrateTop = 0.3f;
+    CreateCrate(-25.0, -25.0, 5.0f, 5.0f, 0.5f * kCrateTop);
+    ASSERT_TRUE(Navigation::MarkDirty(*world, surface.GetHandle(), {-30.0, 0.0, -30.0}, {-20.0, 1.0, -20.0}));
+    BakeAndSettle(surface);
+
+    constexpr float64 kMillimeter = 1.0e-3;
+    Mathematics::WorldPosition onCrate;
+    ASSERT_TRUE(Mesh(surface).GetClosestNavigablePoint({-25.0, kCrateTop, -25.0}, 0.5f, onCrate));
+    EXPECT_NEAR(onCrate.Y, kCrateTop, kMillimeter);
+    Mathematics::WorldPosition beside;
+    ASSERT_TRUE(Mesh(surface).GetClosestNavigablePoint({-10.0, 0.0, -25.0}, 0.5f, beside));
+    EXPECT_NEAR(beside.Y, 0.0, kMillimeter);
+}
+
 // A box with a NaN corner marks no tile, and a box far past the mesh on every side marks every tile: no int32
 // holds the tile index of a corner 1e30 m out. Only a marked tile whose content changed rebakes.
 TEST_F(NavigationSurfaceDirtyTileTest, MarkDirtyOfANaNBoxRebakesNoTileAndOfABoxPastTheMeshEveryChangedTile)

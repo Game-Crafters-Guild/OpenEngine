@@ -1,5 +1,6 @@
 #include "TerrainECS/TerrainService.h"
 
+#include "Mathematics/HalfFloat.h"
 #include "Mathematics/Interpolation.h"
 #include "PhysicsECS/HeightFieldDataProvider.h"
 #include "Physics/PhysicsShapes.h"
@@ -13,13 +14,21 @@
 #include "PageStreaming/Height/HeightmapMipChain.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
 #include "TerrainECS/RawHeightmap.h"
+#include "RawHeightmap/RawHeightmapDecodes.h"
+#include "FileSystem/FileIdentity.h"
+#include "FileSystem/FileReadQueue.h"
+#include "FileSystem/FileSystem.h"
+#include "FileSystem/SharedFileRead.h"
 #include "TerrainECS/TerrainSizingPlan.h"
+#include "TerrainECS/TerrainModifierComponents.h"
 #include "TerrainECS/TerrainPages.h"
 #include "TerrainECS/HeightPageStoreLoader.h"
 #include "Components/Terrain/Terrain.h"
 #include "Components/Terrain/TerrainModifierEffects.h"
 #include "Components/Transform.h"
 #include "Core/Engine.h"
+#include "ECS/ECSTemplates.h"
+#include "ECS/Entity.h"
 #include "Assets/AssetManager.h"
 #include "Assets/BinaryAsset.h"
 #include "Assets/TextureCook.h"
@@ -80,21 +89,6 @@ void ResetSplatmapRegion(
         std::memset(splatmap.data() + (static_cast<size_t>(z) * w + x0) * 4, 0, spanBytes);
 }
 
-// IEEE 754 float32 to float16 conversion (round-to-nearest-even).
-static uint16 FloatToHalf(float32 value)
-{
-    uint32 f;
-    std::memcpy(&f, &value, sizeof(f));
-    uint32 sign = (f >> 16) & 0x8000;
-    int32 exp = static_cast<int32>((f >> 23) & 0xFF) - 127 + 15;
-    uint32 frac = f & 0x7FFFFF;
-    if (exp <= 0)
-        return static_cast<uint16>(sign); // flush to zero
-    if (exp >= 31)
-        return static_cast<uint16>(sign | 0x7C00); // infinity
-    return static_cast<uint16>(sign | (static_cast<uint32>(exp) << 10) | (frac >> 13));
-}
-
 void GenerateNormalmapFromHeightfield(
     const Terrain::HeightfieldData& heightfield,
     float32 worldSizeX, float32 worldSizeZ,
@@ -113,7 +107,8 @@ void GenerateNormalmapFromHeightfield(
 
     outWidth = w;
     outHeight = h;
-    // R16G16_FLOAT: 4 bytes per texel (two float16 values).
+    // R16G16_FLOAT: 4 bytes per texel, the slope (dh/dx, dh/dz) in meters per meter (cbt_atlas.glsl,
+    // CBT_DecodeTerrainNormal).
     outNormalmap.resize(static_cast<size_t>(w) * h * 4);
 
     // Divide spacing by HeightScale so the central-difference gradient
@@ -128,14 +123,14 @@ void GenerateNormalmapFromHeightfield(
     {
         for (uint32 x = 0; x < w; ++x)
         {
-            auto normal = heightfield.ComputeNormalWithNeighbor(
+            const Mathematics::Vector2 slope = heightfield.ComputeSlopeWithNeighbor(
                 static_cast<int32>(x), static_cast<int32>(z),
                 spacingX, spacingZ,
                 neighborLeft, neighborRight, neighborUp, neighborDown);
 
             const size_t idx = (static_cast<size_t>(z) * w + x) * 2;
-            out16[idx + 0] = FloatToHalf(normal.x);
-            out16[idx + 1] = FloatToHalf(normal.z);
+            out16[idx + 0] = Mathematics::FloatToHalf(slope.x);
+            out16[idx + 1] = Mathematics::FloatToHalf(slope.y);
         }
     }
 }
@@ -174,14 +169,14 @@ void GenerateNormalmapRegionFromHeightfield(
     {
         for (uint32 x = x0; x <= x1; ++x)
         {
-            auto normal = heightfield.ComputeNormalWithNeighbor(
+            const Mathematics::Vector2 slope = heightfield.ComputeSlopeWithNeighbor(
                 static_cast<int32>(x), static_cast<int32>(z),
                 spacingX, spacingZ,
                 neighborLeft, neighborRight, neighborUp, neighborDown);
 
             const size_t idx = (static_cast<size_t>(z) * w + x) * 2;
-            out16[idx + 0] = FloatToHalf(normal.x);
-            out16[idx + 1] = FloatToHalf(normal.z);
+            out16[idx + 0] = Mathematics::FloatToHalf(slope.x);
+            out16[idx + 1] = Mathematics::FloatToHalf(slope.y);
         }
     }
 }
@@ -412,7 +407,7 @@ void TerrainData::ResetSplatmapAndCommitRange()
 std::unique_ptr<TerrainService> TerrainService::s_Instance;
 uint64 TerrainService::s_Generation = 0;
 
-TerrainService::TerrainService() = default;
+TerrainService::TerrainService() : m_RawHeightmapDecodes(std::make_unique<RawHeightmapDecodes>()) {}
 TerrainService::~TerrainService() = default;
 
 TerrainHeightRangeMeters TerrainService::GetHeightRangeMeters(
@@ -513,6 +508,17 @@ bool TerrainService::FetchFinestHeightPage(const Components::Terrain& terrain,
                                            worldPoint);
 }
 
+bool TerrainService::RequestFinestHeightPages(const Components::Terrain& terrain,
+                                              const Mathematics::WorldPosition& anchor, const Mathematics::Rect& area)
+{
+    const TiledTerrainData* tiled =
+        GetTiledTerrainData(TiledTerrainHandle{terrain.TiledTerrainHandle, terrain.TiledTerrainGeneration});
+    if (!tiled || !m_TerrainPages)
+        return true;
+    return m_TerrainPages->RequestFinestPages(
+        TerrainHandle{tiled->GlobalGpuHandleIndex, tiled->GlobalGpuHandleGeneration}, anchor, area);
+}
+
 std::span<const PageStreaming::PageAddress> TerrainService::FinestWindowPages(const Components::Terrain& terrain)
 {
     const TiledTerrainData* tiled =
@@ -520,6 +526,16 @@ std::span<const PageStreaming::PageAddress> TerrainService::FinestWindowPages(co
     if (!tiled || !m_TerrainPages)
         return {};
     return m_TerrainPages->CpuWindowPages(TerrainHandle{tiled->GlobalGpuHandleIndex, tiled->GlobalGpuHandleGeneration});
+}
+
+PageStreaming::PageLoadProgress TerrainService::FinestPageLoadProgress(const TiledTerrainHandle& terrain,
+                                                                       const PageStreaming::PageAddress& page) const
+{
+    const TiledTerrainData* tiled = GetTiledTerrainData(terrain);
+    if (!tiled || !m_TerrainPages)
+        return {};
+    return m_TerrainPages->LoadProgress(TerrainHandle{tiled->GlobalGpuHandleIndex, tiled->GlobalGpuHandleGeneration},
+                                        page);
 }
 
 const TerrainPages* TerrainService::FindTerrainPages() const
@@ -545,9 +561,7 @@ TerrainHeightFunctionInstances& TerrainService::GetHeightFunctionInstances()
 {
     if (!m_HeightFunctions)
     {
-        EngineCore& engine = EngineCore::GetInstance();
-        m_HeightFunctions =
-            std::make_unique<TerrainHeightFunctionInstances>(engine.IsInitialized() ? &engine.GetJobSystem() : nullptr);
+        m_HeightFunctions = std::make_unique<TerrainHeightFunctionInstances>(EngineCore::GetInstance().FindJobSystem());
     }
     return *m_HeightFunctions;
 }
@@ -792,42 +806,48 @@ void TerrainService::CheckOneCaller(const char* function) const
 
 namespace
 {
-// The lowest and highest finite sample of a decoded heightmap: one pass, at its decode. A sample that is
-// not finite (NaN or infinity in a .r32 file) is left out; {0, 0} when no sample is finite.
-TerrainHeightRange SampleRangeOf(const Terrain::HeightfieldData& heightfield)
+// A user's data, refused with the fix the inspector also shows; not an engine fault.
+void WarnHeightmapDecodeFailed(const std::filesystem::path& path, const GUID& guid, const std::string& reason)
 {
-    float32 minH = std::numeric_limits<float32>::max();
-    float32 maxH = std::numeric_limits<float32>::lowest();
-    for (const float32 sample : std::span(heightfield.GetRawSamples(), heightfield.GetSampleCount()))
-    {
-        if (!std::isfinite(sample))
-            continue;
-        minH = std::min(minH, sample);
-        maxH = std::max(maxH, sample);
-    }
-    if (minH > maxH)
-        return {};
-    return {minH, maxH};
+    Logger::Log::Warning("Terrain base heightmap {} ({}) did not decode: {}. The terrain's base is flat until it does.",
+                         PathToNativeUtf8(path.filename()), guid.ToString(), reason);
 }
 } // namespace
 
 std::shared_ptr<const Terrain::HeightfieldData> TerrainService::ResolveHeightmapAsset(const GUID& guid)
 {
     CheckOneCaller("ResolveHeightmapAsset");
-    if (guid.IsNull())
+    if (!RequestHeightmapAsset(guid))
         return nullptr;
-
     // A failed decode caches a null entry, so a hit returns null for it too.
-    if (const DecodedHeightmapEntry* cached = m_HeightmapCache.Find(guid))
-        return cached->Heightfield;
+    const DecodedHeightmapEntry* cached = m_HeightmapCache.Find(guid);
+    return cached != nullptr ? cached->Heightfield : nullptr;
+}
 
+bool TerrainService::RequestHeightmapAsset(const GUID& guid)
+{
+    CheckOneCaller("RequestHeightmapAsset");
+    if (guid.IsNull() || m_HeightmapCache.Contains(guid))
+        return true;
+    if (std::optional<RawHeightmapDecode> ended = m_RawHeightmapDecodes->TakeEnded(guid))
+    {
+        CacheRawHeightmapDecode(guid, std::move(*ended));
+        return true;
+    }
+    if (m_RawHeightmapDecodes->Contains(guid))
+        return false;
+    return StartHeightmapDecode(guid);
+}
+
+bool TerrainService::StartHeightmapDecode(const GUID& guid)
+{
     DecodedHeightmapEntry entry;
+    // Before the decode starts: an eviction while it runs then finds the GUID and drops the decode.
     entry.ContentVersion = m_HeightmapVersions.GetOrInsert(guid);
     Terrain::HeightfieldData decoded;
     bool loadFailed = true;
 
-    // The decode has no size cap and runs on the calling thread. The decoded field stays in the
-    // cache until an eviction.
+    // The decoded field stays in the cache until an eviction.
     auto& engine = EngineCore::GetInstance();
     if (engine.IsInitialized())
     {
@@ -836,29 +856,43 @@ std::shared_ptr<const Terrain::HeightfieldData> TerrainService::ResolveHeightmap
         {
             const std::string ext = LowerCaseExtension(meta.Path);
 
-            if (ext == ".r16" || ext == ".r32")
+            if (const std::size_t bytesPerSample = RawHeightmapBytesPerSample(meta.Path); bytesPerSample != 0)
             {
                 // A raw file records no grid: its width and height are the asset's import
                 // settings (square when unset). RawHeightmap.h says why a guessed grid is wrong.
                 RawHeightmapLayout declared;
                 entry.DecodeError = ResolveDeclaredRawHeightmapLayout(
                     ReadRawHeightmapSettings(engine.GetAssetManager().GetRegistry(), meta.Path), declared);
+                FileSystem::FileReadQueue* reads = engine.GetFileReadQueue();
+                if (entry.DecodeError.empty() && reads == nullptr)
+                    entry.DecodeError = "the engine's file read queue is not running";
                 if (entry.DecodeError.empty())
-                    entry.DecodeError = DecodeRawHeightmap(meta.Path, declared.Width, declared.Height, decoded);
-                loadFailed = !entry.DecodeError.empty();
+                {
+                    // The file can be large (33.6 MB for 4097 x 4097 samples): it is read and decoded
+                    // off the calling thread, and a later ask takes the result. The scene waits for it.
+                    m_RawHeightmapDecodes->ReportLoadingWork(engine.GetSceneLoadTracker());
+                    m_RawHeightmapDecodes->Start(guid, *reads, meta.Path, bytesPerSample, declared.Width,
+                                                 declared.Height);
+                    return false;
+                }
             }
             else
             {
-                // Texture-typed heightmap reference (any image the decoder reads).
-                // stb's 16-bit path keeps full PNG16 precision and promotes 8-bit
+                // Texture-typed heightmap reference (any image the decoder reads), decoded on the
+                // calling thread. stb's 16-bit path keeps full PNG16 precision and promotes 8-bit
                 // sources. A PNG decodes whole, so one past the decoder's limit is
                 // refused with the fix; other formats have no such check.
+                // One read, from the game's packed content first: a file it cannot read gives no bytes, which neither
+                // the size check nor the decode accepts.
+                ByteBuffer fileBytes;
+                ReadFileBytesShared(meta.Path, fileBytes);
+                const std::span<const uint8_t> bytes(fileBytes.Data(), fileBytes.Size());
                 if (ext == ".png")
                 {
                     Terrain::PngHeightmapSize pngSize;
-                    entry.DecodeError = Terrain::ResolvePngHeightmapSize(meta.Path, pngSize);
+                    entry.DecodeError = Terrain::ResolvePngHeightmapSize(bytes, meta.Path, pngSize);
                 }
-                loadFailed = !entry.DecodeError.empty() || !decoded.LoadFromPNG16(meta.Path);
+                loadFailed = !entry.DecodeError.empty() || !decoded.LoadFromPNG16(bytes, meta.Path);
                 if (loadFailed && entry.DecodeError.empty())
                     entry.DecodeError = "the image could not be decoded";
             }
@@ -869,20 +903,36 @@ std::shared_ptr<const Terrain::HeightfieldData> TerrainService::ResolveHeightmap
         }
 
         if (loadFailed)
-        {
-            // A user's data, refused with the fix the inspector also shows; not an engine fault.
-            Logger::Log::Warning("Terrain base heightmap {} ({}) did not decode: {}. The terrain's base is flat "
-                               "until it does.",
-                               meta.Path.filename().string(), guid.ToString(), entry.DecodeError);
-        }
+            WarnHeightmapDecodeFailed(meta.Path, guid, entry.DecodeError);
     }
 
     if (!loadFailed)
     {
-        entry.NormalizedSampleRange = SampleRangeOf(decoded);
+        entry.NormalizedSampleRange = HeightfieldSampleRange(decoded);
         entry.Heightfield = std::make_shared<const Terrain::HeightfieldData>(std::move(decoded));
     }
-    return m_HeightmapCache.InsertOrAssign(guid, std::move(entry)).Heightfield;
+    m_HeightmapCache.InsertOrAssign(guid, std::move(entry));
+    return true;
+}
+
+void TerrainService::CacheRawHeightmapDecode(const GUID& guid, RawHeightmapDecode decode)
+{
+    DecodedHeightmapEntry entry;
+    entry.ContentVersion = m_HeightmapVersions.GetOrInsert(guid);
+    entry.DecodeError = std::move(decode.Error);
+    if (entry.DecodeError.empty())
+    {
+        entry.NormalizedSampleRange = decode.NormalizedSampleRange;
+        entry.Heightfield = std::make_shared<const Terrain::HeightfieldData>(std::move(decode.Heightfield));
+    }
+    else
+    {
+        AssetMetadata meta{};
+        if (auto& engine = EngineCore::GetInstance(); engine.IsInitialized())
+            engine.GetAssetManager().GetRegistry().TryGetAssetMetadata(guid, meta);
+        WarnHeightmapDecodeFailed(meta.Path, guid, entry.DecodeError);
+    }
+    m_HeightmapCache.InsertOrAssign(guid, std::move(entry));
 }
 
 std::shared_ptr<const PageStreaming::HeightmapMipChain> TerrainService::ResolveHeightmapMips(const TiledTerrainBase& base)
@@ -926,6 +976,8 @@ bool TerrainService::EvictDecodedHeightmap(const GUID& guid)
     if (!referenced)
         return false;
     m_HeightmapCache.Erase(guid);
+    // The newest content wins: a decode that read the old file ends unread.
+    m_RawHeightmapDecodes->Drop(guid);
     ++m_HeightmapVersions.GetOrInsert(guid);
     return true;
 }
@@ -933,7 +985,7 @@ bool TerrainService::EvictDecodedHeightmap(const GUID& guid)
 void TerrainService::SeedDecodedHeightmapForTests(const GUID& guid, Terrain::HeightfieldData heightfield)
 {
     DecodedHeightmapEntry entry;
-    entry.NormalizedSampleRange = SampleRangeOf(heightfield);
+    entry.NormalizedSampleRange = HeightfieldSampleRange(heightfield);
     entry.Heightfield = std::make_shared<const Terrain::HeightfieldData>(std::move(heightfield));
     entry.ContentVersion = m_HeightmapVersions.GetOrInsert(guid);
     m_HeightmapCache.InsertOrAssign(guid, std::move(entry));
@@ -1052,6 +1104,8 @@ TiledTerrainConfig TerrainService::BuildTiledTerrainConfig(const Components::Ter
 
 bool TerrainService::IsTiledTerrainBaseReady(const Components::Terrain& terrain)
 {
+    if (terrain.BaseSource == Components::TerrainBaseSource::HeightmapAsset)
+        return RequestHeightmapAsset(terrain.TerrainAssetGuid.ToGuid());
     if (terrain.BaseSource != Components::TerrainBaseSource::Function)
         return true;
     const TerrainHeightFunctionKey key = HeightFunctionKeyOf(terrain);
@@ -1077,16 +1131,21 @@ TiledTerrainEdit TerrainService::CompareTiledTerrainConfig(const TiledTerrainCon
     edit.ResolutionChanged =
         Terrain::ClampSamplesPerMeter(config.SamplesPerMeter) != Terrain::ClampSamplesPerMeter(terrain.SamplesPerMeter);
     edit.SizeChanged = config.WorldSizeX != terrain.SizeX || config.WorldSizeZ != terrain.SizeZ;
-    edit.BaseChanged =
-        !IsTiledTerrainBaseCurrent(config.Base, terrain.BaseSource, terrain.TerrainAssetGuid.ToGuid()) ||
-        config.Base.Noise != GeneratedNoiseOf(terrain, generatedNoise);
-    if (terrain.BaseSource != Components::TerrainBaseSource::Function)
-        return edit;
-    // The old world stays drawn until the function instance for the new seed, name and size is built.
+    const bool sourceChanged =
+        !IsTiledTerrainBaseCurrent(config.Base, terrain.BaseSource, terrain.TerrainAssetGuid.ToGuid());
+    const bool reliefChanged = config.Base.Noise != GeneratedNoiseOf(terrain, generatedNoise);
+    edit.BaseChanged = sourceChanged || reliefChanged;
+    edit.OnlyReliefChanged = reliefChanged && !sourceChanged;
+    // The old world stays drawn until the new base is ready: the function instance for the new seed, name
+    // and size, or the decode of a new or reloaded heightmap.
     if (!IsTiledTerrainBaseReady(terrain))
         return {};
-    edit.BaseChanged = edit.BaseChanged || config.Base.HeightFunctionKey != HeightFunctionKeyOf(terrain) ||
-                       config.HeightScale != terrain.HeightScale;
+    if (terrain.BaseSource != Components::TerrainBaseSource::Function)
+        return edit;
+    const bool functionChanged =
+        config.Base.HeightFunctionKey != HeightFunctionKeyOf(terrain) || config.HeightScale != terrain.HeightScale;
+    edit.BaseChanged = edit.BaseChanged || functionChanged;
+    edit.OnlyReliefChanged = edit.OnlyReliefChanged && !functionChanged;
     return edit;
 }
 
@@ -1100,6 +1159,26 @@ void ReplaceZonePayloadWhole(TerrainZonePayload& payload, uint64 version)
 {
     payload.DataVersion = version;
     payload.DirtyLog.Append(version, {0, 0, static_cast<int32>(payload.Width()), static_cast<int32>(payload.Height())});
+}
+
+// The path that the asset registry has now for the payload's file; empty when it has none.
+std::filesystem::path ZonePayloadFile(const GUID& guid)
+{
+    EngineCore& engine = EngineCore::GetInstance();
+    AssetMetadata meta{};
+    if (!engine.IsInitialized() || !engine.GetAssetManager().GetRegistry().TryGetAssetMetadata(guid, meta))
+        return {};
+    return meta.Path;
+}
+bool AnyZoneNames(ECS::World& world, const GUID& payload)
+{
+    bool named = false;
+    ForEachZoneKind([&]<typename TZone>()
+    {
+        world.Query<ECS::Read<TZone>>().IncludeDisabled().Each(
+            [&](const TZone& zone) { named |= zone.PayloadRef.ToGuid() == payload; });
+    });
+    return named;
 }
 } // namespace
 
@@ -1126,6 +1205,33 @@ void TerrainService::MarkZonePayloadSaved(const GUID& guid)
     CheckOneCaller("MarkZonePayloadSaved");
     if (TerrainZonePayload* payload = m_ZonePayloads.Find(guid))
         payload->NeedsSave = false;
+}
+
+void TerrainService::MarkZonePayloadLeftByUndo(const GUID& guid)
+{
+    CheckOneCaller("MarkZonePayloadLeftByUndo");
+    if (TerrainZonePayload* payload = m_ZonePayloads.Find(guid))
+        payload->LeftByUndo = true;
+}
+
+void TerrainService::ForgetUndoOfNamedZonePayloads(ECS::World& world)
+{
+    CheckOneCaller("ForgetUndoOfNamedZonePayloads");
+    for (auto& [guid, payload] : m_ZonePayloads)
+        if (payload.LeftByUndo)
+            payload.LeftByUndo = !AnyZoneNames(world, guid);
+}
+
+void TerrainService::NoteZonePayloadFile(const GUID& guid, FileSystem::FileFacts file)
+{
+    CheckOneCaller("NoteZonePayloadFile");
+    m_ZonePayloadFiles.InsertOrAssign(guid, std::move(file));
+}
+
+const FileSystem::FileFacts* TerrainService::FindZonePayloadFile(const GUID& guid) const
+{
+    CheckOneCaller("FindZonePayloadFile");
+    return m_ZonePayloadFiles.Find(guid);
 }
 
 bool TerrainService::AnyZonePayloadNeedsSave() const
@@ -1165,20 +1271,21 @@ const TerrainZonePayload* TerrainService::ResolveZonePayload(const GUID& guid)
     }
     else
     {
-        auto& engine = EngineCore::GetInstance();
-        if (!engine.IsInitialized())
+        const std::filesystem::path file = ZonePayloadFile(guid);
+        if (file.empty())
             return nullptr;
 
-        AssetMetadata meta{};
-        if (!engine.GetAssetManager().GetRegistry().TryGetAssetMetadata(guid, meta) || meta.Path.empty())
-            return nullptr;
-
-        BinaryAsset blob(guid, meta.Path, AssetType::TerrainZoneData);
+        std::optional<FileSystem::FileFacts> facts = FileSystem::ReadFileFacts(file);
+        BinaryAsset blob(guid, file, AssetType::TerrainZoneData);
         if (!blob.Load() || !DecodeZonePayload(blob.GetData(), blob.GetDataSize(), payload))
         {
             Logger::Log::Warning("Terrain zone payload {} failed to decode", guid.ToString());
+            // The note of an earlier read says nothing about what the file has now.
+            m_ZonePayloadFiles.Erase(guid);
             return nullptr;
         }
+        if (facts)
+            NoteZonePayloadFile(guid, std::move(*facts));
     }
 
     // A decoded payload is a whole replacement, from the registry or from the test source.
@@ -1194,6 +1301,8 @@ const TerrainZonePayload& TerrainService::EnsureZonePayload(const GUID& guid, Zo
     payload.Allocate(format, width, height);
     ReplaceZonePayloadWhole(payload, ++m_ZonePayloadEditEpoch);
     payload.NeedsSave = true;
+    // The new ground is of no file. With the note of an earlier read, a save would take it for the ground of that file.
+    m_ZonePayloadFiles.Erase(guid);
     return payload;
 }
 
@@ -1240,12 +1349,58 @@ bool TerrainService::EvictZonePayload(const GUID& guid)
     return true;
 }
 
+bool TerrainService::EvictChangedZonePayload(const GUID& guid)
+{
+    CheckOneCaller("EvictChangedZonePayload");
+    // No file has the unsaved strokes. The note stays too: it tells a save that they began from an older file.
+    if (const TerrainZonePayload* payload = m_ZonePayloads.Find(guid); payload && payload->NeedsSave)
+        return false;
+    if (const FileSystem::FileFacts* noted = m_ZonePayloadFiles.Find(guid))
+    {
+        if (FileSystem::ReadFileFacts(ZonePayloadFile(guid)) == *noted)
+            return false;
+        m_ZonePayloadFiles.Erase(guid);
+    }
+    return EvictZonePayload(guid);
+}
+
+void TerrainService::EvictZonePayloadsOfOtherFiles()
+{
+    std::vector<GUID> changed;
+    for (const auto& [guid, payload] : m_ZonePayloads)
+    {
+        const FileSystem::FileFacts* noted = m_ZonePayloadFiles.Find(guid);
+        if (payload.NeedsSave || !noted)
+            continue;
+        // A file that is gone has no other ground, so the payload stays.
+        const std::optional<FileSystem::FileFacts> facts = FileSystem::ReadFileFacts(ZonePayloadFile(guid));
+        if (facts && *facts != *noted)
+            changed.push_back(guid);
+    }
+    for (const GUID& guid : changed)
+    {
+        m_ZonePayloadFiles.Erase(guid);
+        EvictZonePayload(guid);
+    }
+}
+
 void TerrainService::SetZonePayload(const GUID& guid, TerrainZonePayload payload)
 {
     CheckOneCaller("SetZonePayload");
     TerrainZonePayload& slot = m_ZonePayloads.InsertOrAssign(guid, std::move(payload));
     ReplaceZonePayloadWhole(slot, ++m_ZonePayloadEditEpoch);
     slot.NeedsSave = true;
+}
+
+GUID TerrainService::CopyZonePayload(const GUID& guid)
+{
+    const TerrainZonePayload* payload = ResolveZonePayload(guid);
+    if (!payload)
+        return GUID::Null();
+    const GUID copy = GUID::Generate();
+    // By value: the insert can move the payloads.
+    SetZonePayload(copy, TerrainZonePayload(*payload));
+    return copy;
 }
 
 void TerrainService::SeedZonePayloadForTests(const GUID& guid, TerrainZonePayload payload)
@@ -1265,6 +1420,7 @@ void TerrainService::SnapshotZonePayloadsForPlay()
 {
     CheckOneCaller("SnapshotZonePayloadsForPlay");
     m_ZonePayloadPlaySnapshot = m_ZonePayloads;
+    m_ZonePayloadFilesPlaySnapshot = m_ZonePayloadFiles;
     m_HasZonePayloadPlaySnapshot = true;
 }
 
@@ -1275,7 +1431,11 @@ void TerrainService::RestoreZonePayloadsFromPlaySnapshot()
         return;
     m_ZonePayloads = std::move(m_ZonePayloadPlaySnapshot);
     m_ZonePayloadPlaySnapshot.Clear();
+    // A payload from before Play is not from a file that Play read, so the notes go back with the payloads.
+    m_ZonePayloadFiles = std::move(m_ZonePayloadFilesPlaySnapshot);
+    m_ZonePayloadFilesPlaySnapshot.Clear();
     m_HasZonePayloadPlaySnapshot = false;
+    EvictZonePayloadsOfOtherFiles();
     // The snapshot holds versions that a reader saw before Play exit, so each payload takes a new one of its own.
     // The epoch moves also when no payload is left: the payloads made in Play are gone.
     ++m_ZonePayloadEditEpoch;
@@ -1737,7 +1897,7 @@ void TerrainService::RebuildQuadtree(TerrainHandle handle)
     slot.Data->Quadtree.Build(slot.Data->Heightfield, slot.Data->Config.LODLevels);
 }
 
-bool TerrainService::PatchQuadtreeRegion(TerrainHandle handle,
+void TerrainService::PatchQuadtreeRegion(TerrainHandle handle,
                                          int32 minSampleX, int32 minSampleZ,
                                          int32 maxSampleX, int32 maxSampleZ,
                                          float32& outMinH, float32& outMaxH)
@@ -1745,10 +1905,10 @@ bool TerrainService::PatchQuadtreeRegion(TerrainHandle handle,
     std::lock_guard<std::mutex> lock(m_Mutex);
 
     if (handle.Index >= m_Slots.size())
-        return false;
+        return;
     auto& slot = m_Slots[handle.Index];
     if (!slot.Active || slot.Generation != handle.Generation)
-        return false;
+        return;
 
     auto& data = *slot.Data;
     if (!data.Quadtree.IsBuilt())
@@ -1756,8 +1916,7 @@ bool TerrainService::PatchQuadtreeRegion(TerrainHandle handle,
     else
         data.Quadtree.PatchRegion(data.Heightfield, minSampleX, minSampleZ, maxSampleX, maxSampleZ);
 
-    return data.Quadtree.TryGetGlobalHeightRange(
-        data.Heightfield.GetWidth(), data.Heightfield.GetHeight(), outMinH, outMaxH);
+    data.Quadtree.TryGetGlobalHeightRange(outMinH, outMaxH);
 }
 
 // ---- Tiled terrain implementation ----
@@ -2036,6 +2195,14 @@ bool SculptIsLocked(const TerrainService::PlanetPageOverlay* overlay,
     return overlay && (!overlay->LayerLoadFailed.IsNull() || HoldsPagesOfAnotherPyramid(*overlay, levels));
 }
 
+// The registry's record of the height layer asset `layer`. False when the project has no file for it.
+bool TryGetLayerFile(const GUID& layer, AssetMetadata& meta)
+{
+    auto& engine = EngineCore::GetInstance();
+    return !layer.IsNull() && engine.IsInitialized() &&
+           engine.GetAssetManager().GetRegistry().TryGetAssetMetadata(layer, meta) && !meta.Path.empty();
+}
+
 // The whole-meter Planet Radius range whose PlanetFaceSamples at `level0Texel` is `faceSamples`: the
 // layer stores its face samples, and LargestPlanetRadius finds each end of the range. False when no
 // whole meter fits.
@@ -2069,12 +2236,72 @@ void TerrainService::ResetPlanetSculpt()
     m_PlanetPageOverlays.Clear();
 }
 
+void TerrainService::DropPlanetModifierLayers(const ECS::World& world, ECS::EntityHandle planet)
+{
+    std::lock_guard<std::mutex> lock(m_RenderSculptFacesMutex);
+    m_RenderSculptFaces = {};
+    for (auto& [other, overlay] : m_PlanetPageOverlays)
+    {
+        if (!overlay.Modifiers || (other != planet && world.IsValid(other)))
+            continue;
+        overlay.Modifiers.reset();
+        // The height pages can hold the layer, so they are written again without it when the planet comes back.
+        RecordPlanetLayerChange(other, overlay, false, {});
+    }
+}
+
+void TerrainService::SnapshotPlanetSculptForPlay()
+{
+    m_PlanetSculptPlaySnapshot = m_PlanetPageOverlays;
+}
+
+void TerrainService::RestorePlanetSculptFromPlaySnapshot()
+{
+    if (!m_PlanetSculptPlaySnapshot)
+        return;
+    const FlatMap<ECS::EntityHandle, PlanetPageOverlay> snapshot = std::move(*m_PlanetSculptPlaySnapshot);
+    m_PlanetSculptPlaySnapshot.reset();
+    for (const auto& [planet, kept] : snapshot)
+        PutBackPlanetSculpt(planet, kept);
+    for (const auto& [planet, overlay] : m_PlanetPageOverlays)
+        if (!snapshot.Find(planet))
+            PutBackPlanetSculpt(planet, {});
+}
+
+void TerrainService::PutBackPlanetSculpt(ECS::EntityHandle planet, const PlanetPageOverlay& kept)
+{
+    PlanetPageOverlay& overlay = m_PlanetPageOverlays.GetOrInsert(planet);
+    overlay.LayerAsset = kept.LayerAsset;
+    overlay.LayerWriteTime = kept.LayerWriteTime;
+    overlay.LayerLoadFailed = kept.LayerLoadFailed;
+    overlay.LayerRefusal = kept.LayerRefusal;
+    // A write in Play copies the layer first, so the same layer holds the same sculpt.
+    if (overlay.Layer != kept.Layer)
+    {
+        overlay.Layer = kept.Layer;
+        RecordPlanetLayerChange(planet, overlay, false, {});
+    }
+    // With its versions from before Play, the sculpt still needs the save that it needed then, and the highest version
+    // is still the sculpt that the user changed last.
+    overlay.SculptVersion = kept.SculptVersion;
+    overlay.SavedSculptVersion = kept.SavedSculptVersion;
+}
+
+void TerrainService::DetachFromPlaySnapshot(ECS::EntityHandle planet, PlanetPageOverlay& overlay)
+{
+    const PlanetPageOverlay* kept = m_PlanetSculptPlaySnapshot ? m_PlanetSculptPlaySnapshot->Find(planet) : nullptr;
+    if (kept && kept->Layer && kept->Layer == overlay.Layer)
+        overlay.Layer = std::make_shared<PageStreaming::HeightPageLayer>(*overlay.Layer);
+}
+
 TerrainService::PlanetPageOverlay& TerrainService::PlanetLayerFor(
     ECS::EntityHandle planet, std::span<const PageStreaming::PageStoreLevel> levels, bool& derived)
 {
     PlanetPageOverlay& overlay = m_PlanetPageOverlays.GetOrInsert(planet);
     derived = overlay.Layer && overlay.Layer->FitsLevels(levels);
-    if (!derived)
+    if (derived)
+        DetachFromPlaySnapshot(planet, overlay);
+    else
         overlay.Layer = std::make_shared<PageStreaming::HeightPageLayer>(PageStreaming::kPageStoreMaxFaces, levels);
     return overlay;
 }
@@ -2185,61 +2412,138 @@ std::vector<PageStreaming::HeightPageLayerPage> TerrainService::CopyPlanetSculpt
     return overlay && overlay->Layer ? overlay->Layer->CopyPages(keys) : std::vector<PageStreaming::HeightPageLayerPage>();
 }
 
+void TerrainService::AddPlanetSculptStroke(ECS::EntityHandle planet, uint32 faceSamples,
+                                           std::vector<PageStreaming::HeightPageLayerPage>& before,
+                                           std::vector<PageStreaming::HeightPageLayerPage>& after)
+{
+    const std::vector<PageStreaming::HeightPageLayerPage> from = std::exchange(before, {});
+    const std::vector<PageStreaming::HeightPageLayerPage> to = std::exchange(after, {});
+    if (faceSamples == 0u)
+        return;
+    const std::vector<PageStreaming::PageStoreLevel> levels = PageStreaming::BuildPageStoreLevels(faceSamples, faceSamples);
+    if (SculptIsLocked(m_PlanetPageOverlays.Find(planet), levels))
+        return;
+    bool derived = false;
+    PlanetPageOverlay& overlay = PlanetLayerFor(planet, levels, derived);
+    m_PlanetLayerRects.clear();
+    overlay.Layer->BeginCapture();
+    overlay.Layer->AddChange(from, to, m_PlanetLayerRects);
+    before = overlay.Layer->TakeCapture();
+    after = overlay.Layer->CopyPages(before);
+    RecordPlanetSculptChange(planet, overlay, derived, m_PlanetLayerRects);
+}
+
 void TerrainService::RestorePlanetSculptPages(ECS::EntityHandle planet,
                                               std::span<const PageStreaming::HeightPageLayerPage> pages)
 {
     PlanetPageOverlay* overlay = m_PlanetPageOverlays.Find(planet);
     if (!overlay || !overlay->Layer || pages.empty())
         return;
+    DetachFromPlaySnapshot(planet, *overlay);
     m_PlanetLayerRects.clear();
     overlay->Layer->RestorePages(pages, m_PlanetLayerRects);
     RecordPlanetSculptChange(planet, *overlay, true, m_PlanetLayerRects);
 }
 
-bool TerrainService::PlanetHeightLayerNeedsSave(ECS::EntityHandle planet) const
+const TerrainService::PlanetPageOverlay* TerrainService::FindPlanetSculpt(ECS::EntityHandle planet,
+                                                                          const GUID& layer) const
 {
     const PlanetPageOverlay* overlay = m_PlanetPageOverlays.Find(planet);
-    return overlay && overlay->SculptVersion != overlay->SavedSculptVersion;
+    if (!overlay || overlay->LayerAsset == layer)
+        return overlay;
+    AssetMetadata meta{};
+    return overlay->HasUnsavedSculpt() && !TryGetLayerFile(layer, meta) ? overlay : nullptr;
 }
 
-bool TerrainService::AnyPlanetHeightLayerNeedsSave() const
+bool TerrainService::PlanetHeightLayerNeedsSave(ECS::EntityHandle planet, const GUID& layer) const
+{
+    const PlanetPageOverlay* overlay = FindPlanetSculpt(planet, layer);
+    return overlay && overlay->HasUnsavedSculpt();
+}
+
+bool TerrainService::AnyPlanetHeightLayerNeedsSave(const ECS::World& world) const
 {
     for (const auto& [planet, overlay] : m_PlanetPageOverlays)
-        if (overlay.SculptVersion != overlay.SavedSculptVersion)
+        if (const auto* terrain = world.GetComponent<Components::Terrain>(planet);
+            terrain && PlanetHeightLayerNeedsSave(planet, terrain->HeightLayerGuid.ToGuid()))
             return true;
     return false;
 }
 
+bool TerrainService::HoldsStrokesWithoutTerrain(ECS::World& world) const
+{
+    CheckOneCaller("HoldsStrokesWithoutTerrain");
+    for (const auto& [guid, payload] : m_ZonePayloads)
+        if (payload.NeedsSave && !payload.LeftByUndo && !AnyZoneNames(world, guid))
+            return true;
+    // The undo of the only stroke leaves a sculpt with no page.
+    for (const auto& [planet, overlay] : m_PlanetPageOverlays)
+        if (overlay.HasUnsavedSculpt() && overlay.Layer && overlay.Layer->Bytes() != 0u &&
+            !world.GetComponent<Components::Terrain>(planet))
+            return true;
+    return false;
+}
+
+// The write time of the file of `asset` now, or nothing when the registry or the file system gives none.
+static std::optional<std::filesystem::file_time_type> AssetWriteTime(const GUID& asset)
+{
+    AssetMetadata meta{};
+    if (!TryGetLayerFile(asset, meta))
+        return std::nullopt;
+    std::error_code ec;
+    const std::filesystem::file_time_type time =
+        std::filesystem::last_write_time(FileSystem::ExtendedLengthPath(meta.Path), ec);
+    return ec ? std::nullopt : std::optional(time);
+}
+
 void TerrainService::MarkPlanetHeightLayerSaved(ECS::EntityHandle planet, const GUID& asset, uint64 sculptVersion)
+{
+    ReturnPlanetHeightLayer(planet, asset, sculptVersion, AssetWriteTime(asset));
+}
+
+void TerrainService::ReturnPlanetHeightLayer(ECS::EntityHandle planet, const GUID& asset, uint64 sculptVersion,
+                                             std::optional<std::filesystem::file_time_type> writeTime)
 {
     PlanetPageOverlay& overlay = m_PlanetPageOverlays.GetOrInsert(planet);
     overlay.LayerAsset = asset;
+    overlay.LayerWriteTime = writeTime;
     overlay.LayerLoadFailed = GUID::Null();
     overlay.LayerRefusal.clear();
     overlay.SavedSculptVersion = sculptVersion;
 }
 
+void TerrainService::MarkPlanetHeightLayerReplaced(ECS::EntityHandle planet)
+{
+    if (PlanetPageOverlay* overlay = m_PlanetPageOverlays.Find(planet))
+        overlay->AssetReplacedVersion = m_PlanetPageOverlayVersion + 1u;
+}
+
 void TerrainService::EnsurePlanetHeightLayerLoaded(ECS::EntityHandle planet, std::string_view planetName,
                                                    uint32 faceSamples, float32 level0Texel, const GUID& asset)
 {
+    if (FindPlanetSculpt(planet, asset))
+        return;
     if (asset.IsNull())
+    {
+        DropPlanetSculpt(planet);
         return;
+    }
     if (const PlanetPageOverlay* overlay = m_PlanetPageOverlays.Find(planet);
-        overlay && (overlay->LayerAsset == asset || overlay->LayerLoadFailed == asset))
-        return;
-    auto& engine = EngineCore::GetInstance();
-    if (!engine.IsInitialized())
+        overlay && overlay->LayerLoadFailed == asset)
         return;
     AssetMetadata meta{};
-    if (!engine.GetAssetManager().GetRegistry().TryGetAssetMetadata(asset, meta) || meta.Path.empty())
+    if (!TryGetLayerFile(asset, meta))
         return; // the registry may not know a new file yet
 
+    // Before the read: a write during it gives the file a later time.
+    const std::optional<std::filesystem::file_time_type> writeTime = AssetWriteTime(asset);
+    const std::filesystem::path& file = meta.Path;
     std::shared_ptr<PageStreaming::HeightPageLayer> layer;
-    std::string reason = PageStreaming::LoadHeightLayer(meta.Path, layer);
+    std::string reason = PageStreaming::LoadHeightLayer(file, layer);
     if (reason.empty() && layer->FaceCount() != PageStreaming::kPageStoreMaxFaces)
         reason = std::format("{} is a height layer with a face count of {} and a planet's sculpt has a face count "
                              "of {}: the file is not a planet's sculpt. Restore the planet's own sculpt file.",
-                             meta.Path.string(), layer->FaceCount(), PageStreaming::kPageStoreMaxFaces);
+                             PathToNativeUtf8(file), layer->FaceCount(), PageStreaming::kPageStoreMaxFaces);
     const std::string_view name = planetName.empty() ? std::string_view("A planet") : planetName;
     PlanetPageOverlay& overlay = m_PlanetPageOverlays.GetOrInsert(planet);
     if (!reason.empty())
@@ -2254,11 +2558,12 @@ void TerrainService::EnsurePlanetHeightLayerLoaded(ECS::EntityHandle planet, std
     overlay.Layer = std::move(layer);
     RecordPlanetLayerChange(planet, overlay, false, {});
     overlay.LayerAsset = asset;
+    overlay.LayerWriteTime = writeTime;
     overlay.LayerLoadFailed = GUID::Null();
     overlay.LayerRefusal.clear();
     if (faceSamples != 0u &&
         HoldsPagesOfAnotherPyramid(overlay, PageStreaming::BuildPageStoreLevels(faceSamples, faceSamples)))
-        Logger::Log::Warning("{}: {}: {}", name, meta.Path.string(),
+        Logger::Log::Warning("{}: {}: {}", name, PathToNativeUtf8(file),
                              DescribeLayerOfAnotherPyramid(overlay.Layer->Levels()[0].SamplesX, level0Texel));
     overlay.SculptVersion = overlay.Version;
     overlay.SavedSculptVersion = overlay.Version;
@@ -2271,6 +2576,13 @@ void TerrainService::ClearPlanetPageLayer(ECS::EntityHandle planet)
         return;
     overlay->Layer.reset();
     RecordPlanetSculptChange(planet, *overlay, false, {});
+}
+
+void TerrainService::DropPlanetSculpt(ECS::EntityHandle planet)
+{
+    ClearPlanetPageLayer(planet);
+    if (const PlanetPageOverlay* overlay = m_PlanetPageOverlays.Find(planet))
+        MarkPlanetHeightLayerSaved(planet, GUID::Null(), overlay->SculptVersion);
 }
 
 void TerrainService::WritePlanetModifierLayer(

@@ -1,4 +1,5 @@
 #include "TerrainFieldUploader.h"
+#include "Core/CpuProfiler.h"
 #include "Mathematics/Interpolation.h"
 #include "TerrainColorMap/TerrainColorMapCompose.h"
 #include "TerrainECS/TerrainColorMap/TerrainColorMap.h"
@@ -125,6 +126,7 @@ void TerrainFieldUploader::ForgetRetired(const TerrainService& service)
 
 bool TerrainFieldUploader::UpdateUnified(TerrainRenderFeature& feature, TerrainHandle handle, TerrainFieldData& field)
 {
+    GE_CPU_PROFILE_SCOPE("Terrain.FieldUpload");
     const uint32 channels = m_Desc.Channels;
     if (!field.IsActive())
     {
@@ -164,6 +166,7 @@ bool TerrainFieldUploader::UpdateAtlas(TerrainRenderFeature& feature, TerrainHan
                                        std::span<const TileAtlasSlot> rows,
                                        JobSystem::WorkStealingThreadPool* pool)
 {
+    GE_CPU_PROFILE_SCOPE("Terrain.FieldUpload");
     const uint32 channels = m_Desc.Channels;
     if (!m_Desc.Active(tiled) || !geo.IsValid())
     {

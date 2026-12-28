@@ -66,7 +66,7 @@ uint64 GeneratedHeightIdentity(const PageStreaming::GeneratedHeightLattice& latt
 /// being paged at that frame's UpdateHeightPages. Sets `tiled`'s PageOverlayByteCap (the
 /// platform's cap when the terrain has CPU pages, else zero) and logs OverlayRefusal when its
 /// overlay is over the cap.
-void RequestTiledTerrainPages(TerrainService& service, const Rendering::IDevice& device, TiledTerrainData& tiled,
+void RequestTiledTerrainPages(TerrainService& service, const Rendering::IDevice* device, TiledTerrainData& tiled,
                               const TiledRenderExtent& extent, const TerrainHandle& renderTerrain,
                               std::string_view name, float32 originY, float32 heightScale, float32 targetPixelError,
                               std::span<const Mathematics::WorldPosition> cameras,
@@ -74,8 +74,9 @@ void RequestTiledTerrainPages(TerrainService& service, const Rendering::IDevice&
 
 /// Requests the pages of planet entity `planet` for the exact eyes `cameras` and its surface pages over
 /// `views`; `center` is its exact world position, which its query, its CPU windows and its page colliders
-/// read. With no camera or `focalScale` 0 the planet stays requested and requests no surface page.
-void RequestPlanetHeightPages(TerrainService& service, const Rendering::IDevice& device, ECS::EntityHandle planet,
+/// read. A headless host (`device == nullptr`) streams CPU pages only. With no camera or `focalScale` 0
+/// the planet stays requested and requests no surface page.
+void RequestPlanetHeightPages(TerrainService& service, const Rendering::IDevice* device, ECS::EntityHandle planet,
                               const Mathematics::WorldPosition& center, uint32 renderTerrain, std::string_view name,
                               const Components::Terrain& terrain,
                               const Components::TerrainPlanetRelief& relief,
@@ -84,10 +85,10 @@ void RequestPlanetHeightPages(TerrainService& service, const Rendering::IDevice&
 
 /// After every terrain's requests: one residency frame (a terrain not requested this frame stops
 /// being paged; `teleport` raises the per-frame upload cap to PageResidencyBudget::UploadsPerFrameTeleport),
-/// its uploads and page tables published to `pages`, and the rects whose height changed source
-/// published into the CBT's dirty-rect accumulator of `terrainFeature`, a planet's into `service`'s
-/// sphere dirty union.
-void UpdateHeightPages(TerrainService& service, TerrainRenderFeature& terrainFeature, TerrainPageFeature& pages,
+/// its uploads and page tables published to `pages` (when non-null), and the rects whose height changed source
+/// published into the CBT's dirty-rect accumulator of `terrainFeature` (when non-null), a planet's into
+/// `service`'s sphere dirty union.
+void UpdateHeightPages(TerrainService& service, TerrainRenderFeature* terrainFeature, TerrainPageFeature* pages,
                        uint64 frameIndex, float32 deltaSeconds, bool teleport, uint32 framesInFlight);
 
 } // namespace GameEngine::TerrainECS

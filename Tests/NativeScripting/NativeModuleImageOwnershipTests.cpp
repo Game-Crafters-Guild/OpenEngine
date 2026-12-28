@@ -31,6 +31,7 @@
 #include "NativeScripting/BuildCacheRecord.h"
 #include "NativeScripting/EngineBuildIdentity.h"
 #include "NativeScripting/NativeScriptManager.h"
+#include "Types/PathUtils.h"
 #include "UI/Controls/AxisHeaderBar.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/TreeView.h"
@@ -623,8 +624,8 @@ TEST_F(ModuleImageOwnership, AnArenaHoldingAProbeImageDestructorKeepsTheImageMap
 // is unmapped on the way out (the handle is a local). If anything it handed to an
 // engine-owned object survives that, the next dispatch faults exactly as after a
 // superseded-image unmap — so the abort path needs the same revocation the unload
-// path gets. The probe has no GE_UserModule_AbiVersion_v1 export, which is
-// precisely how a refused module behaves.
+// path gets. The probe fits this engine and refuses its registration
+// (RefusedModuleEntry.cpp).
 TEST_F(ModuleImageOwnership, LoadAbortRevokesHandlersFromTheRefusedImage)
 {
     const auto root = std::filesystem::temp_directory_path() /
@@ -641,11 +642,7 @@ TEST_F(ModuleImageOwnership, LoadAbortRevokesHandlersFromTheRefusedImage)
     ASSERT_FALSE(ec) << ec.message();
     ASSERT_TRUE(GameEngine::NativeScripting::WriteBuildCacheRecord(
         buildDir,
-        // Stamped with THIS engine's identity so the dev-cache gate passes it through:
-        // the subject here is the load-abort seam, which only runs once the image is
-        // mapped and the ABI-export handshake then refuses it.
-        GameEngine::NativeScripting::BuildCacheRecord{
-            "d", dll.generic_string(), "", GameEngine::NativeScripting::EngineBuildIdentity()}));
+        GameEngine::NativeScripting::BuildCacheRecord{"d", GameEngine::PathToUtf8(dll)}));
 
     UIElement el;
     int fired = 0;
@@ -688,7 +685,7 @@ TEST_F(ModuleImageOwnership, LoadAbortRevokesHandlersFromTheRefusedImage)
     };
     mgr.SetModuleImageObserver(observer);
 
-    // Refused: no ABI export. The return value is "no prebuilt module loaded".
+    // Refused: the registration fails. The return value is "no prebuilt module loaded".
     EXPECT_FALSE(mgr.LoadPrebuiltUserModule(root, "RefusedModule"));
 
     EXPECT_EQ(mapBegins, 1) << "the map window was never opened";

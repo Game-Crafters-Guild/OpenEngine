@@ -2,7 +2,9 @@
 
 #include "AssetCore/Asset.h"
 #include "Graph/GraphModel.h"
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace GameEngine {
@@ -31,7 +33,11 @@ private:
  *  model does not compile; the tags and fence still round-trip. */
 std::string SerializeMaterialGraphGlsl(const Graph::Model& model, const std::string& graphName);
 
-/** Save graph model to a file path (JSON). Returns true on success. */
-bool SaveGraphToPath(const Graph::Model& model, const std::filesystem::path& path);
+/** Save the graph model to `path`: JSON, or for a material model a `.glsl` with tags, fence and body. A new file
+ *  takes the place of the old one, so a write that fails keeps the old file whole. Returns the text that the file has
+ *  now; empty when the write fails, and `reason` (when not null) then gets the reason of
+ *  FileSystem::ReplaceFileContents. */
+std::optional<std::string> SaveGraphToPath(const Graph::Model& model, const std::filesystem::path& path,
+                                           std::string* reason = nullptr);
 
 } // namespace GameEngine

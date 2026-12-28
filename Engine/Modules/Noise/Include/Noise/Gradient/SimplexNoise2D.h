@@ -44,7 +44,7 @@ inline float32 CornerContribution(float32 hash, float32 dx, float32 dy)
 /// @brief 2D simplex noise over a lattice hashed modulo 289, in about [-1, 1].
 ///
 /// A field with no axis-aligned grid pattern, for wind gusts and other flowing detail. The GPU mirror
-/// is `Engine/Modules/Wind/Shaders/Wind/wind_gust.glsl` (WindSimplexNoise2D), written in the same
+/// is `Engine/Modules/Rendering/Shaders/Includes/wind_gust.glsl` (WindSimplexNoise2D), written in the same
 /// expression order; WindTests compares the two.
 inline float32 SimplexNoise2D(float32 x, float32 y)
 {

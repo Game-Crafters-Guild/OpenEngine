@@ -20,8 +20,6 @@ namespace GameEngine::Editor
 namespace
 {
 
-constexpr const char* kGlobalBuildScenesPrefKey = "build.globalScenes";
-
 // Whether `workspaceRoot` is a project the user opened: false when it is empty or it is the staging root
 // (`isStagingRoot`, as EngineCore::IsWorkspaceRootFallback says).
 bool IsProjectOpenAt(const std::filesystem::path& workspaceRoot, bool isStagingRoot)
@@ -47,20 +45,6 @@ std::optional<SettingsStore> OpenBuildSettingsStore()
     return Editor::OpenBuildSettingsStore(engine.GetWorkspaceRoot(), engine.IsWorkspaceRootFallback());
 }
 
-// One newline-separated scene list, trimmed of blank and whitespace-only lines
-// so a stray trailing newline never becomes an empty scene entry.
-std::vector<std::string> ParseSceneList(const std::string& raw)
-{
-    std::vector<std::string> out;
-    for (std::string_view line : Split(raw, '\n'))
-    {
-        line = TrimWhitespaceView(line);
-        if (!line.empty())
-            out.emplace_back(line);
-    }
-    return out;
-}
-
 std::string JoinSceneList(const std::vector<std::string>& scenes)
 {
     std::string raw;
@@ -78,7 +62,7 @@ std::vector<std::string> LoadSceneList(const std::string& prefKey)
     const std::string raw = LoadBuildStringSetting(prefKey);
     if (raw.empty())
         return {};
-    return ParseSceneList(raw);
+    return ParseProjectSceneList(raw);
 }
 
 // The scene list `prefKey` of `settings`; an absent key reads as an empty list.
@@ -86,7 +70,7 @@ std::vector<std::string> ReadSceneList(const SettingsStore& settings, const std:
 {
     std::string raw;
     settings.TryGetString(prefKey, raw);
-    return ParseSceneList(raw);
+    return ParseProjectSceneList(raw);
 }
 } // namespace
 
@@ -230,12 +214,12 @@ void SaveBuildScenes(const std::string& platformName, const std::vector<std::str
 
 std::vector<std::string> LoadGlobalBuildScenes()
 {
-    return LoadSceneList(kGlobalBuildScenesPrefKey);
+    return LoadSceneList(kProjectBuildScenesKey);
 }
 
 void SaveGlobalBuildScenes(const std::vector<std::string>& scenes)
 {
-    SaveBuildStringSetting(kGlobalBuildScenesPrefKey, JoinSceneList(scenes));
+    SaveBuildStringSetting(kProjectBuildScenesKey, JoinSceneList(scenes));
 }
 
 namespace
@@ -257,7 +241,7 @@ std::vector<std::string> ReadEffectiveBuildScenes(const SettingsStore& settings,
 {
     if (ReadUseGlobalScenes(&settings, platformName))
     {
-        std::vector<std::string> globalScenes = ReadSceneList(settings, kGlobalBuildScenesPrefKey);
+        std::vector<std::string> globalScenes = ReadSceneList(settings, kProjectBuildScenesKey);
         if (!globalScenes.empty())
             return globalScenes;
     }
@@ -366,7 +350,7 @@ nlohmann::json DescribeBuildSettings(const std::filesystem::path& workspaceRoot,
         buildSettings["settingsPath"] = PathToUtf8(settings->GetFilePath());
         if (!settingsError.empty())
             buildSettings["settingsError"] = settingsError;
-        buildSettings["globalScenes"] = ReadSceneList(*settings, kGlobalBuildScenesPrefKey);
+        buildSettings["globalScenes"] = ReadSceneList(*settings, kProjectBuildScenesKey);
         if (std::optional<std::string> pipeline = ReadActiveRenderPipeline(*settings))
             buildSettings["activeRenderPipeline"] = std::move(*pipeline);
     }

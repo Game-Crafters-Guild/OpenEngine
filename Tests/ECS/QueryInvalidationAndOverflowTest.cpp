@@ -136,7 +136,7 @@ TEST_F(QueryInvalidationAndOverflowTest, PrunedArchetypeIsNotVisited) {
     EXPECT_EQ(CountPositions(*world), 2u);
 }
 
-// A prune leaves no empty archetype, also when the archetype created last is one that it removes.
+// A prune leaves no archetype with an empty table, also when the archetype created last is one that it removes.
 TEST_F(QueryInvalidationAndOverflowTest, PruneRemovesEveryEmptyArchetype) {
     Entity first = world->Create();
     first.Set(Position{1, 0, 0});

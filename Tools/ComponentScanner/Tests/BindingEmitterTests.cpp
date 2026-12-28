@@ -150,3 +150,61 @@ TEST(ScriptBindings, ATypeTheIndexDoesNotHoldThrowsAndNamesTheId)
         EXPECT_NE(std::string(error.what()).find("`Probe.Missing`"), std::string::npos) << error.what();
     }
 }
+
+// A documented record field gets a <summary> with XML text escaped directly above its [FieldOffset];
+// an undocumented field gets none.
+TEST(ScriptBindings, RecordFieldDocReachesCSharpSummaryAndEscapesXml)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ComponentScannerFieldSummary"));
+    const fs::path include = scratch.Path() / "Modules" / "Probe" / "Include" / "Probe";
+    fs::create_directories(include);
+    std::ofstream(include / "ProbeScriptApi.h", std::ios::binary)
+        << "#pragma once\n"
+        << "namespace GameEngine::Probe::Script\n"
+        << "{\n"
+        << "/// Distance attenuation settings.\n"
+        << "// @ge-script\n"
+        << "struct Falloff\n"
+        << "{\n"
+        << "    /// Distance in meters; must be > 0 & < max.\n"
+        << "    float minDistance = 1.0f;\n"
+        << "    /// Steepness multiplier.\n"
+        << "    ///\n"
+        << "    /// Clamped to at least 0.\n"
+        << "    float rolloff = 1.0f;\n"
+        << "    float weight = 0.5f;\n"
+        << "};\n"
+        << "} // namespace GameEngine::Probe::Script\n";
+    const fs::path apiDir = scratch.Path() / "api";
+    const fs::path csharpDir = scratch.Path() / "csharp";
+    std::ostringstream out;
+    std::ostringstream err;
+
+    const int exitCode = GameEngine::ComponentScanner::Run(
+        {"--api-modules", Utf8Text(scratch.Path() / "Modules"), "--emit-api", Utf8Text(apiDir), "--emit-csharp",
+         Utf8Text(csharpDir)},
+        out, err);
+
+    ASSERT_EQ(0, exitCode) << err.str();
+    const std::string text = ReadFile(csharpDir / "Probe.g.cs");
+    EXPECT_NE(std::string::npos,
+              text.find("        /// <summary>\n"
+                        "        /// Distance in meters; must be &gt; 0 &amp; &lt; max.\n"
+                        "        /// </summary>\n"
+                        "        [FieldOffset(0)]\n"
+                        "        public float MinDistance = 1f;\n"))
+        << text;
+    EXPECT_NE(std::string::npos,
+              text.find("        /// <summary>\n"
+                        "        /// Steepness multiplier.\n"
+                        "        /// Clamped to at least 0.\n"
+                        "        /// </summary>\n"
+                        "        [FieldOffset(4)]\n"
+                        "        public float Rolloff = 1f;\n"))
+        << text;
+    EXPECT_NE(std::string::npos,
+              text.find("        public float Rolloff = 1f;\n"
+                        "        [FieldOffset(8)]\n"
+                        "        public float Weight = 0.5f;\n"))
+        << text;
+}

@@ -1,4 +1,5 @@
 #include "SceneView/NavDebugGizmo.h"
+#include "Core/CpuProfiler.h"
 #include "PathfindingECS/NavigationService.h"
 
 #include <array>
@@ -8,6 +9,7 @@ namespace GameEngine::Editor::SceneTools
 
 void NavDebugGizmo::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.NavigationDebug");
     if (!PathfindingECS::NavigationService::IsInitialized())
         return;
 

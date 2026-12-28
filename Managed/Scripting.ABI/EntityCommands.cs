@@ -8,6 +8,8 @@ namespace GameEngine.Scripting
     /// <summary>
     /// Buffers structural ECS operations for deferred execution.
     /// Pass as a parameter to IEntitySystem.Execute.
+    /// A queued command applies after all C# systems of the frame. From GameSystem.OnFixedUpdate or a
+    /// [SimulationSystem], it applies at the end of the step, after the character controller and the physics step.
     /// Zero managed heap allocations — all data passed via stack pinning.
     /// </summary>
     public unsafe struct EntityCommands
@@ -53,7 +55,7 @@ namespace GameEngine.Scripting
 
         /// <summary>
         /// Queues the destruction of <paramref name="root"/> and every entity under it in the hierarchy.
-        /// Any live entity can be the root. The entities go after all systems complete, as with
+        /// Any live entity can be the root. The entities go after the C# systems of the frame or the step, as with
         /// <see cref="DestroyEntity"/>. A root that is not alive destroys nothing. Call it from the main
         /// thread, where a C# system runs; a call from a job or a thread of your own is refused.
         /// </summary>
@@ -62,23 +64,23 @@ namespace GameEngine.Scripting
             ChunkQueryNative.DespawnPrefab(WorldHandle, root);
         }
 
-        /// <summary>Queues entity destruction. Executes after all systems complete.</summary>
+        /// <summary>Queues entity destruction. Applies after the C# systems of the frame or the step.</summary>
         public void DestroyEntity(Entity entity)
         {
             ChunkQueryNative.DeferCommand(WorldHandle, kDeferDestroyEntity, entity, 0, null, 0);
         }
 
         /// <summary>
-        /// Queues adding a component. Executes after all systems complete. For an engine component, the engine keeps
-        /// its own value of every field the mirror does not let a script write, and a component the engine owns
-        /// throws <see cref="InvalidOperationException"/> here, as <c>ComponentType&lt;T&gt;.Set</c> does.
+        /// Queues adding a component. Applies after the C# systems of the frame or the step. For an engine component,
+        /// the engine keeps its own value of every field the mirror does not let a script write, and a component the
+        /// engine owns throws <see cref="InvalidOperationException"/> here, as <c>ComponentType&lt;T&gt;.Set</c> does.
         /// </summary>
         public void AddComponent<T>(Entity entity, in T component) where T : unmanaged, IComponent
         {
             QueueWrite(kDeferAddComponent, entity, in component);
         }
 
-        /// <summary>Queues removing a component. Executes after all systems complete.</summary>
+        /// <summary>Queues removing a component. Applies after the C# systems of the frame or the step.</summary>
         public void RemoveComponent<T>(Entity entity) where T : unmanaged, IComponent
         {
             ChunkQueryNative.DeferCommand(WorldHandle, kDeferRemoveComponent, entity,
@@ -86,7 +88,7 @@ namespace GameEngine.Scripting
         }
 
         /// <summary>
-        /// Queues switching the entity on or off. Executes after all systems complete. A disabled
+        /// Queues switching the entity on or off. Applies after the C# systems of the frame or the step. A disabled
         /// entity — and every entity under it in the hierarchy — is skipped by every system; an
         /// entity switched back on is visited again at once, unless an entity above it in the
         /// hierarchy is still off.
@@ -98,7 +100,7 @@ namespace GameEngine.Scripting
 
         /// <summary>
         /// Queues switching component T on or off on the entity without removing its data.
-        /// Executes after all systems complete. Systems skip a disabled T as if it were absent.
+        /// Applies after the C# systems of the frame or the step. Systems skip a disabled T as if it were absent.
         /// Throws <see cref="InvalidOperationException"/> for a component with no on/off state
         /// (a built-in such as Transform); switch the entity off instead.
         /// </summary>
@@ -126,9 +128,10 @@ namespace GameEngine.Scripting
         }
 
         /// <summary>
-        /// Queues setting/overwriting a component value. Executes after all systems complete. For an engine component,
-        /// the engine keeps its own value of every field the mirror does not let a script write, merged against the
-        /// value at the flush, and a component the engine owns throws <see cref="InvalidOperationException"/> here.
+        /// Queues setting/overwriting a component value. Applies after the C# systems of the frame or the step. For an
+        /// engine component, the engine keeps its own value of every field the mirror does not let a script write,
+        /// merged against the value at the flush, and a component the engine owns throws
+        /// <see cref="InvalidOperationException"/> here.
         /// </summary>
         public void SetComponent<T>(Entity entity, in T component) where T : unmanaged, IComponent
         {

@@ -2,7 +2,7 @@
 
 // HLOD proxy merge (design v0.2 §4.1/§4.2). Combines a cluster's eligible static
 // members into one proxy mesh per distinct RESOLVED MATERIAL GUID (submesh-per-
-// material), baking each member's coarsest-LOD geometry through its cluster-
+// material), baking each member's coarsest configured LOD through its cluster-
 // relative world transform. Models the transform-bake math of
 // MergeStaticPrimitivesByMaterial (ModelAssetLoadGltf.cpp) — positions by M·p, normals
 // by the inverse-transpose, tangent by R with a handedness + winding flip on a
@@ -32,7 +32,7 @@ namespace Hlod {
 struct MergeMember {
     const Mesh* Source = nullptr;   // member submesh (LOD0 vertices + ExtraLODs)
     GUID   MaterialGuid;            // resolved runtime material identity (group key)
-    uint32 ChosenLod = 0u;         // which LOD's index buffer to bake (coarsest)
+    uint32 ChosenLod = 0u;         // which LOD's index buffer to bake (coarsest configured)
     Mathematics::Matrix4x4 Transform; // cluster-relative world matrix
 };
 

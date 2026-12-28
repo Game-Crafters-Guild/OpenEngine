@@ -7,7 +7,7 @@ sidebar:
 
 The player settings are one object that a game's settings screen uses. The screen reads the current values, changes them, applies them, chooses a quality preset, or goes back to the game's own values. In C++, the engine owns the object and `EngineCore::GetPlayerSettings` returns it. In C#, call the static `PlayerSettings` class in `GameEngine.Scripting`. Use it on the main thread.
 
-The values are two flat records. `PlayerQualitySettings` holds anti-aliasing, the MSAA sample count, FXAA quality, the render resolution and the level of detail. `PlayerDisplaySettings` holds the window size, and `GetDisplay` reads it from the window, so it is current after the player drags the window. A change reaches the engine only when the game calls `Apply`, so a screen can keep a draft and an Apply button. `SetDisplay` asks for a window size, and `Apply` gives that size to the window also after a drag. Thus a screen calls `SetDisplay` only when the player changed a window row, and a drag while the screen is open stays.
+The values are two flat records. `PlayerQualitySettings` holds anti-aliasing, the MSAA sample count, FXAA quality, the render resolution, the level of detail and the limits for screen-space reflections and ambient occlusion. `PlayerDisplaySettings` holds the window size, VSync and the frame rate limit. `GetDisplay` reads the size from the window, so it is current after the player drags the window. A change reaches the engine only when the game calls `Apply`, so a screen can keep a draft and an Apply button. `SetDisplay` asks for a window size, and `Apply` gives that size to the window also after a drag. Thus a screen calls `SetDisplay` only when the player changed a display row, and starts that change from the current `GetDisplay`, so a drag while the screen is open stays.
 
 A camera that sets its own `AntiAliasing`, `MSAASamples` or `RenderScale` keeps that value: the player settings change only the values that cameras inherit.
 
@@ -25,6 +25,7 @@ using namespace GameEngine::Settings;
 // The screen keeps a draft of both records, draws one control per row and applies on a button.
 void GraphicsScreen::Open(PlayerSettings& settings)
 {
+    m_Settings = &settings;
     for (const PlayerSettingRow& row : PlayerSettings::GetRows())
         AddControl(row); // a list of row.Choices, or a slider from row.Min to row.Max by row.Step
     Show(settings);
@@ -49,15 +50,19 @@ void GraphicsScreen::Show(const PlayerSettings& settings)
 
 void GraphicsScreen::OnControlChanged(const PlayerSettingRow& row, double value)
 {
+    if (row.Record == PlayerSettingRecord::Display && !m_DisplayChanged)
+    {
+        m_Display = m_Settings->GetDisplay(); // the window's size now, also after a drag
+        m_DisplayChanged = true;
+    }
     row.Write(m_Quality, m_Display, value); // the draft only
-    m_DisplayChanged = m_DisplayChanged || row.Record == PlayerSettingRecord::Display;
 }
 
 void GraphicsScreen::OnApplyPressed(PlayerSettings& settings)
 {
     settings.SetQuality(m_Quality); // clamped by each setting's row
     if (m_DisplayChanged)
-        settings.SetDisplay(m_Display); // only a size the player chose, so a drag stays
+        settings.SetDisplay(m_Display); // only after the player changed a display row
     settings.Apply();               // only the changed steps run
     Show(settings);                 // shows what was stored
 }
@@ -71,7 +76,7 @@ void GraphicsScreen::OnPresetChosen(PlayerSettings& settings, std::size_t index)
 
 void GraphicsScreen::OnResetPressed(PlayerSettings& settings)
 {
-    settings.ResetToDefaults(); // the default preset and the shipped window size
+    settings.ResetToDefaults(); // the default preset and the shipped display values
     settings.Apply();
     Show(settings);
 }
@@ -128,6 +133,8 @@ public sealed class GraphicsScreen
             m_Quality = PlayerSettings.WriteQualityRow(row.Index, m_Quality, value); // the draft only
         else
         {
+            if (!m_DisplayChanged)
+                m_Display = PlayerSettings.GetDisplay(); // the window's size now, also after a drag
             m_Display = PlayerSettings.WriteDisplayRow(row.Index, m_Display, value); // the draft only
             m_DisplayChanged = true;
         }
@@ -137,7 +144,7 @@ public sealed class GraphicsScreen
     {
         PlayerSettings.SetQuality(m_Quality); // clamped by each setting's row
         if (m_DisplayChanged)
-            PlayerSettings.SetDisplay(m_Display); // only a size the player chose, so a drag stays
+            PlayerSettings.SetDisplay(m_Display); // only after the player changed a display row
         PlayerSettings.Apply();               // only the changed steps run
         Show();                               // shows what was stored
     }
@@ -151,7 +158,7 @@ public sealed class GraphicsScreen
 
     public void OnResetPressed()
     {
-        PlayerSettings.ResetToDefaults(); // the default preset and the shipped window size
+        PlayerSettings.ResetToDefaults(); // the default preset and the shipped display values
         PlayerSettings.Apply();
         Show();
     }
@@ -163,7 +170,7 @@ public sealed class GraphicsScreen
 
 ## The rows
 
-`PlayerSettings::GetRows` gives one row for each setting. A row has a key, a label and a description for the screen, the record that holds the setting, and either a list of choices or a range with a step and a unit. `Read` and `Write` give the setting's value as a number in the row's unit, so a screen can draw its controls from the rows. `InEffect` is false when the setting does nothing under the other values, for example the MSAA sample count when anti-aliasing is not MSAA.
+`PlayerSettings::GetRows` gives one row for each setting. A row has a key, a label and a description for the screen, the record that holds the setting, and either a list of choices or a range with a step and a unit. `Read` and `Write` give the setting's value as a number in the row's unit, so a screen can draw its controls from the rows. `InEffect` is false when the setting does nothing under the other values, for example the MSAA sample count when anti-aliasing is not MSAA. A row's index can change between engine versions, so a game that saves its settings saves each row's key and value, not its index.
 
 | Key | Label | Kind | Values |
 |---|---|---|---|
@@ -175,16 +182,22 @@ public sealed class GraphicsScreen
 | `dynamicResolutionTargetFps` | Target frame rate | Range | 20 to 240 frames per second, step 1 |
 | `drawWorldAtFullDensity` | Full sharpness on high-density screens | Choice | Off, On; Off is the engine default and draws the world at one pixel per point on a high-density screen, times the render scale (50 percent on a 2x screen draws a quarter of the screen's width), and text and menus at every pixel (on an HDR output, only once the world's upscale runs). On Windows, and on Linux with X11, display scaling does not change how the world is drawn, and this setting has no effect |
 | `lodErrorBudgetPx` | Level of detail | Range | 0 to 100 pixels, step 0.5; a higher value shows less detail |
+| `reflectionsLimit` | Screen-space reflections | Choice | Off, Low, Medium, High; High is the default. The most that the scenes' [reflection volumes](../rendering/screen-space-reflections.mdx) may use. A volume that asks for a lower ray density keeps it, and a scene with no such volume draws none. Not in effect with 2 or more MSAA samples, which draw without them. A camera with an anti-aliasing mode of its own draws reflections by that mode, and the limit holds for it even when the row is not in effect |
+| `ambientOcclusionLimit` | Ambient occlusion | Choice | Off, Low, Medium, High; High is the default. The most that the render graph's [ambient occlusion node](../rendering/gtao.mdx) may use: Low draws at a quarter of the width and height, Medium at half, and High at the node's own quality. A node that asks for a lower quality keeps it. The node of the engine's own render graph asks for medium, so Medium and High draw the same picture there. Off draws none, also with global illumination. A scene with neither an ambient occlusion effect in its volumes nor an enabled DDGI volume draws none |
 | `windowWidth` | Window width | Range | 640 to 16384 screen coordinates, step 1 |
 | `windowHeight` | Window height | Range | 480 to 16384 screen coordinates, step 1 |
+| `verticalSync` | VSync | Choice | Off, On; On waits for the display's refresh for each frame. Off shows a frame as soon as it is ready, which can tear. The shipped value is the project's VSync build setting |
+| `frameRateLimit` | Frame rate limit | Choice | None, 30, 60, 90, 120, 144, 165, 240 frames per second; None is the default. Not on the web, where the browser sets the pace |
 
-The presets set the anti-aliasing, render scale, high-density and level-of-detail rows, and never the window size. The window size is in screen coordinates, which are pixels on a display that is not scaled.
+The presets set the anti-aliasing, render scale, high-density, level-of-detail and reflections rows, and never the display rows. The window size is in screen coordinates, which are pixels on a display that is not scaled.
 
-`SetQuality` and `SetDisplay` put a range value into its range and onto its step. A value that names no choice, or a value that is not a number, keeps the current value and logs a warning that names the key and the value. The row lists every MSAA sample count, and `SetQuality` lowers a count that the device cannot use. Read the values back to show what was stored. The window size applies only to a game in windowed mode.
+`SetQuality` and `SetDisplay` put a range value into its range and onto its step. A value that names no choice, or a value that is not a number, keeps the current value and logs a warning that names the key and the value. The row lists every MSAA sample count, and `SetQuality` lowers a count that the device cannot use. Read the values back to show what was stored. The window size applies only to a game in windowed mode. A window that the player dragged to a size outside the rows' ranges keeps it until the game sets another size. VSync and the frame rate limit apply in every window mode, from the next frame.
+
+VSync and the frame rate limit work together: the lower rate holds. With VSync on, a limit at or above the display's refresh rate has no effect, and a limit below it makes the game skip refreshes. A limit that divides the refresh rate, such as 30 on a 60 Hz display, can now and then show a frame for one refresh more or less than the others. The limit is a wait on the CPU at the end of each frame and does not prevent tearing. The waits keep the average rate at the limit: a frame that is a little late makes the next wait shorter.
 
 ## Presets
 
-The engine presets are Low, Medium and High. High is the game's shipped values and the default preset. The shipped values are the project's render settings. The Anti-Aliasing and Render Scale page in Project Settings holds the shipped value of Full sharpness on high-density screens. Medium and Low draw with TAA in place of MSAA with 2 or more samples, at a fixed render scale of at most 85 and 67 percent, with the level-of-detail budget times 1.4 and 2 (at most 100 pixels), and draw the world at one pixel per point on a high-density screen. They never raise a cost above the shipped values: a game that ships another anti-aliasing mode, for example none, FXAA or MSAA at one sample, keeps it in every preset, a game that ships dynamic resolution keeps it, and a lower shipped render scale stays.
+The engine presets are Low, Medium and High. High is the game's shipped values and the default preset. The shipped values are the project's render settings. The Anti-Aliasing and Render Scale page in Project Settings holds the shipped value of Full sharpness on high-density screens. Medium and Low draw with TAA in place of MSAA with 2 or more samples, at a fixed render scale of at most 85 and 67 percent, with the level-of-detail budget times 1.4 and 2 (at most 100 pixels), and draw the world at one pixel per point on a high-density screen. They never raise a cost above the shipped values: a game that ships another anti-aliasing mode, for example none, FXAA or MSAA at one sample, keeps it in every preset, a game that ships dynamic resolution keeps it, and a lower shipped render scale stays. MSAA with 2 or more samples draws without screen-space reflections, so where TAA takes its place the preset sets the reflections to Off. Otherwise the presets keep the shipped reflections. They always keep the shipped ambient occlusion. Choosing a preset replaces a limit that the player set.
 
 The object keeps the preset the player chose last: `ChoosePreset` sets it, and `ResetToDefaults` and `SetPresets` set the default preset. `GetChosenPresetIndex` returns it. `IsOverridden` is true for a row whose value differs from the chosen preset's table, so a screen can show "Medium, 2 overrides", or its own "Custom" when any row overrides the preset. A setting that is not in effect is not an override.
 
@@ -192,4 +205,4 @@ A game changes the presets in C++ with `SetPresets`, for example to add a preset
 
 ## What is not in the player settings yet
 
-The player settings are not saved between sessions yet, so a game starts each session on its default values. There is no player UI scale and no list of the monitor's window sizes yet. In the editor, the values and the presets go back to the project's values when Play stops. The editor has no game window, so it keeps the window size and does not apply it.
+The player settings are not saved between sessions yet, so a game starts each session on its default values. There is no player UI scale and no list of the monitor's window sizes yet. In the editor, the values and the presets go back to the project's values when Play stops. The editor has no game window, so it keeps the display values and does not apply them. VSync starts on the project's build setting there too. The VSync of the editor's own window stays the editor preference.

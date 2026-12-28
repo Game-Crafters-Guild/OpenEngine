@@ -6,6 +6,7 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <chrono>
@@ -146,7 +147,7 @@ void ModelThumbnailHandler::NoteBakeFailure(const GUID& guid)
     AssetMetadata meta;
     if (m_AssetManager && m_AssetManager->GetRegistry().TryGetAssetMetadata(guid, meta))
     {
-        Logger::Log::Warning("Thumbnails: could not bake '{}'", meta.Path.string());
+        Logger::Log::Warning("Thumbnails: could not bake '{}'", PathToNativeUtf8(meta.Path));
         m_BakeBatch.failed.push_back(meta.Path);
     }
     else

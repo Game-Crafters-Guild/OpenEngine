@@ -837,7 +837,7 @@ TEST(RenderOrigin, ComposeWorldModelMatrixGivesAFloatPositionBitForBit)
 
 namespace
 {
-// CPU replica of SphereOutsideFrustum (Shaders/Includes/frustum_tests.glsl) as a visible verdict, without the margin.
+// CPU replica of the sphere test in Shaders/Includes/frustum_tests.glsl without the margin.
 bool TestSphereFrustumExact(const Vector3& center, float radius, const Vector4* planes)
 {
     for (int i = 0; i < 6; ++i)
@@ -1172,7 +1172,7 @@ TEST(RenderOrigin, ATemporalReprojectionNearTheOriginIsTheFullWorldPairBitForBit
 TEST_F(RenderOriginExtraction, AFarLightIsExactRelativeToTheView)
 {
     Testing::ExtractionFastPath::ExtractionHarness harness;
-    ASSERT_TRUE(harness.Initialize(m_Device.get(), /*fastPath*/ true));
+    ASSERT_TRUE(harness.Initialize(m_Device, /*fastPath*/ true));
     const Origin::ExtractedLight light = ExtractPointLightAt(harness, WorldPosition{100000.3, 2.0, 100000.0});
 
     const Rendering::CameraData cam = MakeCameraAtEye(WorldPosition{100002.3, 2.0, 100000.0});
@@ -1187,7 +1187,7 @@ TEST_F(RenderOriginExtraction, AFarLightIsExactRelativeToTheView)
 TEST_F(RenderOriginExtraction, ANearLightRoundsToTheSameBytes)
 {
     Testing::ExtractionFastPath::ExtractionHarness harness;
-    ASSERT_TRUE(harness.Initialize(m_Device.get(), /*fastPath*/ true));
+    ASSERT_TRUE(harness.Initialize(m_Device, /*fastPath*/ true));
     const WorldPosition position{198.13, 2.71, -40.07};
     const Origin::ExtractedLight light = ExtractPointLightAt(harness, position);
 
@@ -1205,11 +1205,11 @@ TEST_F(RenderOriginExtraction, AFarFogVolumeWeighsTheExactDistanceToTheEye)
     float nearDensity = 0.0f;
     {
         Testing::ExtractionFastPath::ExtractionHarness harness;
-        ASSERT_TRUE(harness.Initialize(m_Device.get(), /*fastPath*/ true));
+        ASSERT_TRUE(harness.Initialize(m_Device, /*fastPath*/ true));
         nearDensity = ResolvedFogDensity(harness, WorldPosition{100.3, 2.0, 100.0}, WorldPosition{101.305, 2.0, 100.0});
     }
     Testing::ExtractionFastPath::ExtractionHarness harness;
-    ASSERT_TRUE(harness.Initialize(m_Device.get(), /*fastPath*/ true));
+    ASSERT_TRUE(harness.Initialize(m_Device, /*fastPath*/ true));
     const float farDensity =
         ResolvedFogDensity(harness, WorldPosition{100000.3, 2.0, 100000.0}, WorldPosition{100001.305, 2.0, 100000.0});
     EXPECT_GT(nearDensity, 0.0f);
@@ -1221,7 +1221,7 @@ TEST_F(RenderOriginExtraction, AFarFogVolumeWeighsTheExactDistanceToTheEye)
 TEST_F(RenderOriginExtraction, ANearFogVolumeUploadsTheSameBytes)
 {
     Testing::ExtractionFastPath::ExtractionHarness harness;
-    ASSERT_TRUE(harness.Initialize(m_Device.get(), /*fastPath*/ true));
+    ASSERT_TRUE(harness.Initialize(m_Device, /*fastPath*/ true));
     const WorldPosition center{198.13, 2.71, -40.07};
     ResolvedFogDensity(harness, center, center);
 
@@ -1237,7 +1237,7 @@ TEST_F(RenderOriginExtraction, ANearFogVolumeUploadsTheSameBytes)
 TEST_F(RenderOriginExtraction, AFarProbeBoxIsExactRelativeToTheView)
 {
     Testing::ExtractionFastPath::ExtractionHarness harness;
-    ASSERT_TRUE(harness.Initialize(m_Device.get(), /*fastPath*/ true));
+    ASSERT_TRUE(harness.Initialize(m_Device, /*fastPath*/ true));
     const WorldPosition center{100000.3, 2.0, 100000.0};
     const WorldPosition eye{100001.8, 2.5, 100000.0};
     const auto* source = SelectBoxProbeAt(harness, center, Vector3{0.25f, 0.0f, 0.0f}, eye);
@@ -1262,7 +1262,7 @@ TEST_F(RenderOriginExtraction, AFarProbeBoxIsExactRelativeToTheView)
 TEST_F(RenderOriginExtraction, ANearProbeUploadsTheSameBoxCenterAndACapturePositionWithinOneUlp)
 {
     Testing::ExtractionFastPath::ExtractionHarness harness;
-    ASSERT_TRUE(harness.Initialize(m_Device.get(), /*fastPath*/ true));
+    ASSERT_TRUE(harness.Initialize(m_Device, /*fastPath*/ true));
     const WorldPosition center{198.13, 2.71, -40.07};
     const Vector3 offset{0.37f, -0.21f, 0.13f};
     const auto* source = SelectBoxProbeAt(harness, center, offset, center);

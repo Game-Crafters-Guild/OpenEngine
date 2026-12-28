@@ -15,11 +15,13 @@
 #include "Inspectors/Particles/ParticleStack/ParticleStackReference.h"
 #include "Particles/Assets/ParticleStackAsset.h"
 #include "Particles/ParticleStack/ParticleStackAuthoring.h"
+#include "Scene/SceneIO.h"
 #include "UI/Controls/Foldout.h"
 #include "UI/Controls/InspectorActionButton.h"
 #include "UI/Controls/InspectorNotice.h"
 #include "UI/Controls/Label.h"
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <string>
@@ -151,7 +153,8 @@ bool HasUnregisteredComponent(const InspectorContext& context)
     if (!store)
         return false;
     const auto entry = store->Map().find(context.Entity);
-    return entry != store->Map().end() && !entry->second.empty();
+    return entry != store->Map().end() && std::ranges::any_of(entry->second, [](const ECS::PreservedComponent& kept)
+                                                              { return kept.Name != Scene::kLostPrefabLines; });
 }
 
 void AddNewStackButton(UIElement* parent, const InspectorContext& context, AssetManager& assets)

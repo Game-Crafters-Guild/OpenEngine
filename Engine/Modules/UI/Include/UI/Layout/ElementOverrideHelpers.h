@@ -205,6 +205,7 @@ inline bool ClearForcedHeight(UIElement& element)
     return true;
 }
 
+/// Draws the image that `path` names, UTF-8 text in the form of a CSS url(), contained and centered in `element`.
 inline void SetBackgroundPath(UIElement& element, const std::string& path)
 {
     BackgroundImageSource source{};

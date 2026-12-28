@@ -2,6 +2,8 @@
 
 #include "Engine/Rendering/ShaderGraphMaterial.h"
 
+#include <string>
+#include <system_error>
 #include <utility>
 
 namespace GameEngine::Engine::Renderer
@@ -12,8 +14,16 @@ MaterialShaderPackageBuilder::MaterialShaderPackageBuilder(
     : m_Document(std::move(document)), m_MaterialPath(std::move(materialPath)),
       m_DebugName(std::move(debugName)), m_Context(context)
 {
-    m_Prepared = PrepareMaterialDocumentForShaderPackage(
-        m_Document, m_MaterialPath, context, m_Errors, &m_GraphSourcePath);
+    // A system error while the graph is prepared fails this material only, as a failed build does.
+    try
+    {
+        m_Prepared = PrepareMaterialDocumentForShaderPackage(
+            m_Document, m_MaterialPath, context, m_Errors, &m_GraphSourcePath);
+    }
+    catch (const std::system_error& e)
+    {
+        m_Errors.push_back(std::string("Material preparation exception: ") + e.what());
+    }
 }
 
 Rendering::MaterialBuildResult MaterialShaderPackageBuilder::Build(

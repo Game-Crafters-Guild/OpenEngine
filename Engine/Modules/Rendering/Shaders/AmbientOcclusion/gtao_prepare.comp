@@ -1,37 +1,112 @@
 #version 450
 
-// Preserve the nearest real pixel in each AO footprint, and prepare linear
-// depth mip zero. Both outputs retain sky as zero (reverse-Z clear value).
+// Preserve the nearest real pixel in each AO footprint and write filtered
+// half-resolution linear depth mip 0. Both outputs keep sky as zero.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D uDepth;
 layout(set = 0, binding = 1, rg32f) uniform writeonly image2D uGuide;
 layout(set = 0, binding = 2, r32f) uniform writeonly image2D uDepthOut;
 #include "AmbientOcclusion/gtao_geometry.glsl"
 
+layout(push_constant) uniform PC { uint resolutionDivisor; } pc;
+
 void main()
 {
     ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
     ivec2 fullSize = textureSize(uDepth, 0);
-    if (any(greaterThanEqual(pix, fullSize))) return;
-    float raw = texelFetch(uDepth, pix, 0).r;
-    imageStore(uDepthOut, pix, vec4(raw > 0.0 ? GE_LinearizeDepth(raw) : 0.0));
+    ivec2 mipSize = imageSize(uDepthOut);
+    ivec2 guideSize = imageSize(uGuide);
+    int scale = max(int(pc.resolutionDivisor), 1);
 
-    ivec2 size = imageSize(uGuide);
-    if (any(greaterThanEqual(pix, size))) return;
-    int scale = all(equal(size, fullSize)) ? 1 : 2;
-    float nearest = 0.0;
-    int selected = 0;
-    for (int y = 0; y < scale; ++y)
-    for (int x = 0; x < scale; ++x)
+    bool hasMip = all(lessThan(pix, mipSize));
+    bool hasGuide = all(lessThan(pix, guideSize));
+    if (!hasMip && !hasGuide) return;
+
+    // When guide is full-res (scale == 1) and mip footprints partition fullSize,
+    // write every guide pixel while reducing its half-res depth footprint so each
+    // full-res depth texel is read once.
+    bool writeGuideInMip = scale == 1 && all(equal(guideSize, fullSize)) &&
+                           all(lessThanEqual(mipSize, fullSize));
+    bool reusedQuadForGuide = false;
+    float reusedNearest = 0.0;
+    int reusedSelected = 0;
+
+    if (hasMip)
     {
-        ivec2 src = pix * scale + ivec2(x, y);
-        if (any(greaterThanEqual(src, fullSize))) continue;
-        float d = texelFetch(uDepth, src, 0).r;
-        if (d > nearest)
+        ivec2 begin = pix * fullSize / mipSize;
+        ivec2 end = (pix + 1) * fullSize / mipSize;
+        // Reuse the four depth samples on regular 2x2 footprints without changing
+        // selection tie order or weighted-average accumulation order.
+        bool quad = all(equal(end - begin, ivec2(2)));
+        vec4 rawQuad = vec4(0.0);
+        float nearestRaw = 0.0;
+        int selected = 0;
+        for (int y = begin.y; y < end.y; ++y)
+        for (int x = begin.x; x < end.x; ++x)
         {
-            nearest = d;
-            selected = y * 2 + x;
+            float raw = texelFetch(uDepth, ivec2(x, y), 0).r;
+            if (writeGuideInMip)
+                imageStore(uGuide, ivec2(x, y), vec4(max(raw, 0.0), float(1 << 4), 0.0, 0.0));
+            if (quad) rawQuad[(y - begin.y) * 2 + (x - begin.x)] = raw;
+            if (raw > nearestRaw)
+            {
+                nearestRaw = raw;
+                if (quad) selected = (y - begin.y) * 2 + (x - begin.x);
+            }
+        }
+        if (nearestRaw <= 0.0)
+        {
+            imageStore(uDepthOut, pix, vec4(0.0));
+        }
+        else
+        {
+            float nearest = GE_LinearizeDepth(nearestRaw);
+            float sum = 0.0;
+            float total = 0.0;
+            for (int y = begin.y; y < end.y; ++y)
+            for (int x = begin.x; x < end.x; ++x)
+            {
+                float raw = quad ? rawQuad[(y - begin.y) * 2 + (x - begin.x)]
+                                 : texelFetch(uDepth, ivec2(x, y), 0).r;
+                if (raw <= 0.0) continue;
+                float z = GE_LinearizeDepth(raw);
+                float w = 1.0 - smoothstep(0.0, max(0.05 * nearest, 1e-3), abs(z - nearest));
+                sum += z * w;
+                total += w;
+            }
+            imageStore(uDepthOut, pix, vec4(total > 0.0 ? sum / total : 0.0));
+        }
+        if (quad && scale == 2 && all(equal(begin, pix * 2)))
+        {
+            reusedQuadForGuide = true;
+            reusedNearest = nearestRaw;
+            reusedSelected = selected;
         }
     }
-    imageStore(uGuide, pix, vec4(nearest, float(selected), 0.0, 0.0));
+
+    if (hasGuide && !writeGuideInMip)
+    {
+        if (reusedQuadForGuide)
+        {
+            imageStore(uGuide, pix, vec4(reusedNearest, float((scale << 4) | reusedSelected), 0.0, 0.0));
+        }
+        else
+        {
+            float nearest = 0.0;
+            int selected = 0;
+            for (int y = 0; y < scale; ++y)
+            for (int x = 0; x < scale; ++x)
+            {
+                ivec2 src = pix * scale + ivec2(x, y);
+                if (any(greaterThanEqual(src, fullSize))) continue;
+                float d = texelFetch(uDepth, src, 0).r;
+                if (d > nearest)
+                {
+                    nearest = d;
+                    selected = y * scale + x;
+                }
+            }
+            imageStore(uGuide, pix, vec4(nearest, float((scale << 4) | selected), 0.0, 0.0));
+        }
+    }
 }

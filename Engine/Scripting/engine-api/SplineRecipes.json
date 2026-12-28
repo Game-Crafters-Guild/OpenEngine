@@ -126,11 +126,13 @@
       "fields": [
         {
           "name": "Recipe",
+          "doc": "The entity that carries the recipe.",
           "kind": "Entity",
           "offset": 0
         },
         {
           "name": "State",
+          "doc": "Where its build stands.",
           "kind": "Enum",
           "type": "SplineRecipes.BuildState",
           "offset": 8,

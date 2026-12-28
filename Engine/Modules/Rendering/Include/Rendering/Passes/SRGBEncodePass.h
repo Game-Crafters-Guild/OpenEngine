@@ -109,13 +109,13 @@ struct OutputDebandSettings
 const OutputDebandSettings& GetOutputDebandSettings();
 
 // THE deband precedence, decided here and nowhere else:
-//   1. GE_DEBAND=0            → 0 (global kill override — the review-endorsed
+//   1. GE_DEBAND=0            → 0 (global kill override — the
 //                                debug/A-B instrument and capture-parity gate);
 //   2. GE_DEBAND_THRESHOLD=N  → N (debug override, beats any volume);
 //   3. otherwise              → the volume-resolved threshold (the
 //                                PostProcessVolume lever; baseline 0 — the
 //                                filter is opt-in, and a volume's DebandEffect
-//                                carries the reviewed 6-LSB default).
+//                                carries the 6-LSB default).
 // Returns the effective gate in output LSBs; <= 0 means the filter is off.
 float ResolveOutputDebandThresholdLsb(float volumeThresholdLsb);
 

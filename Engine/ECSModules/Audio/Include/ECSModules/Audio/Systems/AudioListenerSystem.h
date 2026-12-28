@@ -21,6 +21,8 @@ namespace GameEngine { namespace Engine::Audio {
 void FillListenerStateFromWorldTransform(const Components::WorldTransform& wt,
                                          ::GameEngine::Audio::ListenerState& out);
 
+// Gives each listener of the audio system the pose of its AudioListener. Of several components with one listener
+// index, the one on the camera that draws is heard, else the one that stands first in the scene (Components::OneOfMany).
 class AudioListenerSystem : public ECS::ISystem
 {
 public:

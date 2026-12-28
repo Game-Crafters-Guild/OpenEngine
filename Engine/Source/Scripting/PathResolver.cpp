@@ -169,17 +169,25 @@ std::filesystem::path ResolveScriptsRuntimeConfig()
     return FirstExisting(cands);
 }
 
-bool IsOlderThanScriptingAbi(const std::filesystem::path& assembly, const std::filesystem::path& engineManagedDirectory)
+// False when one of the two files is missing.
+static bool WasWrittenBefore(const std::filesystem::path& file, const std::filesystem::path& other)
 {
-    std::error_code ec;
-    const std::filesystem::file_time_type assemblyTime = std::filesystem::last_write_time(assembly, ec);
-    if (ec)
-        return false;
-    const std::filesystem::file_time_type abiTime =
-        std::filesystem::last_write_time(engineManagedDirectory / kScriptingAbiAssemblyFileName, ec);
-    if (ec)
-        return false;
-    return assemblyTime < abiTime;
+    std::error_code fileError;
+    std::error_code otherError;
+    const std::filesystem::file_time_type fileTime = std::filesystem::last_write_time(file, fileError);
+    const std::filesystem::file_time_type otherTime = std::filesystem::last_write_time(other, otherError);
+    return !fileError && !otherError && fileTime < otherTime;
+}
+
+bool IsOfOlderScriptApi(const std::filesystem::path& assembly, const std::filesystem::path& engineManagedDirectory)
+{
+    return WasWrittenBefore(assembly, engineManagedDirectory / kScriptingAbiAssemblyFileName);
+}
+
+bool IsBuiltByOlderEngine(const std::filesystem::path& assembly, const std::filesystem::path& engineManagedDirectory)
+{
+    return IsOfOlderScriptApi(assembly, engineManagedDirectory) ||
+           WasWrittenBefore(assembly, engineManagedDirectory / kScriptSourceGeneratorFile);
 }
 
 } // namespace ScriptingPaths

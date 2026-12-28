@@ -3,9 +3,11 @@ title: Save files
 description: Write, read, list, and delete a game's save files and save slots through the platform services, and read the size and the last write time of a save file.
 ---
 
-The platform services keep a game's saves as files in slots. A slot is a named group of files, for example one save game. The first write into a slot makes the slot. Slot and file names use letters, digits, `.`, `_`, and `-`, and do not start with `.`. A name of the shape `<name>.<number>-<text>.tmp` is reserved for the engine's temporary files and is refused.
+The platform services keep a game's saves as files in slots. A slot is a named group of files, for example one save game. The first write into a slot makes the slot. Slot and file names use letters, digits, `.`, `_`, and `-`, and do not start with `.`. A name of the shape `<name>.ge-<number>-<number>-<number>.tmp` is reserved for the engine's temporary files and is refused.
 
 Each call returns a `Result`. `Ok` is success. `NotFound` tells you that the slot or the file does not exist. `InvalidArgument` tells you that a name is not valid.
+
+The files that a game ships, such as its data tables, are not saves. Read them with the [game content files](game-content-files.mdx) calls.
 
 ## Write, read, and list
 
@@ -36,7 +38,50 @@ public static Result CommitSave(string slot);
 
 A write replaces the file completely. A reader sees the earlier contents or the new contents, never a part of a write. Call `Commit` after the last write of a save, so that a platform with cloud saves can send the slot.
 
-To save the game world in C++, write it with `Scene::WriteSceneFile` and `SceneWriteOptions::writeSimulationTick`, and write the bytes of that file into a slot. To load it, read the bytes from the slot into a file and load that file with `Scene::ReadSceneInto`: the [simulation tick](time-and-the-simulation-clock.mdx#saves) and the [AI agents](../ai/ai-agents.mdx) continue from the save. C# has no call yet to save or load the world; use the C++ calls above.
+## Save the game world
+
+In C++, `Scene::WriteSceneFile` writes the world into a file, and the [scene loader](./scene-loader.mdx) reads it back:
+
+```cpp title="Save the game world, and load it"
+#include <Core/Engine.h>
+#include <Engine/Loading/SceneLoader.h>
+#include <Logger/Logger.h>
+#include <Scene/SceneIO.h>
+
+using namespace GameEngine;
+
+// `world` is *EngineCore::GetInstance().GetPrimaryWorld(). `file` is an absolute path, such as
+// StandardPaths::GameSavesRoot("My Game") / "Slot1.scene" (Core/StandardPaths.h).
+bool SaveGame(ECS::World& world, const std::filesystem::path& file)
+{
+    const Scene::SceneIOResult saved = Scene::WriteSceneFile(world, file, {.writeSimulationTick = true});
+    if (!saved)
+        Logger::Log::Error("The game is not saved. {}", saved.Error->message);
+    return static_cast<bool>(saved);
+}
+
+void LoadGame(const std::filesystem::path& file)
+{
+    EngineCore::GetInstance().GetSceneLoader().Load({.Scene = file});
+}
+```
+
+A load that fails raises `Failed` with the reason on the handle that `Load` returns. The [scene loader](./scene-loader.mdx) page shows how to use it.
+
+Save and load after the startup scene, as a save menu does. Before it, `GetPrimaryWorld()` can be null, and the start of that scene sets the simulation tick to 0.
+
+With `writeSimulationTick`, the [simulation tick](time-and-the-simulation-clock.mdx#saves) and the [AI agents](../ai/ai-agents.mdx) continue from the save. On a platform with cloud saves, write the bytes of the file into a slot after the save, and read them from the slot into a file before the load.
+
+The editor opens such a file too. Save Scene does not write over it, because the editor does not keep the simulation tick and the active states of the AI agents. To make a scene of a saved game, use **File > Save Scene As...**.
+
+The save writes every object of the world, also one that the game spawned from a prefab. Two things do not come back:
+
+- **A change to an object of a subscene.** The save keeps the file, the place and the switch of the subscene, and the load places its objects from that file again. The switch of a subscene that is inside another one is a part of that file, so it comes back as the file has it. An object of your scene can be under an object of the subscene, and it keeps that parent. When the game deletes the object of the subscene, everything below it goes too. The load brings back the object of the subscene, and not the objects of your scene that were below it.
+- **A material that is in the scene file itself** ([a material in the file](../assets/prefabs.mdx#a-material-in-the-file)). Give an object that goes into a save a material with a file of its own.
+
+A saved game with an object of a prefab that the game does not have loads, and that object has none of its parts: it is there and nothing draws it. So do not delete a prefab that a released version of the game could save: keep its file, and set its folder's [Ship in builds](../publishing/game-publishing.mdx#what-a-build-ships) to `always`.
+
+The save changes no id in the running world: an object without an id gets one in the file only, and the later saves of the same world give it the same one. So give no id (`SceneEntityTag`) to the objects that the game spawns, such as arrows, orders or units: the text of each id stays in memory until the game ends, and an added scene can later use the same id. Keep the handle of an object, not the text of its id. To find a spawned object after a load, name it in an entity field of a component: `ECS::EntityHandle` in C++, [`Entity`](./entity.mdx#in-a-component) in C#. The load gives the field the loaded object. C# has no call yet to save or load the world; use the C++ calls above.
 
 ## Size and last write time
 

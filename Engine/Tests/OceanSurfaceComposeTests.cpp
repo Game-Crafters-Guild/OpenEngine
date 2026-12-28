@@ -6,6 +6,7 @@
 
 #include "AssetCore/GUID.h"
 #include "Ocean/OceanSurfaceMaterial.h"
+#include "OceanSurfaceMaterialInternal.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Materials/MaterialBuildContext.h"
 #include "Rendering/Materials/MaterialBuildService.h"
@@ -15,12 +16,17 @@
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "ScopedCompatShaderProfile.h"
 #include "StagedTestPaths.h"
+#include "Types/FlatMap.h"
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -59,13 +65,14 @@ class OceanSurfaceCompose : public ::testing::Test
     // MaterialVariantCook ask for it; `passKeywords` adds the keywords of the pass the surface draws
     // in (the height fog, the reflection slices).
     MaterialBuildResult BuildOceanSurface(bool compatProfile,
-                                          MaterialKeyword passKeywords = MaterialKeyword::None)
+                                          MaterialKeyword passKeywords = MaterialKeyword::None,
+                                          Ocean::OceanSurfaceProgram program = Ocean::OceanSurfaceProgram::Open)
     {
         MaterialBuildContext context{};
         context.AdapterShaderDir = m_EngineShaderDir;
         context.CacheRoot = m_CacheRoot / "Shaders";
         return BuildMaterialToShaderPackage(
-            Ocean::BuildOceanSurfaceMaterialDocument(), m_CacheRoot / "ocean_surface.material",
+            Ocean::BuildOceanSurfaceMaterialDocument(program), m_CacheRoot / "ocean_surface.material",
             "ocean_surface", context, ShaderSourceKind::SpirV,
             Ocean::OceanSurfaceMaterialKeywords(compatProfile) | passKeywords, VertexAttributeFlags::None);
     }
@@ -311,6 +318,21 @@ TEST_F(OceanSurfaceCompose, TheSurfaceAddsItsViewsSectorTermsLast)
     EXPECT_EQ(water.find("PatternOrigin"), std::string::npos) << "no pattern reads the FFT's offset";
 }
 
+// The sea draws past the far plane of a perspective view: its vertex sets a floor on the clip depth, and the adapter
+// raises the projected depth to that floor in a perspective view only, so an orthographic view clips the sea at its far
+// plane. A dropped floor composes and compiles, so this pins the staged text.
+TEST_F(OceanSurfaceCompose, TheSeaFloorsItsClipDepthInAPerspectiveViewOnly)
+{
+    const std::string modifier = ReadStagedOceanSource("ocean_vertex_modifier.glsl");
+    const std::string adapter = ReadStagedSource("Adapters", "adapter_vertex.glsl");
+    ASSERT_FALSE(modifier.empty());
+    ASSERT_FALSE(adapter.empty());
+    EXPECT_NE(modifier.find("v.minClipDepth = GE_OCEAN_HORIZON_CLIP_DEPTH;"), std::string::npos);
+    EXPECT_NE(adapter.find("    if (vo.minClipDepth >= 0.0 && Cam.uP[3][3] == 0.0)\n"
+                           "        geClipPos.z = max(geClipPos.z, vo.minClipDepth);\n"),
+              std::string::npos);
+}
+
 // The underwater composite and the light shafts read positions in the view's frame and add each term of the view's
 // sector last (the FFT pattern offset, the wave phase, the caustics offset and phases, the god-ray cells and band
 // phase), so at sector X and Z 0 each keeps the operations of the world formula. The god rays take the shadow
@@ -483,14 +505,17 @@ TEST_F(OceanSurfaceCompose, TheWaterPassesShareOneQuadDecision)
                              "return row + abs(dFdyFine(row)) > 0.5;"})
         EXPECT_NE(quadAny.find(line), std::string::npos) << line;
     const std::string water = ReadStagedWaterShading();
+    const std::string surface = ReadStagedOceanSource("ocean_surface.glsl");
     const std::string underwater = ReadStagedOceanSource("ocean_underwater.frag");
     ASSERT_FALSE(water.empty());
+    ASSERT_FALSE(surface.empty());
     ASSERT_FALSE(underwater.empty());
-    for (const std::string* source : {&water, &underwater})
+    for (const std::string* source : {&water, &surface, &underwater})
     {
         EXPECT_NE(source->find("#include \"Includes/quad_any.glsl\""), std::string::npos);
         EXPECT_EQ(source->find("dFdyFine(row"), std::string::npos) << "a second copy of the quad decision";
     }
+    EXPECT_NE(surface.find("if (!GE_QuadAny(!oceanFragmentClipped))"), std::string::npos);
     EXPECT_NE(underwater.find("bool shadeQuad = GE_QuadAny(pixelSeesWater);"), std::string::npos);
 }
 
@@ -638,14 +663,31 @@ TEST_F(OceanSurfaceCompose, NativeProfileWaterReflectsTheSunOnce)
     EXPECT_EQ(surface.find("inputs.SunColor"), surface.find("inputs.SunColor", sunColorAt));
     EXPECT_EQ(surface.find("inputs.SunColor", sunColorAt + sunColor.size()), std::string::npos)
         << "a second read of the sun's color adds sunlight to the emission";
+    // The light through the crests is the sun's light that the water lets through, not a reflection of it: the one
+    // reader of the sun's own light beside its hue.
+    const std::string crests = "inputs.SubsurfaceLobe.y, sunLobe, skyAmbient, sunCol, shadow)";
+    const std::size_t crestsAt = surface.find(crests);
+    ASSERT_NE(crestsAt, std::string::npos) << "the light through the crests takes the sun's light under the shadow";
     for (std::size_t at = surface.find("sunCol"); at != std::string::npos; at = surface.find("sunCol", at + 1))
     {
         const bool declared = at >= sunColorAt && at < sunColorAt + sunColor.size();
         const bool hue = at >= sunHueAt && at < sunHueAt + sunHue.size();
-        EXPECT_TRUE(declared || hue)
-            << "sunCol is read outside its hue at offset " << at
+        const bool throughCrests = at >= crestsAt && at < crestsAt + crests.size();
+        EXPECT_TRUE(declared || hue || throughCrests)
+            << "sunCol is read outside its hue and the light through the crests at offset " << at
             << ": the sun's own light reflects through the standard lobe only";
     }
+}
+
+// The adapter filters the light of what stands under the sea's rest level (water_light.glsl). A wave trough lies under
+// that level too, with no water over it, so the program of the water's own face must not ask how much water lies
+// above it. Its lights still pass through the shares, which are one with no water.
+TEST_F(OceanSurfaceCompose, TheSeasOwnFaceStandsUnderNoWater)
+{
+    const MaterialBuildResult built = BuildOceanSurface(false);
+    ASSERT_TRUE(built.success) << (built.errors.empty() ? std::string{} : built.errors.front());
+    ASSERT_TRUE(FragmentCallsFunction(built, "GE_WaterSunShare")) << "the program's names tell no calls";
+    EXPECT_FALSE(FragmentCallsFunction(built, "GE_WaterDepthAbove"));
 }
 
 // The water's sun highlight is anti-aliased like every other surface's: the adapter floors the
@@ -658,4 +700,508 @@ TEST_F(OceanSurfaceCompose, NativeProfileWaterKeepsTheSpecularAntiAliasingFloor)
     ASSERT_NE(built.package, nullptr);
     EXPECT_TRUE(FragmentCallsFunction(built, "GE_ApplySpecularAA"))
         << "the native ocean fragment must run the specular anti-aliasing floor";
+}
+
+namespace
+{
+// SPIR-V opcodes inspected when checking that no discard precedes a screen-space derivative read.
+constexpr uint32_t kSpvMagicNumber = 0x07230203u;
+constexpr uint32_t kSpvOpEntryPoint = 15u;
+constexpr uint32_t kSpvOpFunction = 54u;
+constexpr uint32_t kSpvOpFunctionEnd = 56u;
+constexpr uint32_t kSpvOpFunctionCall = 57u;
+constexpr uint32_t kSpvOpImageSampleImplicitLod = 87u;
+constexpr uint32_t kSpvOpImageSampleDrefImplicitLod = 89u;
+constexpr uint32_t kSpvOpImageSampleProjImplicitLod = 91u;
+constexpr uint32_t kSpvOpImageSampleProjDrefImplicitLod = 93u;
+constexpr uint32_t kSpvOpImageQueryLod = 105u;
+constexpr uint32_t kSpvOpDPdx = 207u;
+constexpr uint32_t kSpvOpDPdy = 208u;
+constexpr uint32_t kSpvOpFwidth = 209u;
+constexpr uint32_t kSpvOpDPdxFine = 210u;
+constexpr uint32_t kSpvOpDPdyFine = 211u;
+constexpr uint32_t kSpvOpFwidthFine = 212u;
+constexpr uint32_t kSpvOpDPdxCoarse = 213u;
+constexpr uint32_t kSpvOpDPdyCoarse = 214u;
+constexpr uint32_t kSpvOpFwidthCoarse = 215u;
+constexpr uint32_t kSpvOpLoopMerge = 246u;
+constexpr uint32_t kSpvOpSelectionMerge = 247u;
+constexpr uint32_t kSpvOpLabel = 248u;
+constexpr uint32_t kSpvOpBranch = 249u;
+constexpr uint32_t kSpvOpBranchConditional = 250u;
+constexpr uint32_t kSpvOpSwitch = 251u;
+constexpr uint32_t kSpvOpKill = 252u;
+constexpr uint32_t kSpvOpImageSparseSampleImplicitLod = 305u;
+constexpr uint32_t kSpvOpImageSparseSampleDrefImplicitLod = 307u;
+constexpr uint32_t kSpvOpImageSparseSampleProjImplicitLod = 309u;
+constexpr uint32_t kSpvOpImageSparseSampleProjDrefImplicitLod = 311u;
+constexpr uint32_t kSpvOpTerminateInvocation = 4416u;
+constexpr uint32_t kSpvOpDemoteToHelperInvocation = 5380u;
+constexpr uint32_t kSpvExecutionModelFragment = 4u;
+constexpr size_t kSpvHeaderWords = 5u;
+constexpr int kMaxCallDepth = 64;
+
+bool IsSpvDiscardOpcode(uint32_t opcode)
+{
+    return opcode == kSpvOpKill || opcode == kSpvOpTerminateInvocation || opcode == kSpvOpDemoteToHelperInvocation;
+}
+
+bool IsSpvFineDerivativeOpcode(uint32_t opcode)
+{
+    return opcode == kSpvOpDPdxFine || opcode == kSpvOpDPdyFine || opcode == kSpvOpFwidthFine;
+}
+
+bool IsSpvDerivativeReadOpcode(uint32_t opcode)
+{
+    constexpr uint32_t kDerivativeOpcodes[] = {
+        kSpvOpImageSampleImplicitLod,
+        kSpvOpImageSampleDrefImplicitLod,
+        kSpvOpImageSampleProjImplicitLod,
+        kSpvOpImageSampleProjDrefImplicitLod,
+        kSpvOpImageQueryLod,
+        kSpvOpDPdx,
+        kSpvOpDPdy,
+        kSpvOpFwidth,
+        kSpvOpDPdxFine,
+        kSpvOpDPdyFine,
+        kSpvOpFwidthFine,
+        kSpvOpDPdxCoarse,
+        kSpvOpDPdyCoarse,
+        kSpvOpFwidthCoarse,
+        kSpvOpImageSparseSampleImplicitLod,
+        kSpvOpImageSparseSampleDrefImplicitLod,
+        kSpvOpImageSparseSampleProjImplicitLod,
+        kSpvOpImageSparseSampleProjDrefImplicitLod,
+    };
+    return std::find(std::begin(kDerivativeOpcodes), std::end(kDerivativeOpcodes), opcode) !=
+           std::end(kDerivativeOpcodes);
+}
+
+enum class SpvBlockEventKind : uint8_t
+{
+    Call,
+    Discard,
+    DerivativeRead,
+    FineDerivativeRead,
+};
+
+struct SpvBlockEvent
+{
+    SpvBlockEventKind Kind = SpvBlockEventKind::Call;
+    uint32_t CalleeId = 0u;
+};
+
+struct SpvBasicBlock
+{
+    uint32_t LabelId = 0u;
+    uint32_t MergeBlockId = 0u;
+    std::vector<SpvBlockEvent> Events;
+    std::vector<uint32_t> Successors;
+};
+
+struct SpvFunctionGraph
+{
+    std::vector<SpvBasicBlock> Blocks;
+    FlatMap<uint32_t, size_t> LabelToBlock;
+};
+
+struct SpvDiscardDerivativeAudit
+{
+    bool ValidSpirv = false;
+    bool HasDiscard = false;
+    bool HasFineDerivative = false;
+    int DerivativeReadsAfterDiscard = 0;
+};
+
+struct SpvFunctionSummary
+{
+    bool CanDiscard = false;
+    bool ReadsDerivative = false;
+    bool ReadsFineDerivative = false;
+};
+
+SpvFunctionSummary SummarizeFunction(const FlatMap<uint32_t, SpvFunctionGraph>& functions, uint32_t functionId,
+                                     FlatMap<uint32_t, SpvFunctionSummary>& cache, int depth)
+{
+    if (const SpvFunctionSummary* cached = cache.Find(functionId))
+        return *cached;
+    if (depth > kMaxCallDepth)
+        return {};
+    const SpvFunctionGraph* graph = functions.Find(functionId);
+    if (!graph)
+        return {};
+
+    // Seed an empty summary before recursing to guard against any cyclic call graph.
+    cache.InsertOrAssign(functionId, SpvFunctionSummary{});
+    SpvFunctionSummary summary{};
+    for (const SpvBasicBlock& block : graph->Blocks)
+    {
+        for (const SpvBlockEvent& event : block.Events)
+        {
+            if (event.Kind == SpvBlockEventKind::Discard)
+            {
+                summary.CanDiscard = true;
+            }
+            else if (event.Kind == SpvBlockEventKind::FineDerivativeRead)
+            {
+                summary.ReadsDerivative = true;
+                summary.ReadsFineDerivative = true;
+            }
+            else if (event.Kind == SpvBlockEventKind::DerivativeRead)
+            {
+                summary.ReadsDerivative = true;
+            }
+            else if (event.Kind == SpvBlockEventKind::Call)
+            {
+                const SpvFunctionSummary callee = SummarizeFunction(functions, event.CalleeId, cache, depth + 1);
+                summary.CanDiscard |= callee.CanDiscard;
+                summary.ReadsDerivative |= callee.ReadsDerivative;
+                summary.ReadsFineDerivative |= callee.ReadsFineDerivative;
+            }
+        }
+    }
+    cache.InsertOrAssign(functionId, summary);
+    return summary;
+}
+
+// Structured CFG walk for one function: tracks whether any lane in the 2x2 quad may have discarded
+// before each block, propagating discards across OpSelectionMerge / OpLoopMerge reconvergence points
+// so surviving quad lanes reaching a merge block see the discard from any taken branch.
+void AuditFunctionCfg(const FlatMap<uint32_t, SpvFunctionGraph>& functions, uint32_t functionId,
+                      bool quadDiscardedOnEntry, FlatMap<uint32_t, SpvFunctionSummary>& summaries,
+                      FlatMap<uint64_t, bool>& auditedStates, SpvDiscardDerivativeAudit& audit, int depth)
+{
+    if (depth > kMaxCallDepth)
+        return;
+    const uint64_t stateKey = (static_cast<uint64_t>(functionId) << 1u) | (quadDiscardedOnEntry ? 1ull : 0ull);
+    if (auditedStates.Contains(stateKey))
+        return;
+    auditedStates.InsertOrAssign(stateKey, true);
+    const SpvFunctionGraph* graph = functions.Find(functionId);
+    if (!graph || graph->Blocks.empty())
+        return;
+
+    const size_t blockCount = graph->Blocks.size();
+    std::vector<bool> discardedIn(blockCount, false);
+    std::vector<bool> discardedOut(blockCount, false);
+    discardedIn[0] = quadDiscardedOnEntry;
+
+    // Precompute which blocks lie inside each structured selection/loop construct (reachable from
+    // the construct header without passing through its merge block).
+    std::vector<std::vector<size_t>> constructMembers(blockCount);
+    for (size_t headerIndex = 0u; headerIndex < blockCount; ++headerIndex)
+    {
+        const uint32_t mergeLabel = graph->Blocks[headerIndex].MergeBlockId;
+        if (mergeLabel == 0u)
+            continue;
+        const size_t* mergeIndex = graph->LabelToBlock.Find(mergeLabel);
+        if (!mergeIndex)
+            continue;
+        std::vector<bool> visited(blockCount, false);
+        std::vector<size_t> worklist{headerIndex};
+        visited[headerIndex] = true;
+        while (!worklist.empty())
+        {
+            const size_t current = worklist.back();
+            worklist.pop_back();
+            constructMembers[headerIndex].push_back(current);
+            for (uint32_t successorLabel : graph->Blocks[current].Successors)
+            {
+                const size_t* successorIndex = graph->LabelToBlock.Find(successorLabel);
+                if (!successorIndex || *successorIndex == *mergeIndex || visited[*successorIndex])
+                    continue;
+                visited[*successorIndex] = true;
+                worklist.push_back(*successorIndex);
+            }
+        }
+    }
+
+    // Fixed-point propagation of quad-level discard state across branches and structured merges.
+    bool changed = true;
+    while (changed)
+    {
+        changed = false;
+        for (size_t blockIndex = 0u; blockIndex < blockCount; ++blockIndex)
+        {
+            const SpvBasicBlock& block = graph->Blocks[blockIndex];
+            bool discarded = discardedIn[blockIndex];
+            for (const SpvBlockEvent& event : block.Events)
+            {
+                if (event.Kind == SpvBlockEventKind::Discard)
+                {
+                    discarded = true;
+                }
+                else if (event.Kind == SpvBlockEventKind::Call)
+                {
+                    if (SummarizeFunction(functions, event.CalleeId, summaries, 0).CanDiscard)
+                        discarded = true;
+                }
+            }
+            if (discarded && !discardedOut[blockIndex])
+            {
+                discardedOut[blockIndex] = true;
+                changed = true;
+            }
+            if (!discardedOut[blockIndex])
+                continue;
+            for (uint32_t successorLabel : block.Successors)
+            {
+                const size_t* successorIndex = graph->LabelToBlock.Find(successorLabel);
+                if (successorIndex && !discardedIn[*successorIndex])
+                {
+                    discardedIn[*successorIndex] = true;
+                    changed = true;
+                }
+            }
+        }
+        for (size_t headerIndex = 0u; headerIndex < blockCount; ++headerIndex)
+        {
+            const uint32_t mergeLabel = graph->Blocks[headerIndex].MergeBlockId;
+            if (mergeLabel == 0u)
+                continue;
+            const size_t* mergeIndex = graph->LabelToBlock.Find(mergeLabel);
+            if (!mergeIndex || discardedIn[*mergeIndex])
+                continue;
+            for (size_t memberIndex : constructMembers[headerIndex])
+            {
+                if (discardedOut[memberIndex])
+                {
+                    discardedIn[*mergeIndex] = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Count derivative reads that execute when any quad lane may already be discarded, and recurse
+    // into callees with the discard state active at each call site.
+    for (size_t blockIndex = 0u; blockIndex < blockCount; ++blockIndex)
+    {
+        bool discarded = discardedIn[blockIndex];
+        for (const SpvBlockEvent& event : graph->Blocks[blockIndex].Events)
+        {
+            if (event.Kind == SpvBlockEventKind::Discard)
+            {
+                audit.HasDiscard = true;
+                discarded = true;
+            }
+            else if (event.Kind == SpvBlockEventKind::FineDerivativeRead)
+            {
+                audit.HasFineDerivative = true;
+                if (discarded)
+                    ++audit.DerivativeReadsAfterDiscard;
+            }
+            else if (event.Kind == SpvBlockEventKind::DerivativeRead)
+            {
+                if (discarded)
+                    ++audit.DerivativeReadsAfterDiscard;
+            }
+            else if (event.Kind == SpvBlockEventKind::Call)
+            {
+                AuditFunctionCfg(functions, event.CalleeId, discarded, summaries, auditedStates, audit, depth + 1);
+                if (SummarizeFunction(functions, event.CalleeId, summaries, 0).CanDiscard)
+                    discarded = true;
+            }
+        }
+    }
+}
+
+SpvDiscardDerivativeAudit AuditFragmentSpirvDiscardOrder(const std::vector<uint8_t>& bytes)
+{
+    SpvDiscardDerivativeAudit audit{};
+    if (bytes.size() < kSpvHeaderWords * sizeof(uint32_t) || bytes.size() % sizeof(uint32_t) != 0u)
+        return audit;
+    std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
+    std::memcpy(words.data(), bytes.data(), bytes.size());
+    if (words[0] != kSpvMagicNumber)
+        return audit;
+
+    const std::span<const uint32_t> wordSpan(words);
+    uint32_t entryFunctionId = 0u;
+    FlatMap<uint32_t, SpvFunctionGraph> functions;
+    uint32_t currentFunctionId = 0u;
+    SpvFunctionGraph* currentGraph = nullptr;
+    size_t currentBlockIndex = 0u;
+    bool hasCurrentBlock = false;
+
+    for (size_t at = kSpvHeaderWords; at < wordSpan.size();)
+    {
+        const uint32_t wordCount = wordSpan[at] >> 16u;
+        const uint32_t opcode = wordSpan[at] & 0xFFFFu;
+        if (wordCount == 0u || wordCount > wordSpan.size() - at)
+            return audit;
+        const uint32_t operandCount = wordCount - 1u;
+        const std::span<const uint32_t> operands = wordSpan.subspan(at + 1u, operandCount);
+
+        if (opcode == kSpvOpEntryPoint && operandCount >= 2u && operands[0] == kSpvExecutionModelFragment)
+        {
+            entryFunctionId = operands[1];
+        }
+        else if (opcode == kSpvOpFunction && operandCount >= 2u)
+        {
+            currentFunctionId = operands[1];
+            currentGraph = &functions.GetOrInsert(currentFunctionId);
+            hasCurrentBlock = false;
+        }
+        else if (opcode == kSpvOpFunctionEnd)
+        {
+            currentFunctionId = 0u;
+            currentGraph = nullptr;
+            hasCurrentBlock = false;
+        }
+        else if (currentGraph != nullptr)
+        {
+            if (opcode == kSpvOpLabel && operandCount >= 1u)
+            {
+                currentBlockIndex = currentGraph->Blocks.size();
+                SpvBasicBlock block{};
+                block.LabelId = operands[0];
+                currentGraph->Blocks.push_back(std::move(block));
+                currentGraph->LabelToBlock.InsertOrAssign(operands[0], currentBlockIndex);
+                hasCurrentBlock = true;
+            }
+            else if (hasCurrentBlock)
+            {
+                SpvBasicBlock& block = currentGraph->Blocks[currentBlockIndex];
+                if ((opcode == kSpvOpSelectionMerge || opcode == kSpvOpLoopMerge) && operandCount >= 1u)
+                {
+                    block.MergeBlockId = operands[0];
+                }
+                else if (opcode == kSpvOpBranch && operandCount >= 1u)
+                {
+                    block.Successors.push_back(operands[0]);
+                }
+                else if (opcode == kSpvOpBranchConditional && operandCount >= 3u)
+                {
+                    block.Successors.push_back(operands[1]);
+                    block.Successors.push_back(operands[2]);
+                }
+                else if (opcode == kSpvOpSwitch && operandCount >= 2u)
+                {
+                    block.Successors.push_back(operands[1]);
+                    for (uint32_t caseIndex = 2u; caseIndex + 1u < operandCount; caseIndex += 2u)
+                        block.Successors.push_back(operands[caseIndex + 1u]);
+                }
+                else if (opcode == kSpvOpFunctionCall && operandCount >= 3u)
+                {
+                    block.Events.push_back({SpvBlockEventKind::Call, operands[2]});
+                }
+                else if (IsSpvDiscardOpcode(opcode))
+                {
+                    block.Events.push_back({SpvBlockEventKind::Discard, 0u});
+                }
+                else if (IsSpvFineDerivativeOpcode(opcode))
+                {
+                    block.Events.push_back({SpvBlockEventKind::FineDerivativeRead, 0u});
+                }
+                else if (IsSpvDerivativeReadOpcode(opcode))
+                {
+                    block.Events.push_back({SpvBlockEventKind::DerivativeRead, 0u});
+                }
+            }
+        }
+        at += wordCount;
+    }
+
+    if (entryFunctionId == 0u || !functions.Contains(entryFunctionId))
+        return audit;
+
+    audit.ValidSpirv = true;
+    FlatMap<uint32_t, SpvFunctionSummary> summaries;
+    FlatMap<uint64_t, bool> auditedStates;
+    AuditFunctionCfg(functions, entryFunctionId, false, summaries, auditedStates, audit, 0);
+    return audit;
+}
+
+class ScopedSpirvTarget
+{
+  public:
+    explicit ScopedSpirvTarget(ShaderCompileService::SpirvTarget target)
+        : m_Previous(ShaderCompileService::MaxSupportedSpirv())
+    {
+        ShaderCompileService::SetMaxSupportedSpirv(target);
+    }
+
+    ~ScopedSpirvTarget() { ShaderCompileService::SetMaxSupportedSpirv(m_Previous); }
+
+  private:
+    ShaderCompileService::SpirvTarget m_Previous;
+};
+
+// Audits the fragment stage of each shipped variant that `build` makes: every set of pass keywords in the native
+// profile and the compatibility profile's one, for both SPIR-V targets.
+void AuditShippedVariants(const std::function<MaterialBuildResult(bool, MaterialKeyword)>& build,
+                          const std::function<void(const SpvDiscardDerivativeAudit&)>& check)
+{
+    const auto audit = [&](bool compatProfile, MaterialKeyword passKeywords)
+    {
+        const MaterialBuildResult built = build(compatProfile, passKeywords);
+        ASSERT_TRUE(built.success) << (built.errors.empty() ? std::string{} : built.errors.front());
+        ASSERT_NE(built.package, nullptr);
+        const auto fragmentIt = built.package->stageBytes.find("fs");
+        ASSERT_NE(fragmentIt, built.package->stageBytes.end());
+        const SpvDiscardDerivativeAudit result = AuditFragmentSpirvDiscardOrder(fragmentIt->second);
+        ASSERT_TRUE(result.ValidSpirv);
+        EXPECT_TRUE(result.HasFineDerivative)
+            << "positive control: intersection foam fine derivatives must stay compiled in";
+        check(result);
+    };
+    for (const ShaderCompileService::SpirvTarget target :
+         {ShaderCompileService::SpirvTarget::Spirv_1_5, ShaderCompileService::SpirvTarget::Spirv_1_6})
+    {
+        ScopedSpirvTarget scopedTarget(target);
+        const char* targetLabel = target == ShaderCompileService::SpirvTarget::Spirv_1_6 ? "spv1.6" : "spv1.5";
+        for (std::size_t subset = 0u; subset < Ocean::kOceanSurfacePassKeywordSetCount; ++subset)
+        {
+            const MaterialKeyword passKeywords = Ocean::OceanSurfacePassKeywordSet(subset);
+            if (HasKeyword(passKeywords, MaterialKeyword::SkyLightSphere) &&
+                HasKeyword(passKeywords, MaterialKeyword::SkyLightFlatHeight))
+                continue;
+            SCOPED_TRACE(std::string("native ") + targetLabel + " passSubset=" + std::to_string(subset));
+            audit(false, passKeywords);
+        }
+        ScopedCompatShaderProfile compat;
+        SCOPED_TRACE(std::string("compat ") + targetLabel);
+        audit(true, MaterialKeyword::None);
+    }
+}
+} // namespace
+
+// A clipped fragment must not execute discard before any screen-space derivative or implicit-LOD
+// sample in WaterShade (including WaterIntersectionGapDerivatives' fine derivatives) or the forward
+// adapter's post-surface specular AA, shadows and IBL. Verified across every shipped variant of the
+// clipped program in both SPIR-V targets and both shader profiles.
+TEST_F(OceanSurfaceCompose, NoDerivativeReadFollowsADiscardInAnyOceanVariant)
+{
+    AuditShippedVariants([this](bool compatProfile, MaterialKeyword passKeywords)
+                         { return BuildOceanSurface(compatProfile, passKeywords, Ocean::OceanSurfaceProgram::Clipped); },
+                         [](const SpvDiscardDerivativeAudit& audit)
+                         {
+                             EXPECT_TRUE(audit.HasDiscard) << "a sea with holes must discard their fragments";
+                             EXPECT_EQ(audit.DerivativeReadsAfterDiscard, 0)
+                                 << "a derivative or implicit-LOD sample executes after a discard in the fragment CFG";
+                         });
+}
+
+// A fragment kill in the module makes the hardware shade the sea under the land before it tests the depth, also
+// where no hole exists. A sea without holes draws the open program, which must hold no kill in any variant.
+TEST_F(OceanSurfaceCompose, TheOpenSeaCompilesNoFragmentKill)
+{
+    AuditShippedVariants([this](bool compatProfile, MaterialKeyword passKeywords)
+                         { return BuildOceanSurface(compatProfile, passKeywords, Ocean::OceanSurfaceProgram::Open); },
+                         [](const SpvDiscardDerivativeAudit& audit)
+                         { EXPECT_FALSE(audit.HasDiscard) << "the open sea's fragment stage holds a kill"; });
+}
+
+// The program a view needs follows the clip state that ocean_surface.glsl tests: holes come from a bound clip cascade
+// or from a default state above the threshold.
+TEST_F(OceanSurfaceCompose, OnlyASeaWithHolesNeedsTheClippedProgram)
+{
+    using Ocean::NeededOceanSurfaceProgram;
+    using Ocean::OceanSurfaceProgram;
+    EXPECT_EQ(NeededOceanSurfaceProgram(false, 0.0f), OceanSurfaceProgram::Open);
+    EXPECT_EQ(NeededOceanSurfaceProgram(false, 0.5f), OceanSurfaceProgram::Open) << "the surface clips above 0.5 only";
+    EXPECT_EQ(NeededOceanSurfaceProgram(false, 1.0f), OceanSurfaceProgram::Clipped);
+    EXPECT_EQ(NeededOceanSurfaceProgram(true, 0.0f), OceanSurfaceProgram::Clipped);
 }

@@ -170,6 +170,74 @@ inline std::string PathToNativeUtf8(const std::filesystem::path& path)
     return Detail::PathToUtf8In(path, Detail::PathForm::Native);
 }
 
+/// What JoinAuthoredPath gives: the file that a path names, or why the path is refused.
+struct AuthoredPathJoin
+{
+    /// The file, lexically normal; empty when the path is refused.
+    std::filesystem::path File;
+    /// Empty when the path is accepted; otherwise one line that names the asset, the path and what to write instead.
+    std::string Refusal;
+};
+
+/// The file that `authored`, a path written in the asset `asset` (an @import of a stylesheet or the image of a
+/// MaterialX document), names when it is joined to `folder`. The path belongs to `sourceRoot`, the root of the asset
+/// source that holds the asset, or to `folder` when `sourceRoot` is empty or does not hold `folder`; the file must lie
+/// inside that root. A '\' reads as '/'. A full path inside the root stays as it is (a path that the engine wrote). For
+/// every caller any other leading '/' means the root, so "/UI/theme.css" names <root>/UI/theme.css.
+/// Refused: an empty path, a drive ("C:/x", "C:x"), a server name ("//server/x"), a name that is not UTF-8 and a file
+/// outside the root ("../../x" from the root's own folder). A source prefix ("editor:x") is no folder: the caller
+/// gives it to the asset source it names. The test is lexical, as RelativePathUnderRoot is: a link inside the root
+/// that points out of it is not seen.
+inline AuthoredPathJoin JoinAuthoredPath(const std::filesystem::path& asset, std::string_view authored,
+                                         const std::filesystem::path& folder,
+                                         const std::filesystem::path& sourceRoot)
+{
+    const auto whole = [](const std::filesystem::path& path) {
+        std::error_code error;
+        const std::filesystem::path absolute = std::filesystem::absolute(path, error);
+        return NormalizeDirectory(error ? path : absolute);
+    };
+    const auto holds = [](const std::filesystem::path& wholeRoot, const std::filesystem::path& wholePath) {
+        return wholePath == wholeRoot || !RelativePathUnderRoot(wholePath, wholeRoot).empty();
+    };
+    const std::filesystem::path wholeFolder = whole(folder);
+    const std::filesystem::path wholeSourceRoot = sourceRoot.empty() ? std::filesystem::path{} : whole(sourceRoot);
+    const bool inSource = !sourceRoot.empty() && holds(wholeSourceRoot, wholeFolder);
+    const std::filesystem::path& root = inSource ? sourceRoot : folder;
+    const std::filesystem::path& wholeRoot = inSource ? wholeSourceRoot : wholeFolder;
+
+    const auto refuse = [&](std::string_view what) {
+        const std::string rootText = PathToUtf8(root);
+        return AuthoredPathJoin{{},
+                                "'" + PathToUtf8(asset) + "' names '" + std::string(authored) + "', " +
+                                    std::string(what) + ", so it is not read. Write a path from the folder of '" +
+                                    PathToUtf8(asset.filename()) + "', or one that starts with '/' for '" + rootText +
+                                    "', that stays inside '" + rootText + "'."};
+    };
+    std::string text(authored);
+    std::replace(text.begin(), text.end(), '\\', '/');
+    const std::optional<std::filesystem::path> spelled = PathFromUtf8IfValid(text);
+    if (text.empty())
+        return refuse("an empty path");
+    if (!spelled)
+        return refuse("a name that is not UTF-8");
+    if (spelled->is_absolute() && holds(wholeRoot, whole(*spelled)))
+        return {spelled->lexically_normal(), {}};
+    if (text.starts_with("//"))
+        return refuse("a server name");
+    if (text.size() >= 2 && text[1] == ':' && IsAsciiLetter(text[0]))
+        return refuse("a drive");
+
+    std::filesystem::path file;
+    if (text.front() == '/')
+        file = (root / PathFromUtf8(std::string_view(text).substr(1))).lexically_normal();
+    else
+        file = (folder / *spelled).lexically_normal();
+    if (!holds(wholeRoot, whole(file)) || whole(file) == wholeRoot)
+        return refuse("a file outside '" + PathToUtf8(root) + "'");
+    return {std::move(file), {}};
+}
+
 #ifdef _WIN32
 /// The arguments of a wmain after the program name, as UTF-8, for code that reads its arguments as UTF-8 on every
 /// platform. A narrow main on Windows gets them in the code page, which cannot spell every name. It never throws:
@@ -202,6 +270,13 @@ inline bool HasExactUtf8Form([[maybe_unused]] const std::filesystem::path& path)
 inline std::string LowerCaseExtension(const std::filesystem::path& path)
 {
     return ToLowerAscii(PathToUtf8(path.extension()));
+}
+
+/// The file name of `path` as UTF-8, in ASCII lower case ("tint.glsl" for "Shaders/Tint.GLSL"), for a compare
+/// of two file names that ignores the case of ASCII letters. It never throws.
+inline std::string LowerCaseFileName(const std::filesystem::path& path)
+{
+    return ToLowerAscii(PathToUtf8(path.filename()));
 }
 
 /// True for a part of a path that Windows opens as a device or renames: a part that ends in a dot or a space, or

@@ -129,3 +129,13 @@ TEST(VulkanResourceStateMapping, UndefinedIsADiscard)
     EXPECT_EQ(VulkanMappings::TranslateResourceStateToLayout(ResourceState::Undefined),
               VK_IMAGE_LAYOUT_UNDEFINED);
 }
+
+// Vulkan has one access bit for a uniform block and one for storage and sampled reads. A mask bit without a translation
+// gives no access, and the barrier then makes the write visible to no read.
+TEST(VulkanResourceStateMapping, AUniformReadHasItsOwnAccessBit)
+{
+    const auto translate = [](ResourceAccessMask access)
+    { return VulkanMappings::TranslateResourceAccessMask(static_cast<uint64_t>(access)); };
+    EXPECT_EQ(translate(ResourceAccessMask::UniformRead), static_cast<VkAccessFlags>(VK_ACCESS_UNIFORM_READ_BIT));
+    EXPECT_EQ(translate(ResourceAccessMask::ShaderRead), static_cast<VkAccessFlags>(VK_ACCESS_SHADER_READ_BIT));
+}

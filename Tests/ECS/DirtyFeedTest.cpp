@@ -53,9 +53,8 @@ TEST(DirtyFeed, UnsubscribedWorldEmitsNothing)
     EXPECT_FALSE(world.IsComponentDirtyFeedEnabledFor(GetComponentTypeId<Position>()));
 }
 
-// Producer coverage across the Set-shaped writer class (seam-review rows
-// 8-15): every funnel into the unified body emits exactly for the subscribed
-// type.
+// Producer coverage across the Set-shaped writer class: every funnel into the unified
+// body emits exactly for the subscribed type.
 TEST(DirtyFeed, TypedImmediateSetOnExistingComponentEmits)
 {
     World world;

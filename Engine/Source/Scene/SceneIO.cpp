@@ -1,6 +1,7 @@
 #include "Scene/SceneIO.h"
 
 #include "AssetCore/PathNormalization.h"
+#include "../Assets/AssetPathSyntax.h"
 #include "FileSystem/SharedFileRead.h"
 #include "Components/Hierarchy.h"
 #include "Components/Name.h"
@@ -8,20 +9,38 @@
 #include "Components/PrefabInstance.h"
 #include "Components/SceneSubsceneInstance.h"
 #include "Components/SceneEntityTag.h"
+#include "Components/SceneLostParent.h"
+#include "Components/SceneLostPrefab.h"
 #include "Components/Transform.h"
 #include "Core/Engine.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
 #include "ECS/Component/ComponentRegistry.h"
+#include "ECS/Component/SceneKeys.h"
 #include "ECS/Components.h"
+#include "ECS/DisabledInHierarchySystem.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/UnresolvedComponentStore.h"
+#include "FileSystem/Content/ContentSources.h"
 #include "FileSystem/FileSystem.h"
 #include "Logger/Logger.h"
+#include "Memory/ScratchScope.h"
+#include "Scene/AssetManagerSceneResolver.h"
 #include "Scene/DrivenFields.h"
+#include "Scene/HierarchyPlaces.h"
+#include "Scene/LostPartParent.h"
 #include "Scene/PrefabLibrary.h"
 #include "Scene/PrefabOverrideWriter.h"
 #include "Scene/PrefabPlacement.h"
+#include "Scene/PreservedSceneText.h"
+#include "Scene/SavedAssetPathTexts.h"
+#include "Scene/SavedComponentSchemas.h"
+#include "Scene/SavedEntityIds.h"
+#include "Scene/SavedEntityOrder.h"
+#include "Scene/SavedSceneFileTesting.h"
+#include "Scene/SavedSections.h"
 #include "Scene/SceneDoc.h"
+#include "Scene/SceneFileIds.h"
+#include "Scene/SceneMarkupComponents.h"
 #include "Scene/SceneSchemaRegistry.h"
 #include "Scene/SceneSectionHeader.h"
 #include "Scene/SceneValue.h"
@@ -39,6 +58,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -47,9 +67,10 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <memory_resource>
+#include <new>
 #include <optional>
 #include <span>
-#include <sstream>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -57,6 +78,56 @@
 
 namespace GameEngine::Scene
 {
+SceneDegradation::SaveEffect SceneDegradation::Skip::GetSaveEffect() const
+{
+    // A line of another file comes first: its kept text is in the world too, and a save compares it with the prefab, or
+    // writes nothing of the subscene's objects.
+    if (isInSubscene || GetAssetTypeFromExtension(PathToUtf8(file.extension())) == AssetType::Prefab)
+        return SaveEffect::LeavesInItsFile;
+    return preserved ? SaveEffect::WritesBack : SaveEffect::Removes;
+}
+
+std::size_t SceneDegradation::CountOf(SaveEffect effect) const
+{
+    return static_cast<std::size_t>(std::ranges::count(skips, effect, &Skip::GetSaveEffect));
+}
+
+std::string SceneDegradation::DescribeSave() const
+{
+    if (skips.empty())
+        return {};
+    std::vector<std::string> parts;
+    if (const std::size_t count = CountOf(SaveEffect::Removes); count > 0)
+        parts.push_back(std::format("removes {} of them from the scene file", count));
+    if (const std::size_t count = CountOf(SaveEffect::WritesBack); count > 0)
+        parts.push_back(std::format("writes {} of them back unchanged", count));
+    if (const std::size_t count = CountOf(SaveEffect::LeavesInItsFile); count > 0)
+        parts.push_back(std::format("leaves {} of them unchanged in the file of a prefab or a subscene", count));
+    std::string sentence = "Saving ";
+    for (std::size_t index = 0; index < parts.size(); ++index)
+    {
+        if (index > 0)
+            sentence += index + 1 == parts.size() ? " and " : ", ";
+        sentence += parts[index];
+    }
+    return sentence.append(".");
+}
+
+// What a save of the scene does with one line, for the log.
+static std::string_view SaveEffectText(SceneDegradation::SaveEffect effect)
+{
+    switch (effect)
+    {
+    case SceneDegradation::SaveEffect::WritesBack:
+        return "a save writes it back";
+    case SceneDegradation::SaveEffect::Removes:
+        return "a save does not keep it";
+    case SceneDegradation::SaveEffect::LeavesInItsFile:
+        return "a save of the scene does not change that file";
+    }
+    return {};
+}
+
 // A save drops a never-preserved row's text only while the entity, and for a field row its
 // component, is still in the world. A row with no entity stands until a save.
 static bool NeverPreservedSkipIsOutstanding(const ECS::World& world, const SceneDegradation::Skip& skip)
@@ -68,11 +139,50 @@ static bool NeverPreservedSkipIsOutstanding(const ECS::World& world, const Scene
     return skip.componentType == 0 || world.HasComponent(skip.entityHandle, skip.componentType);
 }
 
+// True for the root of a subscene, and for the root of an instance whose prefab did not load: an id that starts with
+// the id of the root and a dot names an object of that file, and it can be one that is not there.
+static bool CanLackObjects(const ECS::World& world, ECS::EntityHandle entity)
+{
+    return world.HasComponent<Components::SceneSubsceneInstance>(entity) ||
+           world.HasComponent<Components::SceneLostPrefab>(entity);
+}
+
+// The id that `field` names in its subscene, from the dot on, when `field` is a kept link into one (KeepRefusedLine):
+// its one named entity is the subscene, or the instance whose prefab did not load. Empty for each other kept line, also
+// for one that waits for its field: it can be a text that only starts like the id of a subscene, for example
+// "village.intro".
+static std::string IdInSubscene(const ECS::PreservedField& field)
+{
+    std::string id;
+    if (field.AwaitsField || field.NamedEntities.size() != 1 || !ParseQuotedString(field.RawText, id))
+        return {};
+    const std::string& subsceneId = field.NamedEntities.front().first;
+    return id.size() > subsceneId.size() && id.starts_with(subsceneId) && id[subsceneId.size()] == '.'
+               ? id.substr(subsceneId.size())
+               : std::string();
+}
+
+// Whether `field` is a kept link into a subscene that is no longer in the world. A save leaves such a line out.
+static bool HasLostItsSubscene(const ECS::World& world, const ECS::PreservedField& field)
+{
+    return !IdInSubscene(field).empty() && !CanLackObjects(world, field.NamedEntities.front().second);
+}
+
+bool NamesNoObject(const ECS::PreservedField& field)
+{
+    return !field.AwaitsField && field.NamedEntities.size() == 1 && !field.NamedEntities.front().second.IsValid() &&
+           IdInSubscene(field).empty();
+}
+
 bool SkipIsOutstanding(const ECS::World& world, const SceneDegradation::Skip& skip)
 {
     // The instance removes the child, so a line under it has no effect and a save drops it.
     if (skip.kind == SceneDegradation::SkipKind::UnderRemovedEntity)
         return false;
+    if (skip.kind == SceneDegradation::SkipKind::LostFile)
+        return CanLackObjects(world, skip.entityHandle);
+    if (skip.kind == SceneDegradation::SkipKind::LostParent)
+        return FindLostParent(world, skip.entityHandle) != nullptr;
     if (!skip.preserved)
         return NeverPreservedSkipIsOutstanding(world, skip);
 
@@ -89,29 +199,21 @@ bool SkipIsOutstanding(const ECS::World& world, const SceneDegradation::Skip& sk
     for (const ECS::PreservedField& f : *fields)
     {
         if (EqualsIgnoreCase(f.Component, skip.component) && EqualsIgnoreCase(f.Field, skip.field))
-            return true;
+            return !HasLostItsSubscene(world, f);
     }
     return false;
 }
 
-std::size_t OutstandingSkipCount(const ECS::World& world, const SceneDegradation& census)
+std::size_t OutstandingSkipCount(const ECS::World& world, const SceneDegradation& census,
+                                 std::optional<SceneDegradation::SaveEffect> effect)
 {
     std::size_t n = 0;
     for (const SceneDegradation::Skip& s : census.skips)
-        n += SkipIsOutstanding(world, s) ? 1u : 0u;
+        n += (!effect || s.GetSaveEffect() == *effect) && SkipIsOutstanding(world, s) ? 1u : 0u;
     return n;
 }
 
-namespace
-{
-// Identity an [embed] block had before `guid=` existed: derived from the containing
-// scene's GUID, so renaming the scene moved every embed with it. Two callers must
-// agree on it byte for byte — the load fallback for files that predate the attribute,
-// and the save path, which persists exactly this value on first write so already-saved
-// references keep resolving. Frozen: changing it orphans every unmigrated embed.
-GUID DeriveLegacyEmbedGuid(ISceneAssetResolver* resolver,
-                           const std::filesystem::path& sceneFile,
-                           std::string_view embedId)
+GUID DeriveEmbedGuid(ISceneAssetResolver* resolver, const std::filesystem::path& sceneFile, std::string_view embedId)
 {
     GUID sceneGuid = GUID::Null();
     if (resolver)
@@ -124,25 +226,18 @@ GUID DeriveLegacyEmbedGuid(ISceneAssetResolver* resolver,
     return GUID::Derive(sceneGuid, "embed:" + std::string(embedId));
 }
 
-// Insert `name="value"` immediately before a section header's closing bracket,
-// leaving the rest of the authored line — attribute order, spacing, trailing
-// text — untouched. Returns the line unchanged if it has no closing bracket.
-std::string InsertHeaderAttribute(const std::string& headerLine,
-                                  std::string_view name,
-                                  std::string_view value)
+namespace
 {
-    const size_t close = headerLine.rfind(']');
-    if (close == std::string::npos)
-        return headerLine;
-
-    std::string out = headerLine.substr(0, close);
-    out += ' ';
-    out += name;
-    out += "=\"";
-    out += value;
-    out += '"';
-    out += headerLine.substr(close);
-    return out;
+// The identity that a load of `sceneFile` gives the [embed] section `embedId`, whose header has the attribute
+// guid=`authoredGuid`. The attribute wins: a rename of the scene does not change it. A section without one, or with
+// one that does not parse (GUID's string constructor gives null), has the derived identity.
+GUID ResolveEmbedGuid(ISceneAssetResolver* resolver, const std::filesystem::path& sceneFile, std::string_view embedId,
+                      const std::string& authoredGuid)
+{
+    GUID guid(authoredGuid);
+    if (resolver && !guid.IsNull())
+        guid = resolver->ResolveGuid(guid);
+    return guid.IsNull() ? DeriveEmbedGuid(resolver, sceneFile, embedId) : guid;
 }
 } // namespace
 
@@ -203,7 +298,7 @@ bool TryResolveResourceIdToAssetReference(const SceneReadContext& ctx,
             AssetType canonicalType = AssetType::Unknown;
             if (ctx.Resolver->TryGetPathAndType(guid, canonicalPath, canonicalType))
             {
-                outRef = AssetReference(guid, canonicalType, canonicalPath.string());
+                outRef = AssetReference(guid, canonicalType, PathToNativeUtf8(canonicalPath));
                 return true;
             }
         }
@@ -211,9 +306,9 @@ bool TryResolveResourceIdToAssetReference(const SceneReadContext& ctx,
         // Infer type from extension (fallback when metadata isn't available).
         if (!absPath.empty())
         {
-            const auto ext = absPath.extension().string();
+            const auto ext = PathToNativeUtf8(absPath.extension());
             const AssetType type = GetAssetTypeFromExtension(ext);
-            outRef = AssetReference(guid, type, absPath.string());
+            outRef = AssetReference(guid, type, PathToNativeUtf8(absPath));
             if (outRef.guid.IsNull() || outRef.type == AssetType::Unknown)
             {
                 if (outError)
@@ -252,21 +347,7 @@ bool TryResolveResourceIdToAssetReference(const SceneReadContext& ctx,
             return false;
         }
 
-        // Persisted identity wins: it is what already-saved references baked, and it
-        // survives a rename of the containing scene. Only files that predate the
-        // attribute fall back to deriving from the scene GUID.
-        // A malformed guid= parses to null (GUID's string constructor zero-fills
-        // rather than throwing), so the IsNull test covers both "absent" and
-        // "unparseable" and lands both on the legacy derivation.
-        GUID embedGuid = GUID::Null();
-        if (!eit->second.Guid.empty())
-        {
-            embedGuid = GUID(eit->second.Guid);
-            if (ctx.Resolver && !embedGuid.IsNull())
-                embedGuid = ctx.Resolver->ResolveGuid(embedGuid);
-        }
-        if (embedGuid.IsNull())
-            embedGuid = DeriveLegacyEmbedGuid(ctx.Resolver, *ctx.SceneFile, resourceId);
+        const GUID embedGuid = ResolveEmbedGuid(ctx.Resolver, *ctx.SceneFile, resourceId, eit->second.Guid);
 
         // If a materializer is available, ensure we create/register a real asset for this embed.
         if (ctx.EmbedMaterializer)
@@ -339,28 +420,13 @@ bool TryGetEmbedDefinition(const SceneReadContext& ctx,
 
 namespace
 {
-// `path` spelled relative to the asset root when it lies inside the root (the root
-// itself is "."), with both paths in their canonical form (links resolved, letter
-// case as on disk). Otherwise, or when the root is empty, returns `path` as a generic string.
-std::string RelativizeToAssetRoot(const std::filesystem::path& path,
-                                  const std::filesystem::path& assetRoot)
+// `path` as a save writes it, relative to ctx.AssetRoot (SavedAssetPathTexts::RelativeText). A context of a save
+// reads the texts of that save; another context resolves the path on disk now.
+std::string RelativizeToAssetRoot(const SceneWriteContext& ctx, const std::filesystem::path& path)
 {
-    if (path.empty())
-        return {};
-    if (assetRoot.empty())
-        return path.generic_string();
-
-    std::error_code error;
-    const std::filesystem::path canonicalPath = std::filesystem::weakly_canonical(path, error);
-    if (error)
-        return path.generic_string();
-    const std::filesystem::path canonicalRoot = std::filesystem::weakly_canonical(assetRoot, error);
-    if (error)
-        return path.generic_string();
-    if (canonicalPath.lexically_relative(canonicalRoot) == ".")
-        return ".";
-    const std::filesystem::path relative = RelativePathUnderRoot(canonicalPath, canonicalRoot);
-    return relative.empty() ? path.generic_string() : relative.generic_string();
+    if (ctx.AssetPathTexts)
+        return ctx.AssetPathTexts->RelativeText(path);
+    return SavedAssetPathTexts(ctx.AssetRoot).RelativeText(path);
 }
 
 // Map an authored asset path to the file that supplies it. The resolver owns the
@@ -370,13 +436,15 @@ std::string RelativizeToAssetRoot(const std::filesystem::path& path,
 // resolver, or when it cannot name a candidate at all, the path anchors to the
 // asset root, then to the owner file's directory — the shape tools and tests
 // without an AssetManager-backed resolver take, since a resolver that has one
-// answers with its project-root candidate even on a miss.
+// answers with its project-root candidate even on a miss. A path that AssetPathSyntax refuses gives empty.
 std::filesystem::path ResolveAuthoredAssetPath(const SceneReadContext& ctx,
                                                const std::filesystem::path& ownerFile,
                                                const std::filesystem::path& authoredPath)
 {
     if (authoredPath.is_absolute())
         return authoredPath;
+    if (AssetPathSyntax::WarnIfColonAfterPrefix(authoredPath))
+        return {};
     if (ctx.Resolver)
     {
         const std::filesystem::path supplied = ctx.Resolver->ResolveAssetPath(authoredPath);
@@ -392,11 +460,14 @@ std::filesystem::path ResolveAuthoredAssetPath(const SceneReadContext& ctx,
 
 // Resolve an authored path string to an absolute path using the save
 // context's asset root (or the scene file's directory as a fallback).
+// Text that is not UTF-8, or a path that AssetPathSyntax refuses, names no file: the result is empty.
 std::filesystem::path AbsolutizeAuthoredPath(const SceneWriteContext& ctx, std::string_view authoredPath)
 {
-    std::filesystem::path p((std::string(authoredPath)));
-    if (p.is_absolute())
+    std::filesystem::path p = PathFromUtf8IfValid(authoredPath).value_or(std::filesystem::path{});
+    if (p.empty() || p.is_absolute())
         return p;
+    if (AssetPathSyntax::WarnIfColonAfterPrefix(p))
+        return {};
     if (!ctx.AssetRoot.empty())
         return (ctx.AssetRoot / p).lexically_normal();
     if (ctx.SceneFile)
@@ -422,6 +493,8 @@ std::string HealGuidFromAuthoredPath(const SceneWriteContext& ctx, std::string_v
     ISceneAssetResolver* resolver = ctx.Resolver;
 
     const auto abs = AbsolutizeAuthoredPath(ctx, authoredPath);
+    if (abs.empty())
+        return {};
     GUID g = GUID::Null();
     AssetType t = AssetType::Unknown;
     if (resolver->TryGetGuidAndType(abs, g, t) && !g.IsNull())
@@ -459,14 +532,30 @@ bool ResolvePrefabSourceForSave(const SceneWriteContext& ctx, const GUID& source
     AssetType type = AssetType::Unknown;
     if (!ctx.Resolver->TryGetPathAndType(ctx.Resolver->ResolveGuid(source), absolutePath, type))
         return false;
-    outPath = RelativizeToAssetRoot(absolutePath, ctx.AssetRoot);
+    outPath = RelativizeToAssetRoot(ctx, absolutePath);
     return true;
+}
+
+// FormatAssetRef for a line of a save. The save records a path that the line cannot hold.
+static std::string FormatSavedAssetRef(const SceneWriteContext& ctx, const std::string& path, const std::string& guid)
+{
+    if (ctx.AssetPathTexts && !FitsQuotedValue(path))
+        ctx.AssetPathTexts->RecordPathLeftOut(path, !guid.empty());
+    return FormatAssetRef(path, guid);
 }
 
 std::string FormatAssetReferenceForSave(const SceneWriteContext& ctx,
                                         const GUID& guid,
                                         std::string_view authoredPath)
 {
+    if (const std::string* embedId = ctx.EmbedIdByGuid ? ctx.EmbedIdByGuid->Find(guid) : nullptr)
+        return "#" + *embedId;
+    // The text of a reference to an asset that the database knows follows from its GUID alone.
+    if (ctx.AssetPathTexts)
+    {
+        if (const std::string* known = ctx.AssetPathTexts->FindReference(guid))
+            return *known;
+    }
     if (authoredPath.empty())
         authoredPath = RecordedUnresolvedReferencePath(ctx, guid);
 
@@ -481,7 +570,6 @@ std::string FormatAssetReferenceForSave(const SceneWriteContext& ctx,
     if (ctx.Resolver)
     {
         ISceneAssetResolver* resolver = ctx.Resolver;
-        const auto& assetRoot = ctx.AssetRoot;
 
         // Healing pass 1: trust the guid if the resolver knows it.
         if (!guid.IsNull())
@@ -491,9 +579,11 @@ std::string FormatAssetReferenceForSave(const SceneWriteContext& ctx,
             AssetType canonicalType = AssetType::Unknown;
             if (resolver->TryGetPathAndType(canonical, canonicalPath, canonicalType))
             {
-                outPath = RelativizeToAssetRoot(canonicalPath, assetRoot);
-                outGuid = canonical.ToString();
-                return FormatAssetRef(outPath, outGuid);
+                std::string known =
+                    FormatSavedAssetRef(ctx, RelativizeToAssetRoot(ctx, canonicalPath), canonical.ToString());
+                if (ctx.AssetPathTexts)
+                    ctx.AssetPathTexts->KeepReference(guid, known);
+                return known;
             }
             outGuid = canonical.ToString();
         }
@@ -506,14 +596,20 @@ std::string FormatAssetReferenceForSave(const SceneWriteContext& ctx,
         if (!authoredPath.empty())
         {
             const auto abs = AbsolutizeAuthoredPath(ctx, authoredPath);
-            const std::string healed = HealGuidFromAuthoredPath(ctx, authoredPath, /*mintIfUnknown=*/false);
+            const std::string healed = ctx.KeepMissingIdentity
+                                           ? std::string()
+                                           : HealGuidFromAuthoredPath(ctx, authoredPath, /*mintIfUnknown=*/false);
             if (!healed.empty())
             {
-                outPath = RelativizeToAssetRoot(abs, assetRoot);
+                outPath = RelativizeToAssetRoot(ctx, abs);
                 outGuid = healed;
-                return FormatAssetRef(outPath, outGuid);
+                return FormatSavedAssetRef(ctx, outPath, outGuid);
             }
-            outPath = RelativizeToAssetRoot(abs, assetRoot);
+            // A refused path names no file: the save keeps the text that the scene authored.
+            if (abs.empty() && PathFromUtf8IfValid(authoredPath))
+                outPath = std::string(authoredPath);
+            else
+                outPath = RelativizeToAssetRoot(ctx, abs);
         }
     }
     else
@@ -525,7 +621,50 @@ std::string FormatAssetReferenceForSave(const SceneWriteContext& ctx,
             outGuid = guid.ToString();
     }
 
-    return FormatAssetRef(outPath, outGuid);
+    return FormatSavedAssetRef(ctx, outPath, outGuid);
+}
+
+// True when something supplies the asset `guid` at `path`: the asset database lists it, or the game's content or the disk
+// has the file. A game lists a cooked texture and has no source file for it.
+static bool HasAsset(const ISceneAssetResolver& resolver, const GUID& guid, const std::filesystem::path& path)
+{
+    std::filesystem::path listedPath;
+    AssetType type = AssetType::Unknown;
+    return resolver.TryGetPathAndType(guid, listedPath, type) || FileSystem::ContentOrDiskHasFile(path);
+}
+
+// Records on the target world that no asset has `guid`, with the path that the scene text gives for it. The log names
+// the asset when the world has no record of it yet, so it names each one once.
+static void NoteMissingAsset(const SceneReadContext& ctx, const GUID& guid, std::string_view path)
+{
+    if (ctx.TargetWorld)
+    {
+        ECS::UnresolvedComponentStore& store = ctx.TargetWorld->GetUnresolvedComponents();
+        const bool isKnown = store.FindUnresolvedReference(guid.ToString()) != nullptr;
+        store.NoteUnresolvedReference(guid.ToString(), std::string(path));
+        if (isKnown)
+            return;
+    }
+    if (ctx.Resolver)
+        Logger::Log::Warning("Scene: the asset {} is missing. The scene keeps the reference and finds the asset again "
+                             "when it comes back.",
+                             path.empty() ? guid.ToString() : std::format("'{}' ({})", path, guid.ToString()));
+}
+
+// Tells the resolver that a reference with the unknown `guid` uses the asset `found` at `path`. When `found` has that
+// GUID, only the record of the file was missing, and it is the asset that was meant.
+static void NoteFoundByPath(const SceneReadContext& ctx, const GUID& guid, std::string_view path, const GUID& found)
+{
+    // A save copies the lines of an [embed] as they are, so nothing that a person does in the editor settles them.
+    const bool isInEmbed = !ctx.EmbedsInMaterialization.Empty();
+    if (isInEmbed || guid.IsNull() || found == guid || found == ctx.Resolver->ResolveGuid(guid))
+        return;
+    const bool hasFile = ctx.SceneFile && !ctx.IsCopyOfScene;
+    ctx.Resolver->NoteReferenceFoundByPath({.UserFile = hasFile ? *ctx.SceneFile : std::filesystem::path(),
+                                            .Guid = guid,
+                                            .Path = std::string(path),
+                                            .Found = found,
+                                            .Places = ctx.CountsPlaces ? 1u : 0u});
 }
 
 bool TryResolveAssetReference(const SceneReadContext& ctx,
@@ -547,24 +686,29 @@ bool TryResolveAssetReference(const SceneReadContext& ctx,
             {
                 outRef = AssetReference(canonical,
                                         expectedType != AssetType::Unknown ? expectedType : canonicalType,
-                                        canonicalPath.string());
+                                        PathToNativeUtf8(canonicalPath));
                 return true;
             }
         }
 
         // Path 2 (cross-project recovery): GUID unknown but the authored path names a
-        // file on some mount.
-        if (!authoredPath.empty() && ctx.Resolver)
+        // file on some mount. The resolver of a running game gives a GUID to any path, so
+        // a reference with a GUID of its own takes it only when the asset is there: the
+        // GUID of a missing asset is what finds the asset when it comes back.
+        const std::optional<std::filesystem::path> authored = PathFromUtf8IfValid(authoredPath);
+        if (authored && !authored->empty() && ctx.Resolver)
         {
             const std::filesystem::path abs =
-                ResolveAuthoredAssetPath(ctx, ctx.SceneFile ? *ctx.SceneFile : std::filesystem::path{},
-                                         std::filesystem::path(std::string(authoredPath)));
-            const GUID derived = ctx.Resolver->GetOrCreateAssetGuid(abs);
-            if (!derived.IsNull())
+                ResolveAuthoredAssetPath(ctx, ctx.SceneFile ? *ctx.SceneFile : std::filesystem::path{}, *authored);
+            const GUID derived = abs.empty() ? GUID::Null() : ctx.Resolver->GetOrCreateAssetGuid(abs);
+            if (!derived.IsNull() && (parsedGuid.IsNull() || HasAsset(*ctx.Resolver, derived, abs)))
             {
-                outRef = AssetReference(derived, expectedType, abs.string());
+                NoteFoundByPath(ctx, parsedGuid, authoredPath, derived);
+                outRef = AssetReference(derived, expectedType, PathToNativeUtf8(abs));
                 return true;
             }
+            if (ctx.MissingAssetFiles)
+                ctx.MissingAssetFiles->push_back(abs);
         }
 
         // Path 3 (no resolver, or resolver couldn't bind either guid or path):
@@ -586,28 +730,11 @@ bool TryResolveAssetReference(const SceneReadContext& ctx,
         // Missing Assets panel names the path.
         if (!parsedGuid.IsNull())
         {
-            GUID degraded = parsedGuid;
-            if (ctx.Resolver)
-            {
-                const GUID chased = ctx.Resolver->ResolveGuid(parsedGuid);
-                if (!chased.IsNull() && chased != parsedGuid)
-                {
-                    degraded = chased;
-                }
-                else
-                {
-                    Logger::Log::Warning(
-                        "Scene: AssetReference {} (path '{}') is unknown to the registry; "
-                        "loading as degraded reference. Asset will fail to materialize until "
-                        "the registry rebinds it.",
-                        parsedGuid.ToString(),
-                        authoredPath);
-                }
-            }
-            if (degraded == parsedGuid && ctx.TargetWorld)
-                ctx.TargetWorld->GetUnresolvedComponents().NoteUnresolvedReference(parsedGuid.ToString(),
-                                                                                   std::string(authoredPath));
-            outRef = AssetReference(degraded, expectedType, std::string(authoredPath));
+            const GUID chased = ctx.Resolver ? ctx.Resolver->ResolveGuid(parsedGuid) : GUID::Null();
+            const bool isMoved = !chased.IsNull() && chased != parsedGuid;
+            if (!isMoved)
+                NoteMissingAsset(ctx, parsedGuid, authoredPath);
+            outRef = AssetReference(isMoved ? chased : parsedGuid, expectedType, std::string(authoredPath));
             return true;
         }
         if (outError)
@@ -680,47 +807,42 @@ bool TryResolveAssetReference(const SceneReadContext& ctx,
     }
 }
 
-static std::atomic<uint64_t> g_AdditiveImportCounter{0};
+// The prefix of the ids of a scene that comes beside the entities of `world`: "import_N.", with the first N that none of
+// them has. The text of an id stays for the life of the process, so a zone that a game adds again and again needs the ids
+// of a zone that is gone, not new ones.
+static std::string IdPrefixOfAddedScene(ECS::World& world)
+{
+    constexpr std::string_view kAddedScene = "import_";
+    FastHashSet<uint64_t> taken;
+    world.Query<ECS::Read<Components::SceneEntityTag>>().IncludeDisabled().Each(
+        [&taken, kAddedScene](ECS::EntityHandle, const Components::SceneEntityTag& tag)
+        {
+            const std::string_view first = Components::FirstIdOf(tag.View());
+            if (!first.starts_with(kAddedScene))
+                return;
+            if (const std::optional<uint64_t> number = ParseUnsigned(first.substr(kAddedScene.size())))
+                taken.insert(*number);
+        });
+    uint64_t number = 1;
+    while (taken.contains(number))
+        ++number;
+    return std::format("{}{}.", kAddedScene, number);
+}
 
 bool ReadTextFile(const std::filesystem::path& p, std::string& out)
 {
     return ReadFileTextShared(p, out);
 }
 
-bool WriteTextFileAtomic(const std::filesystem::path& p, const std::string& text)
+bool WriteTextFileAtomic(const std::filesystem::path& p, const std::string& text, std::string* reason)
 {
     std::error_code ec;
-    std::filesystem::create_directories(p.parent_path(), ec);
-    const std::filesystem::path tmp = p.string() + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::out | std::ios::binary | std::ios::trunc);
-        if (!f.is_open())
-            return false;
-        f.write(text.data(), static_cast<std::streamsize>(text.size()));
-        if (!f.good())
-            return false;
-    }
-    return FileSystem::PublishFile(tmp, p);
-}
-
-static bool IsBlankLine(const std::string& line)
-{
-    return TrimWhitespaceView(line).empty();
-}
-
-// A run of blank and ';' comment lines before a section header belongs to that header.
-static bool IsBlankOrCommentLine(const std::string& line)
-{
-    const std::string_view text = TrimWhitespaceView(line);
-    return text.empty() || text.front() == ';';
-}
-
-// The writer puts one blank line between two sections, so a kept block holds none at its ends.
-static void TrimBlankLines(std::vector<std::string>& lines)
-{
-    while (!lines.empty() && IsBlankLine(lines.back()))
-        lines.pop_back();
-    lines.erase(lines.begin(), std::find_if_not(lines.begin(), lines.end(), IsBlankLine));
+    std::filesystem::create_directories(FileSystem::ExtendedLengthPath(p.parent_path()), ec);
+    if (!FileSystem::ReplaceFileContents(p, text, reason))
+        return false;
+    // Each write has a temporary file of its own name, so a good write removes the temporary file of a writer that died.
+    FileSystem::RemoveOrphanedTemporarySiblingsOf(p);
+    return true;
 }
 
 // A line of the document that is not blank and not a comment, trimmed.
@@ -738,35 +860,29 @@ struct Section
     int headerLine = 0;
 };
 
-// A trimmed line that is not empty and reads as "[...]".
-static bool IsSectionHeaderLine(std::string_view t)
-{
-    return t.front() == '[' && t.back() == ']';
-}
+// The [scene] header is in the first bytes of a file, below the comments above it. A file whose header starts later
+// gives no attribute.
+constexpr std::size_t kHeaderReadBytes = 4096;
 
-// ParseSectionHeader for the save path: the attributes in a map by lowered key, the last of a
-// repeated key kept.
-static bool ParseSectionHeader(std::string_view line, std::string& outType,
-                               FastHashMap<std::string, std::string, StringHash, std::equal_to<>>& outAttrs)
+// The value of `key` in the [scene] header of a file. Empty text when no file is there, or when the file has no such
+// header or attribute. nullopt when a file is there that does not open or read now.
+static std::optional<std::string> ReadSceneHeaderAttribute(const std::filesystem::path& sceneFilePath,
+                                                           std::string_view key)
 {
-    SectionAttributes attrs;
-    if (!ParseSectionHeader(line, outType, attrs))
-        return false;
-    for (const SectionAttribute& attribute : attrs)
-        outAttrs[ToLowerAscii(attribute.key)] = attribute.value;
-    return true;
-}
-
-// The writer puts the [scene] header on the first line, far shorter than this. A file whose header
-// starts later is not an autosave backup.
-constexpr std::size_t kBackupOfReadBytes = 4096;
-
-std::string ReadSceneBackupOf(const std::filesystem::path& sceneFilePath)
-{
-    std::ifstream in(sceneFilePath, std::ios::binary);
-    std::string head(kBackupOfReadBytes, '\0');
-    in.read(head.data(), static_cast<std::streamsize>(head.size()));
-    head.resize(static_cast<std::size_t>(in.gcount()));
+    SharedFileReader reader(sceneFilePath);
+    std::string head(kHeaderReadBytes, '\0');
+    const int64 got = reader.IsOpen() ? reader.Read(head.data(), head.size()) : -1;
+    if (got < 0)
+    {
+        // A backup that a save of a web page lost is no regular file until it comes back, but its name is taken.
+        std::filesystem::path extended;
+        std::error_code ec;
+        const bool isFolder = std::filesystem::is_directory(FileSystem::SystemPathOf(sceneFilePath, extended), ec);
+        if (!isFolder && FileSystem::IsNameTaken(sceneFilePath))
+            return std::nullopt;
+        return std::string{};
+    }
+    head.resize(static_cast<std::size_t>(got));
     for (const std::string_view lineView : Split(head, '\n'))
     {
         const std::string line(lineView);
@@ -774,10 +890,20 @@ std::string ReadSceneBackupOf(const std::filesystem::path& sceneFilePath)
             continue;
         Section header;
         if (!ParseSectionHeader(line, header.type, header.attrs) || header.type != "scene")
-            return {};
-        return std::string(FindAttribute(header.attrs, "backup_of").value_or(std::string_view{}));
+            return std::string{};
+        return std::string(FindAttribute(header.attrs, key).value_or(std::string_view{}));
     }
-    return {};
+    return std::string{};
+}
+
+std::optional<std::string> ReadSceneBackupOf(const std::filesystem::path& sceneFilePath)
+{
+    return ReadSceneHeaderAttribute(sceneFilePath, "backup_of");
+}
+
+std::string ReadSceneHeaderName(const std::filesystem::path& sceneFilePath)
+{
+    return ReadSceneHeaderAttribute(sceneFilePath, "name").value_or(std::string{});
 }
 
 
@@ -876,19 +1002,33 @@ static bool ParseComponentLine(std::string_view line, std::string& outComp, std:
     return true;
 }
 
-// Reads a line that is a bare identifier as a component with no fields: the line such a component
-// writes. Apply adds a registered one and keeps any other one. A line that is not an identifier stays
-// unread. outCompAuthored is the name as written.
+// True for identifiers with "::" between them, or in front of the first one: "Health", "Combat::Health", "::Health".
+static bool IsComponentName(std::string_view name)
+{
+    constexpr std::string_view kScope = "::";
+    if (name.starts_with(kScope))
+        name.remove_prefix(kScope.size());
+    while (true)
+    {
+        const size_t scope = name.find(kScope);
+        const std::string_view part = name.substr(0, scope);
+        if (part.empty() || IsAsciiDigit(part.front()) ||
+            !std::ranges::all_of(part, [](char c) { return IsAsciiAlphanumeric(c) || c == '_'; }))
+            return false;
+        if (scope == std::string_view::npos)
+            return true;
+        name.remove_prefix(scope + kScope.size());
+    }
+}
+
+// Reads a line that is only a component name as a component with no fields: the line such a component
+// writes. Apply adds a registered one and keeps any other one. Any other line stays unread.
+// outCompAuthored is the name as written.
 static bool ParseBareComponentLine(std::string_view line, std::string_view& outCompAuthored)
 {
     const std::string_view name = TrimLineSpace(line);
-    if (name.empty() || IsAsciiDigit(name.front()))
+    if (!IsComponentName(name))
         return false;
-    for (const char c : name)
-    {
-        if (!IsAsciiAlphanumeric(c) && c != '_')
-            return false;
-    }
     outCompAuthored = name;
     return true;
 }
@@ -908,21 +1048,131 @@ static SceneDoc::ComponentProps& FindOrAppendComponent(SceneDoc::ComponentProper
     return comps.back();
 }
 
-// Set a property on a component, compared without case and kept lowered; a repeated property of one
-// component overwrites the entry (last write wins).
-static void SetComponentProp(SceneDoc::ComponentProps& comp, std::string_view authoredProp,
-                             SceneDoc::PropValue value)
+// Index only long entity sections. The key views point into the input text. Vector growth can move
+// components and properties, so each entry stores the property's position within its component.
+struct EntityPropertyIndex
 {
-    for (auto& kv : comp.props)
+    struct Key
     {
-        if (EqualsIgnoreCase(kv.first, authoredProp))
+        std::string_view Component;
+        std::string_view Property;
+
+        bool operator==(const Key& other) const
         {
-            kv.second = std::move(value);
+            return EqualsIgnoreCase(Property, other.Property) && EqualsIgnoreCase(Component, other.Component);
+        }
+    };
+
+    using Hash = decltype([](const Key& key) {
+        const auto seed = Hashing::Fnv1a64IgnoreCase(key.Component);
+        return static_cast<size_t>(Hashing::Fnv1a64IgnoreCase(key.Property, seed));
+    });
+
+    Memory::ScratchScope Scratch;
+    std::pmr::unordered_map<Key, size_t, Hash> Positions{&Scratch.Resource()};
+};
+
+// Keep the first position of a field and the last value, spelling and source line.
+static void SetComponentProp(SceneDoc::ComponentProps& comp, const ComponentLine& parts, int line,
+                             EntityPropertyIndex* index = nullptr)
+{
+    SceneDoc::PropValue value{std::string(parts.value), line, std::string(parts.property)};
+    if (index)
+    {
+        const EntityPropertyIndex::Key key{parts.component, parts.property};
+        auto [it, inserted] = index->Positions.try_emplace(key, comp.props.size());
+        if (!inserted)
+        {
+            comp.props[it->second].second = std::move(value);
             return;
         }
     }
-    comp.props.emplace_back(ToLowerAscii(authoredProp), std::move(value));
+    else
+    {
+        for (auto& kv : comp.props)
+        {
+            if (EqualsIgnoreCase(kv.first, parts.property))
+            {
+                kv.second = std::move(value);
+                return;
+            }
+        }
+    }
+    comp.props.emplace_back(ToLowerAscii(parts.property), std::move(value));
 }
+
+// Collect short sections as views before allocating their owning vectors. Each component's
+// fields form a chain of one-based indices into Fields. Zero ends the chain. Indices survive
+// a spill. The component's first spelling and each field's last spelling survive a repeat.
+struct EntityFields
+{
+    struct Group
+    {
+        std::string_view Name;
+        size_t Count;
+        size_t Last;
+    };
+    struct Field
+    {
+        std::string_view Name;
+        std::string_view Value;
+        int Line;
+        size_t Owner;
+        size_t Previous;
+    };
+
+    // In a large scene, fewer than 1 in 10,000 entities had more than 8 components.
+    // Keeping 16 fields inline leaves room above the average of 10 per entity.
+    InlineVector<Group, 8> Groups;
+    InlineVector<Field, 16> Fields;
+
+    void Add(const ComponentLine& parts, int line)
+    {
+        size_t index = 0;
+        while (index < Groups.Size() && !EqualsIgnoreCase(Groups[index].Name, parts.component))
+            ++index;
+        if (index == Groups.Size())
+            Groups.PushBack({parts.component, 0, 0});
+        if (parts.property.empty())
+            return;
+
+        Group& group = Groups[index];
+        for (size_t at = group.Last; at; at = Fields[at - 1].Previous)
+        {
+            Field& field = Fields[at - 1];
+            if (EqualsIgnoreCase(field.Name, parts.property))
+            {
+                field.Name = parts.property;
+                field.Value = parts.value;
+                field.Line = line;
+                return;
+            }
+        }
+        Fields.PushBack({parts.property, parts.value, line, index, group.Last});
+        group.Last = Fields.Size();
+        ++group.Count;
+    }
+
+    void Write(SceneDoc::ComponentProperties& components)
+    {
+        components.reserve(Groups.Size());
+        for (const auto& group : Groups)
+        {
+            components.push_back({ToLowerAscii(group.Name), std::string(group.Name), {}});
+            components.back().props.reserve(group.Count);
+        }
+        for (const auto& field : Fields)
+        {
+            SceneDoc::PropValue value{std::string(field.Value), field.Line, std::string(field.Name)};
+            components[field.Owner].props.emplace_back(ToLowerAscii(field.Name), std::move(value));
+        }
+        Groups.Clear();
+        Fields.Clear();
+    }
+};
+
+// The line of a [subscene] section with its place among its siblings: the one that an [entity] section has.
+constexpr std::string_view kSubscenePlaceKey = "HierarchyOrder.order";
 
 static bool ParsePropertyLine(std::string_view line, std::string_view& outKey, std::string_view& outValue)
 {
@@ -935,12 +1185,12 @@ static bool ParsePropertyLine(std::string_view line, std::string_view& outKey, s
 }
 
 // True when `address` reads as an override address: ids joined by '.', none empty and none holding
-// '~', '/' or a space. The empty address, the root's, reads too.
+// '/' or a space. The empty address, the root's, reads too.
 static bool IsValidOverrideAddress(std::string_view address)
 {
     for (const std::string_view id : Split(address, '.'))
     {
-        if (id.empty() || id.find_first_of("~/ \t") != std::string_view::npos)
+        if (id.empty() || id.find_first_of("/ \t") != std::string_view::npos)
             return false;
     }
     return true;
@@ -960,13 +1210,16 @@ static std::string RootAddressMessage(int lineNo)
            ": the root's lines take no address. Write the line without the '/' in front.";
 }
 
-// A [blueprint] section, which migrate_blueprints_to_prefabs.py turns into [prefab], is refused with the
-// script's name.
+// The end of each message whose cause can be a file of an older engine.
+constexpr std::string_view kConvertProjectAdvice =
+    "For a project of an older engine, run convert_project.py on the project";
+
+// A [blueprint] section, which convert_project.py turns into [prefab], is refused with the script's name.
 static std::string BlueprintSectionMessage(int headerLine)
 {
     return "Unknown section [blueprint] at line " + std::to_string(headerLine) +
            ". Rename it to [prefab] and the source file to .prefab, or run "
-           "migrate_blueprints_to_prefabs.py on the project.";
+           "convert_project.py on the project.";
 }
 
 // Separates an override's address from its component line ("lid/MeshRenderer.material").
@@ -992,8 +1245,8 @@ std::string Addressed(std::string_view address, std::string_view text)
 }
 
 // Reads one body line of a [prefab] section into `section`: a changed field, an added or a removed
-// component, or a removed entity. A component name on a line of its own is refused with the fix;
-// any other line that does not read as a component line is kept as unread for the load report.
+// component, or a removed entity. Any other line, such as the name of a component alone, is kept as unread for the
+// load report.
 static bool ParseOverrideLine(std::string_view line, int lineNo, SceneDoc::PrefabInstanceSection& section,
                               std::string* outError)
 {
@@ -1056,17 +1309,8 @@ static bool ParseOverrideLine(std::string_view line, int lineNo, SceneDoc::Prefa
         return true;
     }
 
-    const std::size_t eq = line.find('=');
-    if (eq == std::string_view::npos && line.find('.', line.find('/') + 1) == std::string_view::npos)
-    {
-        if (outError)
-            *outError = "Line " + std::to_string(lineNo) + ": '" + std::string(line) +
-                        "' names a component on a line of its own. Write +" + std::string(line) +
-                        " to add the component to the instance.";
-        return false;
-    }
-
     // '/' never occurs in "Component.field", so the first '/' left of the '=' ends the address.
+    const std::size_t eq = line.find('=');
     std::string_view address;
     std::string_view componentLine = line;
     if (const std::size_t slash = line.find('/');
@@ -1109,8 +1353,7 @@ static bool ParseOverrideLine(std::string_view line, int lineNo, SceneDoc::Prefa
     if (fields == section.changedFields.end())
         fields = section.changedFields.insert(section.changedFields.end(),
                                               SceneDoc::PrefabInstanceSection::AddressedFields{std::string(address), {}});
-    SetComponentProp(FindOrAppendComponent(fields->components, parts.component), parts.property,
-                     SceneDoc::PropValue{std::string(parts.value), lineNo, std::string(parts.property)});
+    SetComponentProp(FindOrAppendComponent(fields->components, parts.component), parts, lineNo);
     return true;
 }
 
@@ -1135,6 +1378,20 @@ static bool RefuseAddAndRemoveOfOneComponent(const SceneDoc::PrefabInstanceSecti
         }
     }
     return true;
+}
+
+// False, with the fix, when a section that places a file has no id or no source.
+static bool HasIdAndSource(const Section& section, std::optional<std::string_view> id,
+                           std::optional<std::string_view> source, std::string* outError, int* outErrorLine)
+{
+    if (id && !id->empty() && source && !source->empty())
+        return true;
+    if (outError)
+        *outError = std::format("Line {0}: a [{1}] section needs id and source: [{1} id=\"...\" source=\"...\"]",
+                                section.headerLine, section.type);
+    if (outErrorLine)
+        *outErrorLine = section.headerLine;
+    return false;
 }
 
 // The end of a parse error that states its own fix. The error of an include of the file adds the step once, after
@@ -1174,6 +1431,16 @@ bool ParseDocument(const std::filesystem::path& filePath,
     for (const SceneLine& line : lines)
     {
         const std::string_view t = line.text;
+        // A header without its end is no line of the section before it: the lines below it belong to its own object.
+        if (LacksSectionHeaderEnd(t))
+        {
+            if (outError)
+                *outError = std::format("The section header at line {} does not end with ']'. Correct the line{}",
+                                        line.number, kThenLoadAgain);
+            if (outErrorLine)
+                *outErrorLine = line.number;
+            return false;
+        }
         if (IsSectionHeaderLine(t))
         {
             Section section{};
@@ -1240,7 +1507,7 @@ bool ParseDocument(const std::filesystem::path& filePath,
         }
         out.version = parsedVersion;
         const std::optional<std::string_view> name = FindAttribute(h.attrs, "name");
-        out.name = name ? std::string(*name) : filePath.stem().string();
+        out.name = name ? std::string(*name) : PathToNativeUtf8(filePath.stem());
         if (const std::optional<std::string_view> tick = FindAttribute(h.attrs, "simulation_tick"); tick && !out.isPrefab)
         {
             out.simulationTick = ParseUnsigned(*tick);
@@ -1255,6 +1522,11 @@ bool ParseDocument(const std::filesystem::path& filePath,
         }
     }
 
+    // A save writes a section of an unknown type again, after the ones of the world. A load that read it would take the
+    // old values, so no code below sees such a section.
+    std::erase_if(sections, [](const Section& section) { return !IsKnownSectionType(section.type); });
+
+    EntityFields shortFields;
     out.entities.reserve(out.entities.size() +
                          static_cast<std::size_t>(std::count_if(sections.begin(), sections.end(),
                                                                 [](const Section& s) { return s.type == "entity"; })));
@@ -1367,28 +1639,49 @@ bool ParseDocument(const std::filesystem::path& filePath,
         {
             SceneDoc::Entity e{};
             const std::optional<std::string_view> id = FindAttribute(s.attrs, "id");
-            if (!id)
-                continue;
+            if (!id || id->empty())
+            {
+                if (outError)
+                    *outError =
+                        std::format("Line {}: an [entity] section needs an id: [entity id=\"...\"]", s.headerLine);
+                if (outErrorLine)
+                    *outErrorLine = s.headerLine;
+                return false;
+            }
             e.id = *id;
             e.headerLine = s.headerLine;
             if (const std::optional<std::string_view> parent = FindAttribute(s.attrs, "parent"); parent && !parent->empty())
                 e.parent = std::string(*parent);
 
+            // Skip map setup for short sections. At 64 distinct fields a single component takes 2,016 linear comparisons.
+            constexpr size_t kIndexMinLines = 64;
+            std::optional<EntityPropertyIndex> index;
+            if (s.bodyLines.size() >= kIndexMinLines)
+                index.emplace().Positions.reserve(s.bodyLines.size());
             for (const auto& [ln, l] : s.bodyLines)
             {
-                ComponentLine parts;
+                ComponentLine parts{};
                 if (!ReadComponentLine(l, parts))
                 {
                     std::string_view bareName;
-                    if (ParseBareComponentLine(l, bareName))
-                        FindOrAppendComponent(e.components, bareName);
-                    else
+                    if (!ParseBareComponentLine(l, bareName))
+                    {
                         e.unreadLines.emplace_back(ln, l);
+                        continue;
+                    }
+                    parts = {bareName, {}, {}};
+                }
+                if (!index)
+                {
+                    shortFields.Add(parts, ln);
                     continue;
                 }
-                SetComponentProp(FindOrAppendComponent(e.components, parts.component), parts.property,
-                                 SceneDoc::PropValue{std::string(parts.value), ln, std::string(parts.property)});
+                auto& component = FindOrAppendComponent(e.components, parts.component);
+                if (!parts.property.empty())
+                    SetComponentProp(component, parts, ln, &*index);
             }
+            if (!index)
+                shortFields.Write(e.components);
 
             out.entities.push_back(std::move(e));
             continue;
@@ -1399,15 +1692,8 @@ bool ParseDocument(const std::filesystem::path& filePath,
             SceneDoc::PrefabInstanceSection instance{};
             const std::optional<std::string_view> id = FindAttribute(s.attrs, "id");
             const std::optional<std::string_view> source = FindAttribute(s.attrs, "source");
-            if (!id || !source)
-            {
-                if (outError)
-                    *outError = "Line " + std::to_string(s.headerLine) +
-                                ": a [prefab] section needs id and source: [prefab id=\"...\" source=\"...\"]";
-                if (outErrorLine)
-                    *outErrorLine = s.headerLine;
+            if (!HasIdAndSource(s, id, source, outError, outErrorLine))
                 return false;
-            }
             instance.id = *id;
             instance.sourceResourceId = *source;
             instance.headerLine = s.headerLine;
@@ -1434,10 +1720,12 @@ bool ParseDocument(const std::filesystem::path& filePath,
             SceneDoc::Subscene ss{};
             const std::optional<std::string_view> id = FindAttribute(s.attrs, "id");
             const std::optional<std::string_view> source = FindAttribute(s.attrs, "source");
-            if (!id || !source)
-                continue;
+            if (!HasIdAndSource(s, id, source, outError, outErrorLine))
+                return false;
             ss.id = *id;
             ss.sourceResourceId = *source;
+            if (const auto parent = FindAttribute(s.attrs, "parent"); parent && !parent->empty())
+                ss.parent = std::string(*parent);
             ss.headerLine = s.headerLine;
             for (const auto& [ln, l] : s.bodyLines)
             {
@@ -1489,6 +1777,23 @@ bool ParseDocument(const std::filesystem::path& filePath,
                             return false;
                         }
                     }
+                }
+                std::string_view key, value;
+                if (ParsePropertyLine(l, key, value) && EqualsIgnoreCase(key, kSubscenePlaceKey))
+                {
+                    std::string reason;
+                    std::int32_t place = 0;
+                    if (!ParseInteger(value, place, &reason))
+                    {
+                        if (outError)
+                            *outError = std::format("The place of the subscene '{}' at line {} does not read: {}. Write a "
+                                                    "whole number, or remove the line",
+                                                    ss.id, ln, reason);
+                        if (outErrorLine)
+                            *outErrorLine = ln;
+                        return false;
+                    }
+                    ss.place = place;
                 }
             }
             out.subscenes.push_back(std::move(ss));
@@ -1558,8 +1863,7 @@ bool ParseDocument(const std::filesystem::path& filePath,
             continue;
         }
 
-        // Other section kinds belong to other readers ([editor_tilemap]); [blueprint] is the
-        // instance section's old name, refused with the conversion that fixes the file.
+        // [blueprint] is the instance section's old name, refused with the conversion that fixes the file.
         if (s.type == "blueprint")
         {
             if (outError)
@@ -1573,6 +1877,12 @@ bool ParseDocument(const std::filesystem::path& filePath,
     return true;
 }
 
+bool HasResourceOrEmbedId(const SceneDoc& doc, std::string_view resourceId)
+{
+    return doc.resources.find(resourceId) != doc.resources.end() ||
+           doc.embeds.find(resourceId) != doc.embeds.end();
+}
+
 namespace
 {
 enum class ParentCycleMark : std::uint8_t
@@ -1584,7 +1894,6 @@ enum class ParentCycleMark : std::uint8_t
 
 struct EntityValidationEntry
 {
-    int HeaderLine = 0;
     std::optional<std::string_view> Parent;
     ParentCycleMark Mark = ParentCycleMark::None;
 };
@@ -1613,21 +1922,85 @@ struct PropertyReferenceContext
     std::string_view PropertyName;
 };
 
-// Records `entityId` as used by the section on `headerLine`. False, with the cause and the fix, when an
-// earlier section already uses it: entity and prefab-instance ids share one namespace.
-bool ClaimEntityId(EntityValidationMap& entitiesById, std::string_view entityId, int headerLine,
+// The Name that a section's `components` give its object, in quotes, or `unnamed` when they give none.
+std::string NameInSection(const SceneDoc::ComponentProperties& components, std::string_view unnamed)
+{
+    for (const SceneDoc::ComponentProps& component : components)
+    {
+        if (component.name != "name")
+            continue;
+        for (const auto& [property, value] : component.props)
+        {
+            std::string name;
+            if (property == "value" && ParseQuotedString(value.value, name) && !name.empty())
+                return "\"" + name + "\"";
+        }
+    }
+    return std::string(unnamed);
+}
+
+// Names the first two objects of `doc` that have the id `entityId`, with their lines, and a free id for the second one.
+// The instances come first, so an instance keeps its id when the other object is an entity: a parent and a field
+// that name a part of an instance start with that id. The subscenes come last, because no parent names one.
+std::string DuplicateEntityIdMessage(const SceneDoc& doc, std::string_view entityId)
+{
+    std::vector<std::pair<std::string, int>> objects; // the text that names it, its header line
+    FastHashSet<std::string, StringHash, std::equal_to<>> used;
+    for (const SceneDoc::PrefabInstanceSection& instance : doc.prefabInstances)
+    {
+        used.insert(instance.id);
+        if (instance.id != entityId)
+            continue;
+        const auto root = std::find_if(instance.changedFields.begin(), instance.changedFields.end(),
+                                       [](const auto& fields) { return fields.address.empty(); });
+        objects.emplace_back(root != instance.changedFields.end()
+                                 ? NameInSection(root->components, "a prefab instance")
+                                 : std::string("a prefab instance"),
+                             instance.headerLine);
+    }
+    for (const SceneDoc::Entity& entity : doc.entities)
+    {
+        used.insert(entity.id);
+        if (entity.id == entityId)
+            objects.emplace_back(NameInSection(entity.components, "an entity"), entity.headerLine);
+    }
+    const bool isSubsceneSecond = objects.size() < 2;
+    for (const SceneDoc::Subscene& subscene : doc.subscenes)
+    {
+        used.insert(subscene.id);
+        if (subscene.id == entityId)
+            objects.emplace_back("a subscene", subscene.headerLine);
+    }
+    const std::string id(entityId);
+    const std::string freeId = AllocateUniqueSceneEntityId(id, used);
+    const std::string firstLine = std::to_string(objects[0].second);
+    const std::string secondLine = std::to_string(objects[1].second);
+    const std::string more = objects.size() > 2
+                                 ? " " + FormatCount(objects.size() - 2, "more has it too.", "more have it too.")
+                                 : std::string();
+    // The id of an object of a subscene starts with the id of the subscene.
+    const std::string changeLinks =
+        isSubsceneSecond ? std::format(" In each field and each parent that names an object of the subscene on line "
+                                       "{}, change \"{}.\" to \"{}.\".",
+                                       secondLine, id, freeId)
+                         : std::string();
+    return "Two objects have the id \"" + id + "\": " + objects[0].first + " on line " + firstLine + " and " +
+           objects[1].first + " on line " + secondLine + "." + more + " Change the id on line " + secondLine +
+           " to \"" + freeId + "\" in a text editor. A parent or a reference that uses the old id then means the " +
+           "object on line " + firstLine + "." + changeLinks;
+}
+
+// Records `entityId` as used by the section of `doc` on `headerLine`. False, with the cause and the fix, when an
+// earlier section already uses it: the ids of entities, prefab instances and subscenes share one namespace.
+bool ClaimEntityId(const SceneDoc& doc, EntityValidationMap& entitiesById, std::string_view entityId, int headerLine,
                    const std::optional<std::string>& parent, std::string* outError, int* outErrorLine)
 {
     const EntityValidationEntry entry{
-        headerLine, parent.has_value() ? std::optional<std::string_view>(*parent) : std::nullopt,
-        ParentCycleMark::None};
-    const auto [existingIt, inserted] = entitiesById.emplace(entityId, entry);
-    if (inserted)
+        parent.has_value() ? std::optional<std::string_view>(*parent) : std::nullopt, ParentCycleMark::None};
+    if (entitiesById.emplace(entityId, entry).second)
         return true;
     if (outError)
-        *outError = "Duplicate entity id \"" + std::string(entityId) + "\". Line " +
-                    std::to_string(existingIt->second.HeaderLine) +
-                    " already uses this id. Give one of the two entities a different id.";
+        *outError = DuplicateEntityIdMessage(doc, entityId);
     if (outErrorLine)
         *outErrorLine = headerLine;
     return false;
@@ -1642,7 +2015,8 @@ bool VisitParentChain(EntityValidationMap& entitiesById, EntityValidationEntry& 
     entry.Mark = ParentCycleMark::Visiting;
     if (entry.Parent.has_value())
     {
-        const auto parentIt = entitiesById.find(*entry.Parent);
+        // A part of an instance ("lamp.bulb") leads on to the parent of the instance.
+        const auto parentIt = entitiesById.find(Components::FirstIdOf(*entry.Parent));
         if (parentIt != entitiesById.end())
         {
             if (!VisitParentChain(entitiesById, parentIt->second))
@@ -1651,12 +2025,6 @@ bool VisitParentChain(EntityValidationMap& entitiesById, EntityValidationEntry& 
     }
     entry.Mark = ParentCycleMark::Visited;
     return true;
-}
-
-bool HasResourceOrEmbedId(const SceneDoc& doc, std::string_view resourceId)
-{
-    return doc.resources.find(resourceId) != doc.resources.end() ||
-           doc.embeds.find(resourceId) != doc.embeds.end();
 }
 
 std::string FormatPropertyReferenceContext(const PropertyReferenceContext& context)
@@ -1810,10 +2178,8 @@ bool ValidateComponentBlock(BlockLines& linesOnStack, const SceneDoc::ComponentP
 }
 } // namespace
 
-// False, with the line and the fix, when `id` holds a separator, or is longer than a prefab file
-// allows.
-static bool ValidateEntityId(const std::string& id, int headerLine, bool inPrefab, std::string* outError,
-                             int* outErrorLine)
+// False, with the line and the fix, when `id` holds a separator.
+static bool ValidateEntityId(const std::string& id, int headerLine, std::string* outError, int* outErrorLine)
 {
     const std::size_t separator = id.find_first_of(kIdSeparators);
     if (separator != std::string::npos)
@@ -1824,22 +2190,10 @@ static bool ValidateEntityId(const std::string& id, int headerLine, bool inPrefa
         if (outError)
             *outError = "Entity id \"" + id + "\" at line " + std::to_string(headerLine) + " holds '" +
                         id[separator] +
-                        "'. An id never holds '.', '/' or '~': '.' joins ids in a scene identity and in an "
-                        "address, '/' separates an address from its component line, and '~' separates the "
-                        "hash from the id in a long scene identity. Rename it, for example to \"" +
+                        "'. An id never holds '.', '/' or '~': '.' joins ids in a scene identity and in an address, "
+                        "'/' separates an address from its component line, and '~' is kept for marks of the file "
+                        "format. Rename it, for example to \"" +
                         renamed + "\".";
-        if (outErrorLine)
-            *outErrorLine = headerLine;
-        return false;
-    }
-    if (inPrefab && id.size() > kMaxPrefabIdLength)
-    {
-        if (outError)
-            *outError = "Entity id \"" + id + "\" at line " + std::to_string(headerLine) + " is " +
-                        std::to_string(id.size()) + " characters. An id in a prefab file is at most " +
-                        std::to_string(kMaxPrefabIdLength) +
-                        " characters, so a long scene identity keeps it whole. Shorten the id to " +
-                        std::to_string(kMaxPrefabIdLength) + " characters.";
         if (outErrorLine)
             *outErrorLine = headerLine;
         return false;
@@ -1909,19 +2263,19 @@ static bool ValidatePrefabShape(const SceneDoc& doc, std::string* outError, int*
     return true;
 }
 
-// True when `parent` names an entity of one of the document's prefab instances: the instance's id
-// (its root), the id, '.', and the entity's address ("crate2.lid"), or a long scene identity in its
-// hashed form. The load resolves it once the instance is placed.
-static bool NamesInstanceMember(const SceneDoc& doc, std::string_view parent)
+bool NamesInstanceMember(const InstanceIdSet& instanceIds, std::string_view parent)
 {
-    if (parent.find('~') != std::string_view::npos)
-        return true;
     const std::size_t dot = parent.find('.');
     if (dot != std::string_view::npos && dot + 1 == parent.size())
         return false;
-    const std::string_view instanceId = parent.substr(0, dot);
-    return std::any_of(doc.prefabInstances.begin(), doc.prefabInstances.end(),
-                       [instanceId](const auto& b) { return b.id == instanceId; });
+    return instanceIds.contains(parent.substr(0, dot));
+}
+
+static std::string MissingParentMessage(std::string_view parent, std::string_view child)
+{
+    return std::format("Missing parent '{}' for {}. Write the id of an object of this file, or the id of a prefab "
+                       "instance or a subscene, '.' and the address of its part. {}.",
+                       parent, child, kConvertProjectAdvice);
 }
 
 bool ValidateDocument(const SceneDoc& doc, std::string* outError, int* outErrorLine)
@@ -1938,17 +2292,17 @@ bool ValidateDocument(const SceneDoc& doc, std::string* outError, int* outErrorL
 
     for (const SceneDoc::Entity& entity : doc.entities)
     {
-        if (!ValidateEntityId(entity.id, entity.headerLine, doc.isPrefab, outError, outErrorLine))
+        if (!ValidateEntityId(entity.id, entity.headerLine, outError, outErrorLine))
             return false;
     }
     for (const SceneDoc::PrefabInstanceSection& prefabInstance : doc.prefabInstances)
     {
-        if (!ValidateEntityId(prefabInstance.id, prefabInstance.headerLine, doc.isPrefab, outError, outErrorLine))
+        if (!ValidateEntityId(prefabInstance.id, prefabInstance.headerLine, outError, outErrorLine))
             return false;
     }
     for (const SceneDoc::Subscene& subscene : doc.subscenes)
     {
-        if (!ValidateEntityId(subscene.id, subscene.headerLine, doc.isPrefab, outError, outErrorLine))
+        if (!ValidateEntityId(subscene.id, subscene.headerLine, outError, outErrorLine))
             return false;
     }
     if (doc.isPrefab && !ValidatePrefabShape(doc, outError, outErrorLine))
@@ -1967,25 +2321,30 @@ bool ValidateDocument(const SceneDoc& doc, std::string* outError, int* outErrorL
         }
     }
 
-    // id -> header line, optional parent view, and cycle mark for every entity and prefab instance.
+    // id -> optional parent view and cycle mark for every entity and prefab instance, the instances first
+    // (DuplicateEntityIdMessage).
     EntityValidationMap entitiesById;
     entitiesById.reserve(doc.entities.size() + doc.prefabInstances.size());
-    for (const SceneDoc::Entity& entity : doc.entities)
-    {
-        if (!entity.id.empty() &&
-            !ClaimEntityId(entitiesById, entity.id, entity.headerLine, entity.parent, outError, outErrorLine))
-            return false;
-    }
     for (const SceneDoc::PrefabInstanceSection& prefabInstance : doc.prefabInstances)
     {
-        if (!prefabInstance.id.empty() &&
-            !ClaimEntityId(entitiesById, prefabInstance.id, prefabInstance.headerLine, prefabInstance.parent, outError,
-                           outErrorLine))
+        if (!ClaimEntityId(doc, entitiesById, prefabInstance.id, prefabInstance.headerLine, prefabInstance.parent,
+                           outError, outErrorLine))
+            return false;
+    }
+    for (const SceneDoc::Entity& entity : doc.entities)
+    {
+        if (!ClaimEntityId(doc, entitiesById, entity.id, entity.headerLine, entity.parent, outError, outErrorLine))
             return false;
     }
 
-    // Parent refs name an entity or an instance of the same file, or an entity inside one of its
-    // instances (NamesInstanceMember), which the load links once the instance is placed.
+    // Parent refs name an entity, an instance or a subscene of the same file, or an entity inside one of its
+    // instances or subscenes (NamesInstanceMember), which the load links once that one is placed.
+    InstanceIdSet instanceIds;
+    instanceIds.reserve(doc.prefabInstances.size() + doc.subscenes.size());
+    for (const SceneDoc::PrefabInstanceSection& prefabInstance : doc.prefabInstances)
+        instanceIds.insert(prefabInstance.id);
+    for (const SceneDoc::Subscene& subscene : doc.subscenes)
+        instanceIds.insert(subscene.id);
     for (const SceneDoc::Entity& entity : doc.entities)
     {
         if (entity.parent && *entity.parent == entity.id)
@@ -1997,10 +2356,10 @@ bool ValidateDocument(const SceneDoc& doc, std::string* outError, int* outErrorL
             return false;
         }
         if (entity.parent && entitiesById.find(*entity.parent) == entitiesById.end() &&
-            !NamesInstanceMember(doc, *entity.parent))
+            !NamesInstanceMember(instanceIds, *entity.parent))
         {
             if (outError)
-                *outError = "Missing parent '" + *entity.parent + "' for entity '" + entity.id + "'";
+                *outError = MissingParentMessage(*entity.parent, "entity '" + entity.id + "'");
             if (outErrorLine)
                 *outErrorLine = entity.headerLine;
             return false;
@@ -2017,17 +2376,15 @@ bool ValidateDocument(const SceneDoc& doc, std::string* outError, int* outErrorL
             return false;
         }
         if (prefabInstance.parent && entitiesById.find(*prefabInstance.parent) == entitiesById.end() &&
-            !NamesInstanceMember(doc, *prefabInstance.parent))
+            !NamesInstanceMember(instanceIds, *prefabInstance.parent))
         {
             if (outError)
-                *outError = "Missing parent '" + *prefabInstance.parent + "' for prefab instance '" +
-                            prefabInstance.id + "'";
+                *outError = MissingParentMessage(*prefabInstance.parent, "prefab instance '" + prefabInstance.id + "'");
             if (outErrorLine)
                 *outErrorLine = prefabInstance.headerLine;
             return false;
         }
-        if (!prefabInstance.sourceResourceId.empty() &&
-            doc.resources.find(prefabInstance.sourceResourceId) == doc.resources.end())
+        if (doc.resources.find(prefabInstance.sourceResourceId) == doc.resources.end())
         {
             if (outError)
             {
@@ -2044,8 +2401,7 @@ bool ValidateDocument(const SceneDoc& doc, std::string* outError, int* outErrorL
     }
     for (const SceneDoc::Subscene& subscene : doc.subscenes)
     {
-        if (!subscene.sourceResourceId.empty() &&
-            doc.resources.find(subscene.sourceResourceId) == doc.resources.end())
+        if (doc.resources.find(subscene.sourceResourceId) == doc.resources.end())
         {
             if (outError)
                 *outError = "Missing resource '" + subscene.sourceResourceId + "' for subscene '" + subscene.id + "'";
@@ -2053,17 +2409,13 @@ bool ValidateDocument(const SceneDoc& doc, std::string* outError, int* outErrorL
                 *outErrorLine = subscene.headerLine;
             return false;
         }
-    }
-
-    // Cycle detection for base entities and prefab instance roots.
-    for (auto& item : entitiesById)
-    {
-        if (!VisitParentChain(entitiesById, item.second))
+        if (subscene.parent && !NamesObjectOfSubscene(doc, *subscene.parent))
         {
             if (outError)
-                *outError = "Cycle detected in parent chain";
+                *outError = "Missing parent '" + *subscene.parent + "' for subscene '" + subscene.id +
+                            "'. A subscene can only be under another subscene of the file";
             if (outErrorLine)
-                *outErrorLine = 0;
+                *outErrorLine = subscene.headerLine;
             return false;
         }
     }
@@ -2122,23 +2474,28 @@ bool ValidateDocument(const SceneDoc& doc, std::string* outError, int* outErrorL
         }
     }
 
+    // After the $ references, which name no subscene.
+    for (const SceneDoc::Subscene& subscene : doc.subscenes)
+    {
+        if (!ClaimEntityId(doc, entitiesById, subscene.id, subscene.headerLine, subscene.parent, outError,
+                           outErrorLine))
+            return false;
+    }
+
+    // A part of an instance and an object of a subscene are under its root, so a parent that names one leads on to it.
+    for (auto& item : entitiesById)
+    {
+        if (!VisitParentChain(entitiesById, item.second))
+        {
+            if (outError)
+                *outError = "Cycle detected in parent chain";
+            if (outErrorLine)
+                *outErrorLine = 0;
+            return false;
+        }
+    }
+
     return true;
-}
-
-Components::SceneEntityTag MakeTag(const std::string& s)
-{
-    Components::SceneEntityTag t{};
-    std::memset(t.value, 0, sizeof(t.value));
-    const size_t maxCopy = sizeof(t.value) - 1;
-    const size_t toCopy = std::min(maxCopy, s.size());
-    std::memcpy(t.value, s.data(), toCopy);
-    t.value[toCopy] = '\0';
-    return t;
-}
-
-static std::string GetTagString(const Components::SceneEntityTag& t)
-{
-    return std::string(t.View());
 }
 
 // The prefix of a scene id that SceneEntityFallbackId writes.
@@ -2188,26 +2545,61 @@ std::string SlugifyDisplayNameForSceneEntityId(std::string_view raw)
     return ToLowerAscii(s);
 }
 
-std::string AllocateUniqueSceneEntityId(const std::string& preferred,
+std::string AllocateUniqueSceneEntityId(std::string_view preferred,
                                         FastHashSet<std::string, StringHash, std::equal_to<>>& used)
 {
-    std::string base = preferred.empty() ? std::string("entity") : preferred;
-    if (base.empty())
-        base = "entity";
+    const std::string base(preferred.empty() ? std::string_view("entity") : preferred);
     std::string candidate = base;
-    for (int suffix = 2; used.count(candidate) != 0; ++suffix)
-        candidate = base + "_" + std::to_string(suffix);
+    for (int number = 2; used.count(candidate) != 0; ++number)
+        candidate = base + "_" + std::to_string(number);
     used.insert(candidate);
     return candidate;
 }
 
-static void EnsureTags(ECS::World& world, const std::vector<ECS::EntityHandle>& entities)
+// The id of the object of the scene that `id` starts with: for a part, the root of its instance or subscene.
+static std::string_view IdOfRoot(std::string_view id)
+{
+    const std::size_t dot = id.find('.');
+    return id.substr(0, dot);
+}
+
+// Adds to `ids` the start of each quoted text of `value` up to its first '.': an object, a subscene or an instance.
+static void AddQuotedIds(std::string_view value, FastHashSet<std::string, StringHash, std::equal_to<>>& ids)
+{
+    for (std::size_t open = value.find('"'); open != std::string_view::npos;)
+    {
+        const std::size_t close = value.find('"', open + 1);
+        if (close == std::string_view::npos)
+            return;
+        const std::string_view text = value.substr(open + 1, close - open - 1);
+        ids.emplace(IdOfRoot(text));
+        open = value.find('"', close + 1);
+    }
+}
+
+void ReserveKeptIds(const ECS::World& world, FastHashSet<std::string, StringHash, std::equal_to<>>& used)
+{
+    const ECS::UnresolvedComponentStore* store = world.TryGetUnresolvedComponents();
+    if (!store)
+        return;
+    for (const auto& [entity, components] : store->Map())
+        for (const ECS::PreservedComponent& component : components)
+            for (const auto& [property, value] : component.Props)
+                AddQuotedIds(value, used);
+    for (const auto& [entity, fields] : store->FieldMap())
+        for (const ECS::PreservedField& field : fields)
+            AddQuotedIds(field.RawText, used);
+}
+
+// Gives each entity that a save writes an id of its own in `tagByEntity`, which starts with the ids of the world and of
+// its last save.
+static void EnsureTags(const ECS::World& world, const std::vector<ECS::EntityHandle>& entities,
+                       FastHashMap<ECS::EntityHandle, std::string, ECS::EntityHandleHash>& tagByEntity)
 {
     // First pass: the first entity to claim a given id keeps it. `used` ends up holding every id
     // that is taken, so ids generated below never collide with an existing tag that appears later.
-    // An entity with no tag — or whose tag duplicates one an earlier entity already claimed (e.g. a
-    // Duplicate/Clone that copied the original's SceneEntityTag) — is queued for reassignment, so
-    // saved scenes never contain duplicate entity ids (which the loader rejects).
+    // An entity with no tag, or with the tag of an earlier one (code that copies the bytes of an entity
+    // makes it), gets a new id. So a saved scene has no id twice, which the loader refuses.
     FastHashSet<std::string, StringHash, std::equal_to<>> used;
     used.reserve(entities.size() * 2u);
     FastHashSet<ECS::EntityIndex> needsId;
@@ -2219,12 +2611,13 @@ static void EnsureTags(ECS::World& world, const std::vector<ECS::EntityHandle>& 
         // generators churn.
         if (world.HasComponent<Components::RuntimeOnlyEntity>(h))
             continue;
-        const auto* tag = world.GetComponent<Components::SceneEntityTag>(h);
-        const std::string s = tag ? GetTagString(*tag) : std::string();
-        if (!s.empty() && used.insert(s).second)
+        const auto tag = tagByEntity.find(h);
+        if (tag != tagByEntity.end() && !tag->second.empty() && used.insert(tag->second).second)
             continue;
         needsId.insert(h.Index);
     }
+    if (!needsId.empty())
+        ReserveKeptIds(world, used);
 
     for (auto h : entities)
     {
@@ -2242,177 +2635,72 @@ static void EnsureTags(ECS::World& world, const std::vector<ECS::EntityHandle>& 
             }
         }
         if (newId.empty())
-        {
-            newId = SceneEntityFallbackId(h);
-            if (used.count(newId))
-                newId = AllocateUniqueSceneEntityId(newId, used);
-            else
-                used.insert(newId);
-        }
-
-        // Overwrite a duplicate tag in place; add one when the entity had none.
-        if (auto* tag = world.GetComponentForWrite<Components::SceneEntityTag>(h))
-            *tag = MakeTag(newId);
-        else
-            world.AddComponentImmediate(h, MakeTag(newId));
+            newId = AllocateUniqueSceneEntityId(SceneEntityFallbackId(h), used);
+        tagByEntity[h] = std::move(newId);
     }
 }
 
-// Editor hierarchy sorts siblings by HierarchyOrder then entity id. Re-dense orders per parent group
-// (0,10,20,...) before writing .scene so sibling order survives round-trip; WriteSceneFile emits
-// entity blocks depth-first sorted by HierarchyOrder (see SortEntitiesDepthFirstForSave).
-static void NormalizeHierarchySiblingOrderForSave(ECS::World& world, const std::vector<ECS::EntityHandle>& entities)
+// Every live entity of `world`, in the order of its archetypes.
+static std::vector<ECS::EntityHandle> CollectSceneEntities(ECS::World& world)
 {
-    FastHashSet<ECS::EntityIndex> alive;
-    alive.reserve(entities.size() * 2u);
-    for (auto h : entities)
-        alive.insert(h.Index);
-
-    FastHashMap<ECS::EntityIndex, std::vector<ECS::EntityHandle>> childrenByParent;
-    childrenByParent.reserve(entities.size());
-    std::vector<ECS::EntityHandle> roots;
-    roots.reserve(entities.size() / 4u + 1u);
-
-    for (auto h : entities)
+    std::vector<ECS::EntityHandle> entities;
+    for (auto* archetype : world.GetAllArchetypes())
     {
-        // Runtime-only entities are not written, so they must not consume ordinals:
-        // they would make an authored sibling's saved order depend on how many
-        // pieces a generator happened to emit, rewriting the file on a change the
-        // user never made and cannot see.
-        if (world.HasComponent<Components::RuntimeOnlyEntity>(h))
+        if (!archetype)
             continue;
-        if (const auto* par = world.GetComponent<Components::Parent>(h))
+        for (const ECS::EntityHandle entity : archetype->CollectEntities())
         {
-            if (par->Entity.IsValid() && world.IsValid(par->Entity) && alive.count(par->Entity.Index) != 0)
-            {
-                childrenByParent[par->Entity.Index].push_back(h);
-                continue;
-            }
+            if (entity.IsValid() && world.IsValid(entity))
+                entities.push_back(entity);
         }
-        roots.push_back(h);
     }
-
-    auto orderLess = [&](ECS::EntityHandle a, ECS::EntityHandle b) -> bool {
-        std::int32_t oa = 0;
-        std::int32_t ob = 0;
-        if (const auto* o = world.GetComponent<Components::HierarchyOrder>(a))
-            oa = o->order;
-        if (const auto* o = world.GetComponent<Components::HierarchyOrder>(b))
-            ob = o->order;
-        if (oa != ob)
-            return oa < ob;
-        return a < b;
-    };
-
-    auto sortGroup = [&](std::vector<ECS::EntityHandle>& v) { std::stable_sort(v.begin(), v.end(), orderLess); };
-
-    sortGroup(roots);
-    for (auto& kv : childrenByParent)
-        sortGroup(kv.second);
-
-    auto assignDense = [&](const std::vector<ECS::EntityHandle>& group) {
-        for (size_t i = 0; i < group.size(); ++i)
-        {
-            Components::HierarchyOrder ho{};
-            ho.order = static_cast<std::int32_t>(static_cast<int>(i) * 10);
-            world.AddComponentImmediate(group[i], ho);
-        }
-    };
-
-    assignDense(roots);
-    for (auto& kv : childrenByParent)
-        assignDense(kv.second);
+    return entities;
 }
 
-// Reorder entity handles depth-first pre-order (parent before descendants, siblings sorted by HierarchyOrder/id).
-// Used after NormalizeHierarchySiblingOrderForSave so the written .scene reflects the Hierarchy panel ordering
-// rather than lexical tag sorting.
-static void DepthFirstPreorderAppend(
-    ECS::EntityHandle h,
-    const FastHashMap<ECS::EntityIndex, std::vector<ECS::EntityHandle>>& childrenByParent,
-    std::vector<ECS::EntityHandle>& out)
+// The id that a file gets for each of `entities`: the ones of the world and of its last save, and with `ensureTags` a
+// new one for each entity without one (EnsureTags). Sorts `entities` as StartFromSavedEntityIds does.
+static FastHashMap<ECS::EntityHandle, std::string, ECS::EntityHandleHash> IdsForSave(
+    const ECS::World& world, std::vector<ECS::EntityHandle>& entities, bool ensureTags)
 {
-    out.push_back(h);
-    auto it = childrenByParent.find(h.Index);
-    if (it == childrenByParent.end())
-        return;
-    for (ECS::EntityHandle child : it->second)
-        DepthFirstPreorderAppend(child, childrenByParent, out);
+    FastHashMap<ECS::EntityHandle, std::string, ECS::EntityHandleHash> ids;
+    ids.reserve(entities.size());
+    for (const ECS::EntityHandle entity : entities)
+    {
+        if (const auto* tag = world.GetComponent<Components::SceneEntityTag>(entity))
+            ids[entity] = std::string(tag->View());
+    }
+    StartFromSavedEntityIds(world, entities, ids);
+    if (ensureTags)
+        EnsureTags(world, entities, ids);
+    return ids;
 }
 
-static void SortEntitiesDepthFirstForSave(ECS::World& world, std::vector<ECS::EntityHandle>& entities)
+FastHashMap<ECS::EntityHandle, std::string, ECS::EntityHandleHash> IdsOfNextSave(ECS::World& world)
 {
-    if (entities.size() <= 1)
-        return;
+    std::vector<ECS::EntityHandle> entities = CollectSceneEntities(world);
+    return IdsForSave(world, entities, true);
+}
 
-    FastHashSet<ECS::EntityIndex> alive;
-    alive.reserve(entities.size() * 2u);
-    for (auto h : entities)
-        alive.insert(h.Index);
+// True for a save that a person makes of the open document. A game save and an autosave copy a world that goes on.
+static bool IsDocumentSave(const SceneWriteOptions& options)
+{
+    return options.backupOf.empty() && !options.writeSimulationTick;
+}
 
-    FastHashMap<ECS::EntityIndex, std::vector<ECS::EntityHandle>> childrenByParent;
-    childrenByParent.reserve(entities.size());
-    std::vector<ECS::EntityHandle> roots;
-    roots.reserve(entities.size() / 4u + 1u);
-
-    for (auto h : entities)
+// Gives the entities of the world the ids that the file has for them, so that the next save writes the same ids. Only
+// for a document save: a game that goes on finds its scene objects by their ids, and an object it spawned has none.
+static void WriteTagsBack(ECS::World& world, const std::vector<ECS::EntityHandle>& entities,
+                          const FastHashMap<ECS::EntityHandle, std::string, ECS::EntityHandleHash>& tagByEntity)
+{
+    for (const ECS::EntityHandle h : entities)
     {
-        if (const auto* par = world.GetComponent<Components::Parent>(h))
-        {
-            if (par->Entity.IsValid() && world.IsValid(par->Entity) && alive.count(par->Entity.Index) != 0)
-            {
-                childrenByParent[par->Entity.Index].push_back(h);
-                continue;
-            }
-        }
-        roots.push_back(h);
+        const auto tag = tagByEntity.find(h);
+        if (tag == tagByEntity.end())
+            continue;
+        const auto* current = world.GetComponent<Components::SceneEntityTag>(h);
+        if (!current || current->View() != tag->second)
+            world.AddComponentImmediate(h, Components::MakeSceneEntityTag(tag->second));
     }
-
-    auto orderLess = [&](ECS::EntityHandle a, ECS::EntityHandle b) -> bool {
-        std::int32_t oa = 0;
-        std::int32_t ob = 0;
-        if (const auto* o = world.GetComponent<Components::HierarchyOrder>(a))
-            oa = o->order;
-        if (const auto* o = world.GetComponent<Components::HierarchyOrder>(b))
-            ob = o->order;
-        if (oa != ob)
-            return oa < ob;
-        return a < b;
-    };
-    auto sortGroup = [&](std::vector<ECS::EntityHandle>& v) {
-        std::stable_sort(v.begin(), v.end(), orderLess);
-    };
-
-    sortGroup(roots);
-    for (auto& kv : childrenByParent)
-        sortGroup(kv.second);
-
-    std::vector<ECS::EntityHandle> out;
-    out.reserve(entities.size());
-    for (ECS::EntityHandle r : roots)
-        DepthFirstPreorderAppend(r, childrenByParent, out);
-
-    if (out.size() != entities.size())
-    {
-        // Unusual graphs (cycles, inconsistent parenting); append leftovers deterministically.
-        FastHashSet<ECS::EntityIndex> seenIdx;
-        seenIdx.reserve(out.size());
-        for (auto h : out)
-            seenIdx.insert(h.Index);
-
-        std::vector<ECS::EntityHandle> missing;
-        missing.reserve(entities.size() - out.size());
-        for (auto h : entities)
-            if (!seenIdx.count(h.Index))
-                missing.push_back(h);
-        std::stable_sort(missing.begin(), missing.end(),
-                           [](ECS::EntityHandle a, ECS::EntityHandle b) {
-                               return a < b;
-                           });
-        out.insert(out.end(), missing.begin(), missing.end());
-    }
-
-    entities = std::move(out);
 }
 
 std::filesystem::path ResolveResourcePath(const SceneReadContext& ctx,
@@ -2420,28 +2708,18 @@ std::filesystem::path ResolveResourcePath(const SceneReadContext& ctx,
                                           const SceneDoc::Resource& r)
 {
     std::filesystem::path p;
-    if (!r.guid.empty())
+    if (ctx.Resolver && !r.guid.empty())
     {
-        if (ctx.Resolver)
-        {
-            try
-            {
-                GUID g(r.guid);
-                g = ctx.Resolver->ResolveGuid(g);
-                std::filesystem::path resolvedPath;
-                AssetType resolvedType = AssetType::Unknown;
-                if (ctx.Resolver->TryGetPathAndType(g, resolvedPath, resolvedType))
-                    p = resolvedPath;
-            }
-            catch (...)
-            {
-            }
-        }
+        std::filesystem::path resolvedPath;
+        AssetType resolvedType = AssetType::Unknown;
+        if (ctx.Resolver->TryGetPathAndType(ctx.Resolver->ResolveGuid(GUID(r.guid)), resolvedPath, resolvedType))
+            p = std::move(resolvedPath);
     }
-    if (p.empty() && !r.path.empty())
+    const std::optional<std::filesystem::path> authored = PathFromUtf8IfValid(r.path);
+    if (p.empty() && authored && !authored->empty())
     {
         // Resource paths are relative to a mount root, searched in mount order.
-        p = ResolveAuthoredAssetPath(ctx, ownerFile, std::filesystem::path(r.path));
+        p = ResolveAuthoredAssetPath(ctx, ownerFile, *authored);
     }
     return p;
 }
@@ -2459,7 +2737,7 @@ void ReportUnreadableResource(std::string_view kind, const SceneDoc::Resource& r
                               int* outErrorLine)
 {
     const std::filesystem::path relative = RelativePathUnderRoot(resolvedPath, projectRoot);
-    const std::string searched = (relative.empty() ? resolvedPath : relative).generic_string();
+    const std::string searched = PathToUtf8(relative.empty() ? resolvedPath : relative);
     const std::string instance = ToLowerAscii(kind) + " on line " + std::to_string(instanceLine);
     const std::string declaringLine = "line " + std::to_string(r.headerLine);
     const std::string uses = " The " + instance + " uses resource \"" + r.id + "\", which " +
@@ -2482,8 +2760,8 @@ void ReportUnreadableResource(std::string_view kind, const SceneDoc::Resource& r
 
     // Resolution detail only: the message travels in the error record, and the
     // caller that owns the failed load logs it once.
-    Logger::Log::Debug("Scene: the {} in '{}' resolved resource \"{}\" to '{}'.", instance, ownerFile.string(),
-                       r.id, resolvedPath.string());
+    Logger::Log::Debug("Scene: the {} in '{}' resolved resource \"{}\" to '{}'.", instance, PathToNativeUtf8(ownerFile),
+                       r.id, PathToNativeUtf8(resolvedPath));
     if (outError)
         *outError = std::move(message);
     if (outErrorFile)
@@ -2504,8 +2782,8 @@ std::string PrefabCycleMessage(const std::vector<std::filesystem::path>& chain, 
 {
     std::string loop;
     for (const auto& file : chain)
-        loop += file.filename().string() + " places ";
-    loop += closing.filename().string();
+        loop += PathToNativeUtf8(file.filename()) + " places ";
+    loop += PathToNativeUtf8(closing.filename());
     return "Prefab cycle: " + loop + ". Remove the prefab instance on line " + std::to_string(section.headerLine) +
            ", which closes the loop.";
 }
@@ -2610,6 +2888,11 @@ constexpr std::size_t kMaxIncludeChainFiles = 32;
 static std::filesystem::path IncludeIdentity(const std::filesystem::path& onDisk)
 {
     return FoldPathCase(onDisk.lexically_normal(), kResolvedPathLetterCase);
+}
+
+bool IsSameIncludeFile(const std::filesystem::path& first, const std::filesystem::path& second)
+{
+    return IncludeIdentity(FileSystem::PathAsOnDisk(first)) == IncludeIdentity(FileSystem::PathAsOnDisk(second));
 }
 
 // The position in `chain` of the file whose identity is `identity`, or the end of `chain`.
@@ -2829,10 +3112,13 @@ static bool ExpandIncludes(const std::filesystem::path& ownerFile, const std::fi
             doc.resources.emplace(id, std::move(kv.second));
         }
 
-        // Merge embeds
+        // Merge embeds. The identity of an embed comes from the file that holds it, so each file that includes it names
+        // one asset, also after a save under another name.
         for (auto& kv : included.embeds)
         {
             const std::string& id = kv.first;
+            kv.second.guid =
+                ResolveEmbedGuid(walk.options.AssetResolver, inc.path, id, kv.second.guid).ToString();
             if (doc.embeds.find(id) != doc.embeds.end())
             {
                 if (outError)
@@ -2861,44 +3147,74 @@ bool ExpandDocumentIncludes(const std::filesystem::path& file, const SceneReadOp
     return ExpandIncludes(file, {}, doc, walk, outError, outErrorFile, outErrorLine);
 }
 
-// Whether a save would emit a line for this field at all. False when the component emits none (it
-// failed to materialize, or the serializer omits the value), which is the loader's signal that there
-// is nothing for a save to substitute the authored text into — so the text cannot be preserved.
-static bool FieldHasSerializedLine(const ECS::World& world, ECS::EntityHandle h,
-                                   const ISceneComponentSchema& schema,
-                                   const std::string& loweredProp)
+// The ids of the sections that a save keeps, with those of the files that the saved file includes.
+struct KeptSectionIds
 {
-    const SceneWriteContext stubCtx = SceneWriteContext::WithoutWorld();
+    // The [embed] ids that a line can name, by the identity that a load gives each one.
+    FlatMap<GUID, std::string> EmbedByGuid;
+    // Each [embed] id, and each [resource] id of an included file.
+    std::vector<std::string> All;
+};
+
+// `sectionHeaders` are the header lines of the [include] and [embed] sections of `file`. An include that cannot be read
+// adds nothing, and no later one does: a load of the file stops there and names it.
+static KeptSectionIds ReadKeptSectionIds(const std::filesystem::path& file, const std::string& sectionHeaders,
+                                         ISceneAssetResolver* resolver)
+{
+    KeptSectionIds ids;
+    SceneDoc doc;
+    if (!ParseDocument(file, "[prefab version=1]\n" + sectionHeaders, doc, nullptr))
+        return ids;
+    SceneReadOptions options;
+    options.AssetResolver = resolver;
+    ExpandDocumentIncludes(file, options, doc, nullptr, nullptr, nullptr);
+    for (const auto& [id, embed] : doc.embeds)
+    {
+        ids.All.push_back(id);
+        if (IsIdentifier(id))
+            ids.EmbedByGuid.InsertOrAssign(ResolveEmbedGuid(resolver, file, id, embed.guid), id);
+    }
+    for (const auto& [id, resource] : doc.resources)
+        ids.All.push_back(id);
+    return ids;
+}
+
+// The lines that `schema` writes for the component now, made without a save.
+static std::vector<std::string> SerializedLines(const ECS::World& world, ECS::EntityHandle entity,
+                                                const ISceneComponentSchema& schema, bool everyField = false)
+{
+    SceneWriteContext context = SceneWriteContext::WithoutWorld();
+    context.WriteReferencesAsHandles = true;
+    context.WriteEveryField = everyField;
     std::vector<std::string> lines;
-    schema.Serialize(world, h, stubCtx, lines);
-    for (const std::string& l : lines)
+    schema.Serialize(world, entity, context, lines);
+    return lines;
+}
+
+// The value that `schema` writes for this field now, made without a save. Nothing when the component emits
+// no line for it (it failed to materialize, or the serializer omits the value), which is the loader's
+// signal that there is nothing for a save to substitute the authored text into — so the text cannot be
+// preserved.
+static std::optional<std::string> SerializedFieldValue(const ECS::World& world, ECS::EntityHandle h,
+                                                       const ISceneComponentSchema& schema,
+                                                       const std::string& loweredProp)
+{
+    for (const std::string& l : SerializedLines(world, h, schema))
     {
         std::string comp, prop, value;
         if (ParseComponentLine(l, comp, prop, value) && prop == loweredProp)
-            return true;
+            return value;
     }
-    return false;
+    return std::nullopt;
 }
 
-// Where a reflected field lives inside its component, matched case-insensitively against the
-// authored property key. Size 0 means the component has no reflected field table entry for it (a
-// hand-written schema), which sends the override to the serialized-string tier instead.
-static bool FindReflectedFieldSpan(ECS::ComponentTypeId typeId, const std::string& loweredProp,
-                                   std::uint32_t& outOffset, std::uint32_t& outSize)
+// The size of the reflected field of `typeId` with the name `property`, matched case-insensitively. 0 for a component
+// with no field table entry for it (a hand-written schema) and for the key of an element of an array: the line then goes
+// to the serialized-string tier.
+static std::uint32_t ReflectedFieldSize(ECS::ComponentTypeId typeId, std::string_view property)
 {
-    outOffset = 0;
-    outSize = 0;
-    if (typeId == 0)
-        return false;
-    for (const ECS::FieldInfo& f : ECS::ComponentFieldRegistry::Get(typeId))
-    {
-        if (ToLowerAscii(std::string(f.Name)) != loweredProp)
-            continue;
-        outOffset = f.Offset;
-        outSize = f.Size;
-        return f.Size != 0;
-    }
-    return false;
+    const ECS::FieldInfo* field = ECS::FieldNamedByKey(typeId, property);
+    return field ? field->Size : 0;
 }
 
 // The load-report message of the entity field `component`.`field` whose line names the id `id`, which
@@ -2906,20 +3222,41 @@ static bool FindReflectedFieldSpan(ECS::ComponentTypeId typeId, const std::strin
 static std::string UnknownEntityMessage(std::string_view component, std::string_view field, std::string_view id)
 {
     return std::format("{}.{} names the entity '{}', which was not found when the line applied, so the field is "
-                       "empty: set the field to an entity of the scene, or clear it",
-                       component, field, id);
+                       "empty: set the field to an entity of the scene, or clear it. {}",
+                       component, field, id, kConvertProjectAdvice);
 }
 
-// Records in `namedEntities` the entity that the quoted `value` names in the load's scope (`ctx`), so
-// that an apply after the load resolves the value as this load would.
-static void RecordNamedEntity(const SceneReadContext& ctx, std::string_view value,
-                              std::vector<std::pair<std::string, ECS::EntityHandle>>& namedEntities)
+// The subscene of the scene, or the instance whose prefab did not load, that has the object `id`, with its id: the
+// start of `id` up to the first dot. None for the id of another object, and before the subscenes are placed.
+static std::optional<std::pair<std::string, ECS::EntityHandle>> SubsceneOfId(const SceneReadContext& ctx,
+                                                                             std::string_view id)
 {
+    std::string subsceneId(IdOfRoot(id));
+    if (!ctx.TargetWorld || !ctx.EntityIdMap || subsceneId.size() == id.size())
+        return std::nullopt;
+    const auto root = ctx.EntityIdMap->find(ctx.EntityIdPrefix + subsceneId);
+    if (root == ctx.EntityIdMap->end() || !CanLackObjects(*ctx.TargetWorld, root->second))
+        return std::nullopt;
+    return std::pair(std::move(subsceneId), root->second);
+}
+
+void RecordNamedEntity(const SceneReadContext& ctx, std::string_view value,
+                       std::vector<std::pair<std::string, ECS::EntityHandle>>& namedEntities)
+{
+    if (std::vector<std::string_view> items; SplitListItems(value, items))
+    {
+        for (const std::string_view item : items)
+            RecordNamedEntity(ctx, item, namedEntities);
+        return;
+    }
     std::string id;
     ECS::EntityHandle named;
-    if (ctx.EntityIdMap && ParseQuotedString(value, id) && !id.empty() &&
-        TryResolveEntityReference(ctx, value, named) && named.IsValid())
+    if (!ctx.EntityIdMap || !ParseQuotedString(value, id) || id.empty() || !TryResolveEntityReference(ctx, value, named))
+        return;
+    if (named.IsValid())
         namedEntities.emplace_back(std::move(id), named);
+    else if (auto subscene = SubsceneOfId(ctx, id))
+        namedEntities.push_back(*std::move(subscene));
 }
 
 // The load report's message for a kept line whose field the component `typeId` does not have, with the
@@ -2932,8 +3269,7 @@ static std::string KeptUnknownFieldMessage(ECS::ComponentTypeId typeId, std::str
                        component, field, NearestFieldSuffix(typeId, field), component);
 }
 
-// Keeps `field` in the world's preserved fields, in the place of a kept line of the same field.
-static void KeepAwaitedField(ECS::World& world, ECS::EntityHandle h, ECS::PreservedField field)
+void KeepAwaitedField(ECS::World& world, ECS::EntityHandle h, ECS::PreservedField field)
 {
     ECS::UnresolvedComponentStore& store = world.GetUnresolvedComponents();
     if (ECS::PreservedField* existing = store.FindAwaitedField(h, field.TypeId, field.Field))
@@ -2942,11 +3278,56 @@ static void KeepAwaitedField(ECS::World& world, ECS::EntityHandle h, ECS::Preser
         store.AddField(h, std::move(field));
 }
 
+// Takes from `entity` as it is now what a save compares for `field`, a kept line of the string tier.
+static void CaptureFallbackText(const ECS::World& world, ECS::EntityHandle entity, const ISceneComponentSchema& schema,
+                                ECS::PreservedField& field)
+{
+    field.FallbackText = SerializedFieldValue(world, entity, schema, ToLowerAscii(field.Field)).value_or(std::string());
+    if (!world.CaptureComponentBytes(entity, field.TypeId, field.FallbackBytes))
+        field.FallbackBytes.clear();
+}
+
+// Whether a write has changed the field of `field`, a kept line of the string tier, since the load.
+static bool IsTextFieldSuperseded(const ECS::World& world, ECS::EntityHandle entity, const ECS::PreservedField& field)
+{
+    const ISceneComponentSchema* schema = SceneSchemaRegistry::SchemaForComponentType(field.TypeId);
+    const bool bytesHoldTheValue = !schema || !schema->KeepsValuesInStore();
+    std::vector<std::uint8_t> live;
+    if (bytesHoldTheValue && world.CaptureComponentBytes(entity, field.TypeId, live) && live == field.FallbackBytes)
+        return false;
+    if (!schema)
+        return true;
+    const std::string property = ToLowerAscii(field.Field);
+    const std::optional<std::string> value = SerializedFieldValue(world, entity, *schema, property);
+    return !value || !schema->IsSameFieldValue(property, *value, field.FallbackText);
+}
+
+bool IsKeptValueReplaced(const ECS::World& world, ECS::EntityHandle entity, const ECS::PreservedField& line)
+{
+    return line.FieldSize != 0 ? ECS::IsPreservedFieldSuperseded(world, entity, line)
+                               : IsTextFieldSuperseded(world, entity, line);
+}
+
+// Ends the kept line of each field that `block` has a line for: the later line takes its place, whether it
+// applies or not. An instance overrides a field whose line in the prefab could not be read.
+static void DiscardKeptLinesOf(ECS::World& world, ECS::EntityHandle entity, ECS::ComponentTypeId typeId,
+                               const SceneDoc::ComponentProps& block)
+{
+    const ECS::UnresolvedComponentStore* store = world.TryGetUnresolvedComponents();
+    if (!store || !store->FieldsFor(entity))
+        return;
+    for (const auto& [property, value] : block.props)
+        (void)world.GetUnresolvedComponents().DiscardField(entity, typeId, property);
+}
+
 void KeepUnappliedLine(ECS::World& world, ECS::EntityHandle entity, ECS::PreservedField line)
 {
     line.AwaitsField = false;
+    // The field did not take the line, so the line is text only: a save writes it as it is (IdInSubscene).
+    line.NamedEntities.clear();
     // The fallback is the field's bytes now, after the apply: a later write to the field changes them.
-    if (FindReflectedFieldSpan(line.TypeId, ToLowerAscii(line.Field), line.FieldOffset, line.FieldSize))
+    line.FieldSize = ReflectedFieldSize(line.TypeId, line.Field);
+    if (line.FieldSize != 0)
     {
         std::vector<std::uint8_t> fallback;
         if (ECS::CapturePreservedFieldBytes(world, entity, line, fallback))
@@ -2954,7 +3335,20 @@ void KeepUnappliedLine(ECS::World& world, ECS::EntityHandle entity, ECS::Preserv
         else
             line.FieldSize = 0;
     }
+    if (line.FieldSize == 0)
+    {
+        if (const ISceneComponentSchema* schema = SceneSchemaRegistry::SchemaForComponentType(line.TypeId))
+            CaptureFallbackText(world, entity, *schema, line);
+    }
     world.GetUnresolvedComponents().AddField(entity, std::move(line));
+}
+
+// The component type of the load-report row of a line that did not apply. A row with a type stands while the entity has
+// that component; when the load leaves the entity without it, the row has no type and stands while the entity lives.
+static ECS::ComponentTypeId RowComponentType(const ECS::World& world, ECS::EntityHandle entity,
+                                             ECS::ComponentTypeId typeId)
+{
+    return world.HasComponent(entity, typeId) ? typeId : 0;
 }
 
 // Records each line that names no field of its component in the load report. The line is also kept
@@ -2981,7 +3375,7 @@ static void KeepUnknownFields(ECS::World& world, const SceneReadContext& ctx,
             ECS::PreservedField field;
             field.Component = authoredComp;
             field.Field = authoredProp;
-            field.RawText = prop->second.value;
+            field.RawText = WithAssetReferences(ctx, prop->second.value);
             field.TypeId = typeId;
             field.AwaitsField = true;
             RecordNamedEntity(ctx, field.RawText, field.NamedEntities);
@@ -2992,7 +3386,8 @@ static void KeepUnknownFields(ECS::World& world, const SceneReadContext& ctx,
                 entityId, authoredComp, authoredProp,
                 kept ? KeptUnknownFieldMessage(typeId, authoredComp, authoredProp)
                      : UnknownFieldMessage(authoredComp, authoredProp),
-                ownerFile, authored ? prop->second.line : 0, kept, h, typeId});
+                ownerFile, authored ? prop->second.line : 0, kept, h,
+                RowComponentType(world, h, typeId)});
     }
 }
 
@@ -3011,6 +3406,23 @@ static std::string QuoteUnreadLine(const std::string& text)
     return text.substr(0, cut) + "...";
 }
 
+// What the load report says about the unread `line`. An [entity] section reads the name of a component alone, but not
+// one with the address of a part, which belongs in the section of an instance.
+static std::string UnreadLineMessage(const std::string& line)
+{
+    const std::string quoted = QuoteUnreadLine(line);
+    const std::size_t slash = line.find(kAddressSeparator);
+    const bool hasValidAddress =
+        slash == std::string::npos ||
+        (slash != 0 && IsValidOverrideAddress(TrimLineSpace(std::string_view(line).substr(0, slash))));
+    std::string_view name;
+    if (hasValidAddress && ParseBareComponentLine(std::string_view(line).substr(slash + 1), name))
+        return std::format("'{}' is only the name of a component and changes nothing: write +{} in the section of the "
+                           "prefab instance to add the component, or delete the line",
+                           quoted, quoted);
+    return std::format("'{}' is not an assignment: write it as Component.field = value, or delete the line", quoted);
+}
+
 // Record each body line the parser could not read as an assignment, then put the entity's rows,
 // from `firstRow` on, in line order. A save drops an unread line.
 void RecordUnreadLines(const SceneDoc::UnreadLines& unreadLines, const std::string& entityId,
@@ -3021,37 +3433,103 @@ void RecordUnreadLines(const SceneDoc::UnreadLines& unreadLines, const std::stri
         return;
     for (const auto& [line, text] : unreadLines)
         degradation->skips.push_back(SceneDegradation::Skip{
-            entityId, {}, {},
-            "'" + QuoteUnreadLine(text) +
-                "' is not an assignment: write it as Component.field = value, or delete the line",
-            ownerFile, line, /*preserved=*/false, h});
+            entityId, {}, {}, UnreadLineMessage(text), ownerFile, line, /*preserved=*/false, h});
     std::stable_sort(degradation->skips.begin() + static_cast<std::ptrdiff_t>(firstRow), degradation->skips.end(),
                      [](const SceneDegradation::Skip& a, const SceneDegradation::Skip& b)
                      { return a.line < b.line; });
 }
 
+// Whether the component of `schema` writes a line for `property` when it has its defaults. The component is added in a
+// world of its own, because an add brings the components that it requires.
+static bool DefaultComponentWritesLine(const ISceneComponentSchema& schema, const std::string& property)
+{
+    ECS::World scratch;
+    const ECS::EntityHandle entity = scratch.CreateEntity();
+    std::string error;
+    return schema.AddDefault(scratch, entity, &error) &&
+           SerializedFieldValue(scratch, entity, schema, property).has_value();
+}
+
+// The field of `line` as the file spells it; the document's key has lower-case letters.
+static const std::string& AuthoredField(const std::pair<std::string, SceneDoc::PropValue>& line)
+{
+    return !line.second.originalKey.empty() ? line.second.originalKey : line.first;
+}
+
+std::string DescribeKeptLink(const ECS::World& world, const ECS::PreservedField& field)
+{
+    if (NamesNoObject(field))
+        return std::format("No object had the id '{}' when the scene opened. The link is kept, and a save writes it "
+                           "back. Set the field, or discard the link. {}.",
+                           field.NamedEntities.front().first, kConvertProjectAdvice);
+    const std::string idInSubscene = IdInSubscene(field);
+    if (idInSubscene.empty())
+        return {};
+    if (HasLostItsSubscene(world, field))
+        return "The subscene or the prefab instance of this link is no longer in the scene. The next save leaves the "
+               "link out.";
+    if (world.HasComponent<Components::SceneLostPrefab>(field.NamedEntities.front().second))
+        return std::format("The prefab of the instance '{0}' did not load, so there is no '{0}{1}'. The link is kept. "
+                           "Repair the prefab and open the scene again, or set the field.",
+                           field.NamedEntities.front().first, idInSubscene);
+    return std::format("The subscene '{0}' had no object with the id '{0}{1}' when the scene opened. "
+                       "The link is kept. Open the scene again, set the field, or repair the file of the subscene. "
+                       "{2}.",
+                       field.NamedEntities.front().first, idInSubscene, kConvertProjectAdvice);
+}
+
+std::string DescribeLostParent(const ECS::World& world, ECS::EntityHandle entity)
+{
+    const Components::SceneLostParent* lost = FindLostParent(world, entity);
+    if (!lost)
+        return {};
+    const auto* tag = world.GetComponent<Components::SceneEntityTag>(lost->Above);
+    return LostParentMessage(world, entity, JoinPath(tag ? tag->View() : std::string_view(), lost->Path.View()));
+}
+
+// True when `id` named an object of the scope of `ctx` that is deleted since, or an object of a subscene that is: the
+// map then has its id with an invalid handle.
+static bool NamesDeletedObject(const SceneReadContext& ctx, std::string_view id)
+{
+    const auto isDeleted = [&ctx](std::string_view named)
+    {
+        const auto entry = ctx.EntityIdMap->find(ctx.EntityIdPrefix + std::string(named));
+        return entry != ctx.EntityIdMap->end() && !entry->second.IsValid();
+    };
+    return ctx.EntityIdMap && (isDeleted(id) || isDeleted(IdOfRoot(id)));
+}
+
 // Records the row of `line`, a line of `component` that the load did not apply, with `message`, and keeps the line's
-// text for a save that writes the line's field. The field holds now what the load gave it in place of the line.
-static void KeepRefusedLine(ECS::World& world, const ISceneComponentSchema& schema, ECS::EntityHandle entity,
-                            ECS::ComponentTypeId typeId, const SceneDoc::ComponentProps& component,
+// text for a save that writes the line's field, or for a link that names no object. Call it when the other lines of the
+// block are applied: the field then holds what the load gave it in place of the line.
+static void KeepRefusedLine(ECS::World& world, const SceneReadContext& ctx, const ISceneComponentSchema& schema,
+                            ECS::EntityHandle entity, ECS::ComponentTypeId typeId,
+                            const SceneDoc::ComponentProps& component,
                             const std::pair<std::string, SceneDoc::PropValue>& line, std::string message,
                             const std::string& entityId, const std::filesystem::path& ownerFile,
                             SceneDegradation* degradation)
 {
     const auto& [property, authored] = line;
     const std::string& authoredComponent = !component.originalName.empty() ? component.originalName : component.name;
-    const std::string authoredProperty = !authored.originalKey.empty() ? authored.originalKey : property;
+    const std::string& authoredProperty = AuthoredField(line);
 
     ECS::PreservedField kept;
     kept.Component = authoredComponent;
     kept.Field = authoredProperty;
     kept.RawText = authored.value;
-    kept.TypeId = ECS::ComponentFieldRegistry::FindByName(component.name);
+    kept.TypeId = typeId;
+
+    // The line is kept against its component. When no line of the block added the component, the load adds it with its
+    // defaults, but only for a line that a save can keep. An enable-state tag is not added: to have it is its value.
+    std::string addError;
+    if (typeId != 0 && !world.HasComponent(entity, typeId) && !ECS::ComponentRegistry::IsEnableStateTag(typeId) &&
+        DefaultComponentWritesLine(schema, property))
+        (void)schema.AddDefault(world, entity, &addError);
 
     // The fallback is a byte range of this field alone, so nothing that happens to the entity or its neighbors
-    // afterwards disturbs it. A component with no reflected field table leaves FieldSize 0 and falls to the string
-    // tier, whose sample can only be taken later, from a real save context.
-    if (FindReflectedFieldSpan(kept.TypeId, property, kept.FieldOffset, kept.FieldSize))
+    // afterwards disturbs it. A component with no reflected field table leaves FieldSize 0 (the string tier).
+    kept.FieldSize = ReflectedFieldSize(kept.TypeId, property);
+    if (kept.FieldSize != 0)
     {
         std::vector<std::uint8_t> fallback;
         if (ECS::CapturePreservedFieldBytes(world, entity, kept, fallback))
@@ -3059,43 +3537,152 @@ static void KeepRefusedLine(ECS::World& world, const ISceneComponentSchema& sche
         else
             kept.FieldSize = 0; // component absent or shorter than its table claims
     }
+    if (kept.FieldSize == 0)
+        CaptureFallbackText(world, entity, schema, kept);
+
+    // An empty link writes no line, and a save puts the kept one in its place (InsertKeptLine). The subscene is kept with
+    // the line, so that a save follows its id and leaves the line out when the subscene is gone.
+    std::string id;
+    if (const ECS::FieldInfo* field = ECS::FieldNamedByKey(typeId, property);
+        kept.FieldSize == sizeof(ECS::EntityHandle) && field->Type == ECS::FieldTypeId::EntityHandle &&
+        ParseQuotedString(authored.value, id) && !id.empty() && !NamesDeletedObject(ctx, id) &&
+        !SerializedLines(world, entity, schema).empty())
+    {
+        RecordNamedEntity(ctx, authored.value, kept.NamedEntities);
+        if (kept.NamedEntities.empty())
+            kept.NamedEntities.emplace_back(id, ECS::EntityHandle{});
+        if (const std::string link = DescribeKeptLink(world, kept); !link.empty())
+            message = std::format("{}.{} names the entity '{}'. {}", authoredComponent, authoredProperty, id, link);
+    }
 
     // No line to substitute into means the text cannot survive a save; say so in the census
     // rather than implying a round-trip that will not happen.
-    const bool preserved = kept.TypeId != 0 && FieldHasSerializedLine(world, entity, schema, property);
+    const bool preserved = kept.TypeId != 0 && (!kept.NamedEntities.empty() ||
+                                                SerializedFieldValue(world, entity, schema, property).has_value());
     if (preserved)
         world.GetUnresolvedComponents().AddField(entity, std::move(kept));
 
     if (degradation)
         degradation->skips.push_back(SceneDegradation::Skip{entityId, authoredComponent, authoredProperty,
                                                             std::move(message), ownerFile, authored.line, preserved,
-                                                            entity, typeId});
+                                                            entity, RowComponentType(world, entity, typeId)});
 }
+
+// Adds each line of `component` that names no entity of the scene to `refusedLines`, in the order of the block. Call it
+// after the block applied. The report of a block has the ids without their lines, so each line applies again alone.
+static void RefuseLinesOfUnknownEntities(ECS::World& world, const SceneReadContext& ctx,
+                                         const ISceneComponentSchema& schema, ECS::EntityHandle entity,
+                                         const SceneDoc::ComponentProps& component,
+                                         std::vector<RefusedLine>& refusedLines)
+{
+    const std::string& authoredComponent = !component.originalName.empty() ? component.originalName : component.name;
+    std::vector<std::string> unknownFields; // the block reported them already
+    std::vector<std::string> unknownEntityIds;
+    ctx.UnknownFields = &unknownFields;
+    ctx.UnknownEntityIds = &unknownEntityIds;
+    for (std::size_t index = 0; index < component.props.size(); ++index)
+    {
+        if (std::ranges::find(refusedLines, index, &RefusedLine::Index) != refusedLines.end())
+            continue;
+        const auto& line = component.props[index];
+        std::string error;
+        unknownEntityIds.clear();
+        (void)schema.ApplyProperty(world, entity, ctx, line.first, line.second.value, &error);
+        if (!unknownEntityIds.empty())
+            refusedLines.push_back(
+                {index, UnknownEntityMessage(authoredComponent, AuthoredField(line), unknownEntityIds.front())});
+    }
+    ctx.UnknownFields = nullptr;
+    ctx.UnknownEntityIds = nullptr;
+    std::ranges::sort(refusedLines, {}, &RefusedLine::Index);
+}
+
+bool ApplySceneLines(ECS::World& world, ECS::EntityHandle entity, const ISceneComponentSchema& schema,
+                     std::string_view component, std::span<const std::pair<std::string, std::string>> lines,
+                     std::vector<std::string>& outUnknownFields, std::string& outError)
+{
+    std::unordered_map<std::string, ECS::EntityHandle> entityById;
+    for (const auto& [named, id] : IdsOfNextSave(world))
+        entityById.emplace(id, named);
+    SceneDoc::ComponentProps block{ToLowerAscii(component), std::string(component), {}};
+    for (const auto& [field, value] : lines)
+        block.props.push_back({ToLowerAscii(field), {value, 0, field}});
+    std::vector<std::pair<std::string_view, std::string_view>> pairs;
+    pairs.reserve(block.props.size());
+    for (const auto& [field, value] : block.props)
+        pairs.emplace_back(field, value.value);
+
+    std::vector<std::string> unknownEntityIds;
+    SceneReadContext context{};
+    context.EntityIdMap = &entityById;
+    context.TargetWorld = &world;
+    context.UnknownFields = &outUnknownFields;
+    context.UnknownEntityIds = &unknownEntityIds;
+    std::size_t failedIndex = 0;
+    if (!schema.ApplyProperties(world, entity, context, pairs, &outError, &failedIndex))
+        return false;
+    // A kept line whose field the component does not have still waits for it.
+    std::erase_if(block.props, [&outUnknownFields](const auto& line)
+                  { return std::ranges::find(outUnknownFields, line.first) != outUnknownFields.end(); });
+    const ECS::ComponentTypeId typeId = schema.GetOwnedComponentType();
+    DiscardKeptLinesOf(world, entity, typeId, block);
+    if (unknownEntityIds.empty())
+        return true;
+    std::vector<RefusedLine> links;
+    RefuseLinesOfUnknownEntities(world, context, schema, entity, block, links);
+    for (RefusedLine& link : links)
+        KeepRefusedLine(world, context, schema, entity, typeId, block, block.props[link.Index], std::move(link.Error),
+                        {}, {}, nullptr);
+    return true;
+}
+
+// What the lines of one component block did not give.
+struct BlockRefusal
+{
+    std::string FirstField; // the authored name of the first field whose line was refused, or empty
+    std::vector<std::string> UnknownEntityIds;
+};
+
+// A component block that named an entity which was not in the world yet: an object of a subscene.
+struct ComponentBlockToRepeat
+{
+    const ISceneComponentSchema* Schema = nullptr; // null for a component whose type is not registered
+    ECS::EntityHandle Entity;
+    SceneDoc::ComponentProps Lines;
+    std::string EntityId;
+    int HeaderLine = 0;
+    bool Overrides = false; // the entity had the component before the block, for example from its prefab
+    std::vector<std::string> UnknownEntityIds;
+};
 
 // Apply one component's authored properties, tolerating individual failures.
 //
 // The grouped apply runs first and is the only path a clean scene takes. When it fails, the lines that the schema
-// refuses from their keys alone (FindLinesRefusedByKey) get a row each and the other lines apply as a block; else each
-// line applies alone, and a line that fails gets a row and keeps its text for a save that writes its field.
+// refuses from their keys alone (FindLinesRefusedByKey), or for their values, get a row each and keep their text for a
+// save that writes their field. The other lines apply as a block.
 //
-// Re-applying individually is what makes the good data survive: the grouped apply parses into a
-// scratch byte buffer and discards it on the first bad value, so a single unknown enumerator would
-// otherwise cost the component EVERY one of its fields, not just the offending one.
-static void ApplyComponentPropertiesTolerantly(ECS::World& world, const SceneReadContext& ctx,
-                                               const ISceneComponentSchema& schema, ECS::EntityHandle h,
-                                               ECS::ComponentTypeId typeId, const SceneDoc::ComponentProps& comp,
-                                               const std::string& entityId,
-                                               const std::filesystem::path& ownerFile,
-                                               SceneDegradation* degradation)
+// The second apply is what makes the good data survive: the grouped apply parses into a scratch byte buffer and
+// discards it on the first bad value, so a single unknown enumerator would otherwise cost the component EVERY one of
+// its fields, not just the offending one. It is a block again, because some lines apply only together.
+//
+// A line for a field that the component does not have is not a refused line.
+static BlockRefusal ApplyComponentPropertiesTolerantly(ECS::World& world, const SceneReadContext& ctx,
+                                                       const ISceneComponentSchema& schema, ECS::EntityHandle h,
+                                                       ECS::ComponentTypeId typeId,
+                                                       const SceneDoc::ComponentProps& comp,
+                                                       const std::string& entityId,
+                                                       const std::filesystem::path& ownerFile,
+                                                       SceneDegradation* degradation)
 {
-    std::vector<std::pair<std::string_view, std::string_view>> pairs;
+    Memory::ScratchScope scratch;
+    std::pmr::vector<std::pair<std::string_view, std::string_view>> pairs(&scratch.Resource());
     pairs.reserve(comp.props.size());
     for (const auto& propKv : comp.props)
         pairs.emplace_back(propKv.first, propKv.second.value);
 
     // A property name the component has no field for comes back through ctx.UnknownFields and goes
     // to the load report (KeepUnknownFields); the rest of the block still applies. An entity id that
-    // names no entity of the scene comes back through ctx.UnknownEntityIds, and the pass below finds its line.
+    // names no entity of the scene comes back through ctx.UnknownEntityIds (RefuseLinesOfUnknownEntities).
     std::vector<std::string> unknownFields;
     std::vector<std::string> unknownEntityIds;
     ctx.UnknownFields = &unknownFields;
@@ -3105,9 +3692,9 @@ static void ApplyComponentPropertiesTolerantly(ECS::World& world, const SceneRea
     if (schema.ApplyProperties(world, h, ctx, pairs, &err, &failedIndex) && unknownEntityIds.empty())
     {
         ctx.UnknownFields = nullptr;
-        ctx.UnknownEntityIds = nullptr;
         KeepUnknownFields(world, ctx, unknownFields, comp, entityId, ownerFile, h, typeId, degradation);
-        return;
+        ctx.UnknownEntityIds = nullptr;
+        return {{}, std::move(unknownEntityIds)};
     }
 
     // A group refused for the keys of its lines read no value and wrote nothing. The block without the refused
@@ -3124,34 +3711,109 @@ static void ApplyComponentPropertiesTolerantly(ECS::World& world, const SceneRea
             if (std::ranges::find(refused, index) == refused.end())
                 withoutRefused.props.push_back(comp.props[index]);
         }
-        ApplyComponentPropertiesTolerantly(world, ctx, schema, h, typeId, withoutRefused, entityId, ownerFile,
-                                           degradation);
+        BlockRefusal rest = ApplyComponentPropertiesTolerantly(world, ctx, schema, h, typeId, withoutRefused, entityId,
+                                                               ownerFile, degradation);
         for (const std::size_t index : refused)
-            KeepRefusedLine(world, schema, h, typeId, comp, comp.props[index], refusal, entityId, ownerFile,
+            KeepRefusedLine(world, ctx, schema, h, typeId, comp, comp.props[index], refusal, entityId, ownerFile,
                             degradation);
-        return;
+        return {AuthoredField(comp.props[refused.front()]), std::move(rest.UnknownEntityIds)};
     }
 
-    // The grouped apply stopped at a malformed value or met an unknown entity id; the pass below meets
-    // every unknown name again.
-    unknownFields.clear();
-    const std::string& authoredComp = !comp.originalName.empty() ? comp.originalName : comp.name;
-    for (const auto& propKv : comp.props)
-    {
-        unknownEntityIds.clear();
-        std::string propErr;
-        const bool applied = schema.ApplyProperty(world, h, ctx, propKv.first, propKv.second.value, &propErr);
-        if (applied && unknownEntityIds.empty())
-            continue;
-        if (applied)
-            propErr = UnknownEntityMessage(
-                authoredComp, !propKv.second.originalKey.empty() ? propKv.second.originalKey : propKv.first,
-                unknownEntityIds.front());
-        KeepRefusedLine(world, schema, h, typeId, comp, propKv, std::move(propErr), entityId, ownerFile, degradation);
-    }
+    std::vector<RefusedLine> refusedLines = ApplyAcceptedLines(schema, world, h, ctx, pairs);
     ctx.UnknownFields = nullptr;
     ctx.UnknownEntityIds = nullptr;
+    if (!unknownEntityIds.empty())
+        RefuseLinesOfUnknownEntities(world, ctx, schema, h, comp, refusedLines);
+    for (auto& [index, message] : refusedLines)
+        KeepRefusedLine(world, ctx, schema, h, typeId, comp, comp.props[index], std::move(message), entityId,
+                        ownerFile, degradation);
+    ctx.UnknownEntityIds = &unknownEntityIds;
     KeepUnknownFields(world, ctx, unknownFields, comp, entityId, ownerFile, h, typeId, degradation);
+    ctx.UnknownEntityIds = nullptr;
+    return {refusedLines.empty() ? std::string() : AuthoredField(comp.props[refusedLines.front().Index]),
+            std::move(unknownEntityIds)};
+}
+
+// Removes from `lines` each line of which `entity` loses nothing when a save writes `savedLines`: a default value, a
+// second spelling of a field that a save writes, or a value that a line of the save replaced. A line whose value goes
+// to a store beside the component stays, because the bytes do not show it.
+static void RemoveLinesThatALoadOfTheSaveGives(const ECS::World& world, ECS::EntityHandle entity,
+                                               const ISceneComponentSchema& schema, ECS::ComponentTypeId typeId,
+                                               const SceneReadContext& ctx,
+                                               const std::vector<std::string>& savedLines,
+                                               std::vector<const std::pair<std::string, SceneDoc::PropValue>*>& lines)
+{
+    if (lines.empty() || schema.KeepsValuesInStore())
+        return;
+    ECS::World scratch;
+    const ECS::EntityHandle loaded = scratch.CreateEntity();
+    std::string error;
+    if (!schema.AddDefault(scratch, loaded, &error))
+        return;
+    for (const std::string& line : savedLines)
+    {
+        std::string name, property, value;
+        if (ParseComponentLine(line, name, property, value))
+            schema.ApplyProperty(scratch, loaded, ctx, property, value, &error);
+    }
+    std::vector<std::uint8_t> held;
+    std::vector<std::uint8_t> saved;
+    if (!world.CaptureComponentBytes(entity, typeId, held) || !scratch.CaptureComponentBytes(loaded, typeId, saved) ||
+        held.size() != saved.size())
+        return;
+    std::vector<std::uint8_t> written;
+    std::erase_if(lines, [&](const auto* line) {
+        if (!scratch.ApplyComponentBytesImmediate(loaded, typeId, saved) ||
+            !schema.ApplyProperty(scratch, loaded, ctx, line->first, line->second.value, &error) ||
+            !scratch.CaptureComponentBytes(loaded, typeId, written))
+            return false;
+        // The line can also write the field of another line: only a field that the save gives another value is lost.
+        for (std::size_t index = 0; index < saved.size(); ++index)
+            if (written[index] != saved[index] && held[index] != saved[index])
+                return false;
+        return true;
+    });
+}
+
+// Gives a row to each line of `component` that applied, but whose value a save loses. The load refused the line of
+// `refusedField` in the same block, and a line can depend on it: a save writes the radius of a planet only when the
+// domain of the terrain is a sphere, so a refused domain takes the radius out of the file. `firstRow` is the first row
+// of the block. `overrides` says that the entity had the component before the block, for example from its prefab: a
+// save then compares every field, and each line that it does not write counts, because the prefab can have any value.
+static void RecordLinesThatASaveLoses(const ECS::World& world, const SceneReadContext& ctx,
+                                      const ISceneComponentSchema& schema, ECS::EntityHandle entity,
+                                      ECS::ComponentTypeId typeId, const SceneDoc::ComponentProps& component,
+                                      std::string_view refusedField, bool overrides, const std::string& entityId,
+                                      const std::filesystem::path& ownerFile, std::size_t firstRow,
+                                      SceneDegradation& degradation)
+{
+    if (!world.HasComponent(entity, typeId))
+        return;
+    const std::vector<std::string> savedLines = SerializedLines(world, entity, schema, /*everyField=*/overrides);
+    FlatSet<std::string> accounted; // the fields that a save writes or that have a row
+    for (const std::string& line : savedLines)
+    {
+        std::string name, property, value;
+        if (ParseComponentLine(line, name, property, value))
+            accounted.Insert(property);
+    }
+    for (std::size_t row = firstRow; row < degradation.skips.size(); ++row)
+        accounted.Insert(ToLowerAscii(degradation.skips[row].field));
+
+    std::vector<const std::pair<std::string, SceneDoc::PropValue>*> lost;
+    for (const auto& line : component.props)
+        if (!accounted.Contains(line.first))
+            lost.push_back(&line);
+    if (!overrides)
+        RemoveLinesThatALoadOfTheSaveGives(world, entity, schema, typeId, ctx, savedLines, lost);
+
+    const std::string& authoredComponent = !component.originalName.empty() ? component.originalName : component.name;
+    for (const auto* line : lost)
+        degradation.skips.push_back(SceneDegradation::Skip{
+            entityId, authoredComponent, AuthoredField(*line),
+            std::format("a save leaves this line out while the line '{}.{}' does not apply: correct that line first",
+                        authoredComponent, refusedField),
+            ownerFile, line->second.line, /*preserved=*/false, entity, typeId});
 }
 
 // Records in `kept` the entity that each quoted value of its lines names in the load's scope (`ctx`),
@@ -3162,7 +3824,42 @@ static void RecordNamedEntities(const SceneReadContext& ctx, ECS::PreservedCompo
         RecordNamedEntity(ctx, value, kept.NamedEntities);
 }
 
-// A component block whose name resolves to no schema. Three cases, told apart through the field
+// The reason that the last error about each name that is not clear gave, by the name in lower case. Main thread only.
+static FlatMap<std::string, std::string>& ReportedUnclearNames()
+{
+    static FlatMap<std::string, std::string> s;
+    return s;
+}
+
+bool IsUnclearNameReported(std::string_view name, std::string_view reason)
+{
+    const std::string* reported = ReportedUnclearNames().Find(ToLowerAscii(name));
+    return reported && *reported == reason;
+}
+
+void ReportUnclearComponentName(std::string_view name, std::string_view reason, std::string_view entityLabel)
+{
+    ReportedUnclearNames().InsertOrAssign(ToLowerAscii(name), std::string(reason));
+    Logger::Log::Error("The scene names '{}', and {}. Write the full name in the file, or rename one component. The "
+                       "lines of '{}' (first on '{}') do nothing until then, and a save writes them back",
+                       name, reason, name, entityLabel);
+}
+
+// Whether an entity of `world` keeps a component with the name `name`, in any letter case.
+static bool KeepsComponentNamed(const ECS::World& world, std::string_view name)
+{
+    const ECS::UnresolvedComponentStore* store = world.TryGetUnresolvedComponents();
+    if (!store)
+        return false;
+    for (const auto& [entity, components] : store->Map())
+        for (const ECS::PreservedComponent& kept : components)
+            if (EqualsIgnoreCase(kept.Name, name))
+                return true;
+    return false;
+}
+
+// A component block whose name resolves to no schema. Four cases: a short name that several components of the game
+// have is not clear -> PRESERVE it, with one error for the name; the others are told apart through the field
 // registry: a name resolving to no registered type is genuinely unknown (a user module not loaded
 // yet, or a foreign component) -> PRESERVE verbatim so a save round-trips it and the editor
 // re-applies it once the type registers; a registered [DoNotSerialize] type (worldtransform,
@@ -3179,8 +3876,12 @@ void PreserveOrDropUnhandledComponent(ECS::World& world, const SceneReadContext&
     // Preservation and messages echo the AUTHORED spelling: the lowered form is a matching key,
     // and re-emitting it would case-normalize the user's file.
     const std::string& authoredName = !comp.originalName.empty() ? comp.originalName : compName;
+    const std::string unclear = SceneSchemaRegistry::DescribeUnclearName(compName);
     const ECS::ComponentTypeId tid = ECS::ComponentFieldRegistry::FindByName(compName);
-    if (tid == 0)
+    const bool isUnsaved = tid != 0 && ECS::ComponentFieldRegistry::IsComponentDoNotSerialize(tid);
+    const ISceneComponentSchema* owner = tid != 0 ? SceneSchemaRegistry::FindForComponentType(tid) : nullptr;
+    // FindByName also takes the end of a full name, which a scene does not: such a block names no component.
+    if (!unclear.empty() || (!isUnsaved && !owner))
     {
         ECS::PreservedComponent pc;
         pc.Name = authoredName;
@@ -3188,8 +3889,29 @@ void PreserveOrDropUnhandledComponent(ECS::World& world, const SceneReadContext&
         for (const auto& propKv : comp.props)
             pc.Props.emplace_back(!propKv.second.originalKey.empty() ? propKv.second.originalKey
                                                                      : propKv.first,
-                                  propKv.second.value);
+                                  WithAssetReferences(ctx, propKv.second.value));
+        std::vector<std::string> unknownEntityIds;
+        ctx.UnknownEntityIds = &unknownEntityIds;
         RecordNamedEntities(ctx, pc);
+        ctx.UnknownEntityIds = nullptr;
+        if (ctx.BlocksToRepeat && !unknownEntityIds.empty())
+            ctx.BlocksToRepeat->push_back({nullptr, h, comp, entityId, 0, false, std::move(unknownEntityIds)});
+        if (!unclear.empty())
+        {
+            if (!KeepsComponentNamed(world, authoredName))
+                ReportUnclearComponentName(authoredName, unclear, entityId);
+            world.GetUnresolvedComponents().Add(h, std::move(pc));
+            return;
+        }
+        if (const std::string_view savedName = SceneSchemaRegistry::SchemaTokenForComponentType(tid);
+            !savedName.empty())
+        {
+            Logger::Log::Warning("Scene: no component has the full name '{}' (on '{}'): its values are kept and do "
+                                 "nothing. If you mean '{}', write that name in the scene",
+                                 pc.Name, entityId, savedName);
+            world.GetUnresolvedComponents().Add(h, std::move(pc));
+            return;
+        }
 #if GE_ENABLE_SCRIPTING
         Logger::Log::Warning("Scene: no registered type is named '{}' (on '{}'): its values are kept and "
                              "applied when a module that registers it loads; until then it does nothing, and if "
@@ -3207,36 +3929,64 @@ void PreserveOrDropUnhandledComponent(ECS::World& world, const SceneReadContext&
         world.GetUnresolvedComponents().Add(h, std::move(pc));
         return;
     }
-    if (ECS::ComponentFieldRegistry::IsComponentDoNotSerialize(tid))
+    if (isUnsaved)
     {
         Logger::Log::Debug("Scene: dropping non-serializable component '{}' in '{}'", compName,
-                           ownerFile.string());
+                           PathToNativeUtf8(ownerFile));
         return;
     }
-    const ISceneComponentSchema* owner = SceneSchemaRegistry::FindForComponentType(tid);
     Logger::Log::Warning("Scene: dropping '{}' on '{}' in '{}': this build saves the component as '{}', "
                          "whose block carries its data; resave the scene to clear the stale block",
-                         authoredName, entityId, ownerFile.string(),
-                         owner ? owner->GetComponentName() : std::string_view{});
+                         authoredName, entityId, PathToNativeUtf8(ownerFile), owner->GetComponentName());
 }
 
 // The key of the line that carries a component's switch, "Token.enabled = false". The parser
 // lowercases keys, so "Token.Enabled" reads the same.
 constexpr std::string_view kComponentSwitchKey = "enabled";
 
+// SetReadsEditorOnlyComponents. The host sets it at its start, before its first scene read, and sets it back to true
+// at its end.
+static std::atomic<bool> s_ReadsEditorOnlyComponents{true};
+
+void SetReadsEditorOnlyComponents(bool reads)
+{
+    s_ReadsEditorOnlyComponents.store(reads, std::memory_order_relaxed);
+}
+
+bool ReadsEditorOnlyComponents()
+{
+    return s_ReadsEditorOnlyComponents.load(std::memory_order_relaxed);
+}
+
+bool GameReadSkipsComponent(ECS::ComponentTypeId typeId)
+{
+    return !ReadsEditorOnlyComponents() &&
+           ECS::ComponentFieldRegistry::IsComponentEditorOnly(typeId);
+}
+
+// True when `entity` carries a Markup component block.
+static bool EntityCarriesMarkup(const SceneDoc::Entity& entity)
+{
+    return std::ranges::any_of(entity.components, [](const SceneDoc::ComponentProps& comp) {
+        return IsMarkupComponent(comp.name);
+    });
+}
+
 // Applies one authored component block. A component that switches through its
 // ECS::ComponentDisabled tag (ComponentRegistry::SwitchesThroughDisabledTag) has its switch line
 // taken out before the schema sees the block and applied once the component exists, so every
 // schema reads the switch the same way and none has to know about it. A switch line whose value
 // is not a bool stays in the block for the schema to refuse and the census to record. A block
-// with no properties, or none left once the switch line is out, adds the component's defaults.
-void ApplyComponentBlock(ECS::World& world, const SceneReadContext& ctx,
-                         const ISceneComponentSchema& schema, ECS::EntityHandle h,
-                         const SceneDoc::ComponentProps& authored, const std::string& entityId,
-                         const std::filesystem::path& ownerFile, int headerLine,
-                         SceneDegradation* degradation)
+// with no properties gives the component its defaults. One with the switch does that only when the
+// entity does not have the component.
+// `overrides` says that the entity had the component before the block.
+static void ApplyBlock(ECS::World& world, const SceneReadContext& ctx, const ISceneComponentSchema& schema,
+                       ECS::EntityHandle h, const SceneDoc::ComponentProps& authored, const std::string& entityId,
+                       const std::filesystem::path& ownerFile, int headerLine, bool overrides,
+                       SceneDegradation* degradation)
 {
-    const ECS::ComponentTypeId typeId = SceneSchemaRegistry::ComponentTypeForSchema(schema);
+    const ECS::ComponentTypeId typeId = schema.GetOwnedComponentType();
+    DiscardKeptLinesOf(world, h, typeId, authored);
     std::optional<bool> enabled;
     SceneDoc::ComponentProps withoutSwitch;
     const SceneDoc::ComponentProps* block = &authored;
@@ -3258,12 +4008,13 @@ void ApplyComponentBlock(ECS::World& world, const SceneReadContext& ctx,
         }
     }
 
-    // A block with no properties adds the component's defaults, and so does a block whose switch
-    // line was taken: the switch is the component's own state, so the component exists even when
-    // every other line of its block is refused, and a refused line has a component to be
-    // preserved against. Only a block nothing else will materialize records the failure as a
+    // A block with no properties gives the component its defaults. A block whose switch line was taken
+    // adds the component when it is not there: the switch is the component's own state, so the component
+    // exists even when every other line of its block is refused, and a refused line has a component to be
+    // preserved against. A component that is there keeps its values: a prefab instance that switches a
+    // component off names the switch alone. Only a block nothing else will materialize records the failure as a
     // drop — a component that cannot even be default-constructed has no text to preserve.
-    if (block->props.empty() || (enabled && !world.HasComponent(h, typeId)))
+    if (authored.props.empty() || (enabled && !world.HasComponent(h, typeId)))
     {
         std::string addErr;
         if (!schema.AddDefault(world, h, &addErr) && block->props.empty() && degradation)
@@ -3272,10 +4023,35 @@ void ApplyComponentBlock(ECS::World& world, const SceneReadContext& ctx,
                 addErr, ownerFile, headerLine, /*preserved=*/false, h});
     }
     if (!block->props.empty())
-        ApplyComponentPropertiesTolerantly(world, ctx, schema, h, typeId, *block, entityId, ownerFile, degradation);
+    {
+        const std::size_t firstRow = degradation ? degradation->skips.size() : 0;
+        BlockRefusal refusal = ApplyComponentPropertiesTolerantly(world, ctx, schema, h, typeId, *block, entityId,
+                                                                  ownerFile, degradation);
+        if (degradation && !refusal.FirstField.empty())
+            RecordLinesThatASaveLoses(world, ctx, schema, h, typeId, *block, refusal.FirstField, overrides, entityId,
+                                      ownerFile, firstRow, *degradation);
+        if (ctx.BlocksToRepeat && !refusal.UnknownEntityIds.empty())
+            ctx.BlocksToRepeat->push_back(
+                {&schema, h, authored, entityId, headerLine, overrides, std::move(refusal.UnknownEntityIds)});
+    }
 
     if (enabled && world.HasComponent(h, typeId))
         world.SetComponentEnabledImmediate(h, typeId, *enabled);
+}
+
+// ApplyBlock for the first apply of a block. In a game (GameReadSkipsComponent), the block of an editor-only component
+// adds nothing and records nothing.
+void ApplyComponentBlock(ECS::World& world, const SceneReadContext& ctx,
+                         const ISceneComponentSchema& schema, ECS::EntityHandle h,
+                         const SceneDoc::ComponentProps& authored, const std::string& entityId,
+                         const std::filesystem::path& ownerFile, int headerLine,
+                         SceneDegradation* degradation)
+{
+    const ECS::ComponentTypeId typeId = schema.GetOwnedComponentType();
+    if (GameReadSkipsComponent(typeId))
+        return;
+    ApplyBlock(world, ctx, schema, h, authored, entityId, ownerFile, headerLine, world.HasComponent(h, typeId),
+               degradation);
 }
 
 // Fills an absent or empty Name from `fallbackName` (the scene id, or the prefab's local id) through
@@ -3299,6 +4075,36 @@ void ApplyFallbackName(ECS::World& world, const SceneReadContext& ctx, ECS::Enti
     }
 }
 
+bool IsOlderBlock(std::span<const SceneDoc::ComponentProps> blocks, const SceneDoc::ComponentProps& block,
+                  const ISceneComponentSchema& schema)
+{
+    if (IsFullComponentName(block.name))
+        return false;
+    return std::ranges::any_of(blocks,
+                               [&schema](const SceneDoc::ComponentProps& other)
+                               {
+                                   if (!IsFullComponentName(other.name))
+                                       return false;
+                                   const ISceneComponentSchema* named = SceneSchemaRegistry::Find(other.name);
+                                   return named && named->GetOwnedComponentType() == schema.GetOwnedComponentType();
+                               });
+}
+
+void RecordOlderBlock(SceneDegradation* degradation, const std::string& entityId, const SceneDoc::ComponentProps& block,
+                      const ISceneComponentSchema& schema, const std::filesystem::path& ownerFile, int line,
+                      ECS::EntityHandle entity)
+{
+    if (!degradation)
+        return;
+    const std::string fullName = SceneSchemaRegistry::FullComponentName(schema.GetOwnedComponentType());
+    const std::string& name = block.originalName.empty() ? block.name : block.originalName;
+    degradation->skips.push_back(SceneDegradation::Skip{
+        entityId, name, {},
+        "the entity also has lines of '" + fullName + "', the same component, and they are newer. The lines of '" +
+            name + "' are not read. Delete them, or write their values under '" + fullName + "'.",
+        ownerFile, line, /*preserved=*/false, entity});
+}
+
 // Applies every component authored on one entity. Cannot fail: a component or property this binary
 // cannot apply is recorded in `degradation` and skipped, never propagated as a load failure.
 void ApplyEntityComponents(ECS::World& world,
@@ -3310,10 +4116,17 @@ void ApplyEntityComponents(ECS::World& world,
                            std::string_view fallbackName,
                            SceneDegradation* degradation)
 {
+    const bool skipMarkupOwned = !ReadsEditorOnlyComponents() && EntityCarriesMarkup(e);
     const std::size_t firstRow = degradation ? degradation->skips.size() : 0;
+    // A Name line that the load refuses is kept against the name that the entity gets in its place, so that name
+    // comes first.
+    if (std::ranges::any_of(e.components, [](const SceneDoc::ComponentProps& comp) { return comp.name == "name"; }))
+        ApplyFallbackName(world, ctx, h, fallbackName, entityId);
     for (const auto& comp : e.components)
     {
         const std::string& compName = comp.name;
+        if (skipMarkupOwned && IsMarkupOwnedComponent(compName))
+            continue;
         const auto* schema = SceneSchemaRegistry::Find(compName);
         if (!schema)
         {
@@ -3321,7 +4134,11 @@ void ApplyEntityComponents(ECS::World& world,
             continue;
         }
 
-        ApplyComponentBlock(world, ctx, *schema, h, comp, entityId, ownerFile, e.headerLine, degradation);
+        if (IsOlderBlock(e.components, comp, *schema))
+            RecordOlderBlock(degradation, entityId, comp, *schema, ownerFile,
+                             comp.props.empty() ? e.headerLine : comp.props.front().second.line, h);
+        else
+            ApplyComponentBlock(world, ctx, *schema, h, comp, entityId, ownerFile, e.headerLine, degradation);
     }
     RecordUnreadLines(e.unreadLines, entityId, ownerFile, h, firstRow, degradation);
 
@@ -3355,7 +4172,7 @@ static bool CreateSceneEntities(ECS::World& world,
         }
         out.created.push_back(h);
         out.idToEntity[fullId] = h;
-        world.AddComponentImmediate(h, MakeTag(fullId));
+        world.AddComponentImmediate(h, Components::MakeSceneEntityTag(fullId));
     }
     return true;
 }
@@ -3363,16 +4180,13 @@ static bool CreateSceneEntities(ECS::World& world,
 // Applies the component lines and the parent links of the entities that CreateSceneEntities made, from
 // out.created[firstCreated] on. It runs after the scene's prefab instances are placed, so an entity
 // field or a parent that names an instance member resolves against out.idToEntity like any other id.
-static bool ApplySceneEntities(ECS::World& world,
+static void ApplySceneEntities(ECS::World& world,
                                const SceneReadContext& ctx,
                                const std::filesystem::path& ownerFile,
                                const SceneDoc& doc,
                                const std::string& idPrefix,
                                std::size_t firstCreated,
-                               Instantiated& out,
-                               std::string* outError,
-                               std::filesystem::path* outErrorFile,
-                               int* outErrorLine,
+                               const Instantiated& out,
                                SceneDegradation* degradation)
 {
     SceneReadContext applyCtx = ctx;
@@ -3390,28 +4204,12 @@ static bool ApplySceneEntities(ECS::World& world,
     {
         const SceneDoc::Entity& e = doc.entities[i];
         const ECS::EntityHandle h = out.created[firstCreated + i];
-        if (!e.parent)
-        {
+        if (e.parent)
+            LinkToParent(world, {h, e.id, *e.parent, e.headerLine, idPrefix + e.id}, applyCtx, doc, ownerFile,
+                         degradation);
+        else
             world.RemoveComponentImmediate<Components::Parent>(h);
-            continue;
-        }
-        const std::string parentId = idPrefix + *e.parent;
-        auto it = out.idToEntity.find(parentId);
-        if (it == out.idToEntity.end())
-        {
-            if (outError)
-                *outError = "Missing parent '" + parentId + "'";
-            if (outErrorFile)
-                *outErrorFile = ownerFile;
-            if (outErrorLine)
-                *outErrorLine = e.headerLine;
-            return false;
-        }
-        Components::Parent p{};
-        p.Entity = it->second;
-        world.AddComponentImmediate(h, p);
     }
-    return true;
 }
 
 // Joins a path or an address and an id with '.'; an empty head leaves the id alone.
@@ -3427,31 +4225,24 @@ std::string JoinPath(std::string_view head, std::string_view id)
     return joined;
 }
 
-// The last id of a path or of a scene identity: the text after '~' in the hashed form, else after
-// the last '.'.
-std::string_view LastIdOf(std::string_view pathOrTag)
+// True when `memberAddress` is `address` or the address of an entity under it.
+bool IsAtOrUnder(std::string_view memberAddress, std::string_view address)
 {
-    if (const std::size_t tilde = pathOrTag.rfind('~'); tilde != std::string_view::npos)
-        return pathOrTag.substr(tilde + 1);
-    if (const std::size_t dot = pathOrTag.rfind('.'); dot != std::string_view::npos)
-        return pathOrTag.substr(dot + 1);
-    return pathOrTag;
+    return memberAddress.starts_with(address) &&
+           (memberAddress.size() == address.size() || memberAddress[address.size()] == '.');
 }
 
-// The scene identity of the entity at `path` (the instance id and the entity's address, joined by
-// '.'): the path itself when SceneEntityTag holds it, else 16 hex digits of the path's hash, '~'
-// and the entity's own id.
-std::string SceneTagForPath(std::string_view path)
+// The last id of a path or of a scene identity: the text after the last '.'.
+std::string_view LastIdOf(std::string_view pathOrTag)
 {
-    if (path.size() <= kMaxSceneTagLength)
-        return std::string(path);
-    return std::format("{:016x}~{}", Hashing::Fnv1a64(path), LastIdOf(path));
+    const std::size_t separator = pathOrTag.rfind('.');
+    return separator == std::string_view::npos ? pathOrTag : pathOrTag.substr(separator + 1);
 }
 
 // True when `tag` is the scene identity of an entity inside a prefab instance.
 bool IsMemberTag(std::string_view tag)
 {
-    return tag.find_first_of(".~") != std::string_view::npos;
+    return tag.find('.') != std::string_view::npos;
 }
 
 std::string DescribeEntity(const ECS::World& world, ECS::EntityHandle entity)
@@ -3503,23 +4294,19 @@ SceneReadContext MakeDocumentLoadContext(ECS::World& world, const std::filesyste
     return ctx;
 }
 
-static void ApplyOffsetToRoots(ECS::World& world, const Instantiated& inst, const Mathematics::Vector3& offset)
+// Moves the objects of `inst` by `offset`. An object under one with a Transform moves with it. One under an object that
+// has none, such as the root of a subscene in the subscene, stands at its own place in the world. The Transform of an
+// object that lost its parent is relative to that parent.
+static void ApplyOffset(ECS::World& world, const Instantiated& inst, const Mathematics::Vector3& offset)
 {
-    FastHashSet<ECS::EntityHandle, ECS::EntityHandleHash> createdIds;
-    createdIds.reserve(inst.created.size());
-    for (auto h : inst.created)
-        createdIds.insert(h);
-
-    for (auto h : inst.created)
+    for (const ECS::EntityHandle entity : inst.created)
     {
-        auto* parent = world.GetComponent<Components::Parent>(h);
-        const bool hasLocalParent = parent && parent->Entity.IsValid() && createdIds.count(parent->Entity) > 0;
-        if (hasLocalParent)
+        const auto* parent = world.GetComponent<Components::Parent>(entity);
+        if ((parent && world.HasComponent<Components::Transform>(parent->Entity)) ||
+            world.HasComponent<Components::SceneLostParent>(entity))
             continue;
-        auto* t = world.GetComponentForWrite<Components::Transform>(h);
-        if (!t)
-            continue;
-        t->Translate(offset.x, offset.y, offset.z);
+        if (auto* transform = world.GetComponentForWrite<Components::Transform>(entity))
+            transform->Translate(offset.x, offset.y, offset.z);
     }
 }
 
@@ -3543,6 +4330,126 @@ static void ParentRootsTo(ECS::World& world, const Instantiated& inst, ECS::Enti
     }
 }
 
+// Puts the load-report rows `now`, of a second apply of the lines `lines` of `file`, in the places of the first ones,
+// which are among the rows [first, end). A line without a row in `now` applied, so its first row goes. A line that only
+// the second apply refused, because its schema asks the named entity, gets its row at the end of the range.
+static void ReplaceRowsOfLines(std::vector<SceneDegradation::Skip>& rows, std::size_t first, std::size_t end,
+                               const std::filesystem::path& file, const FlatSet<int>& lines,
+                               std::vector<SceneDegradation::Skip>& now)
+{
+    FlatMap<int, SceneDegradation::Skip*> nowByLine;
+    for (SceneDegradation::Skip& row : now)
+        nowByLine.InsertOrAssign(row.line, &row);
+    std::size_t kept = first;
+    for (std::size_t index = first; index < end; ++index)
+    {
+        SceneDegradation::Skip* row = &rows[index];
+        if (row->file == file && lines.Contains(row->line))
+        {
+            SceneDegradation::Skip** const replacement = nowByLine.Find(row->line);
+            if (!replacement)
+                continue;
+            row = *replacement;
+            nowByLine.Erase(row->line);
+        }
+        if (row != &rows[kept])
+            rows[kept] = std::move(*row);
+        ++kept;
+    }
+    rows.erase(rows.begin() + static_cast<std::ptrdiff_t>(kept), rows.begin() + static_cast<std::ptrdiff_t>(end));
+    for (SceneDegradation::Skip& row : now)
+        if (nowByLine.Contains(row.line))
+            rows.insert(rows.begin() + static_cast<std::ptrdiff_t>(kept++), std::move(row));
+}
+
+// Gives the kept lines of `block`, a block whose type is not registered, the entities that they name now. The last
+// component of its name on the entity keeps them, and UnresolvedComponentStore::Add can have put them into the one of a
+// prefab. They get a component of their own then: an id in them can name another entity in the file of the prefab.
+static void AddNamedEntities(ECS::World& world, const SceneReadContext& ctx,
+                             const ComponentBlockToRepeat& block)
+{
+    const auto entry = world.GetUnresolvedComponents().Map().find(block.Entity);
+    if (entry == world.GetUnresolvedComponents().Map().end())
+        return;
+    std::vector<ECS::PreservedComponent>& components = entry->second;
+    const auto kept = std::find_if(components.rbegin(), components.rend(),
+                                   [&block](const ECS::PreservedComponent& component)
+                                   { return EqualsIgnoreCase(component.Name, block.Lines.name); });
+    // A later line with the full name of a component can have taken the kept lines (TakeKeptComponentsAs).
+    if (kept == components.rend())
+        return;
+    ECS::PreservedComponent own;
+    own.Name = kept->Name;
+    for (const auto& [property, line] : block.Lines.props)
+    {
+        const auto held = std::ranges::find_if(kept->Props, [&property](const auto& other)
+                                               { return EqualsIgnoreCase(other.first, property); });
+        if (held == kept->Props.end())
+            continue;
+        own.Props.push_back(std::move(*held));
+        kept->Props.erase(held);
+    }
+    RecordNamedEntities(ctx, own);
+    if (kept->Props.empty())
+        *kept = std::move(own);
+    else
+        components.push_back(std::move(own));
+}
+
+// Applies again each of `blocks`, of `sceneFile`, that names an entity of `ctx` or an id of a subscene: its first apply
+// did not know the subscenes. The load-report rows of the first apply are among the rows [firstRow, endRow).
+static void RepeatBlocks(ECS::World& world, const SceneReadContext& ctx, const std::filesystem::path& sceneFile,
+                         const std::vector<ComponentBlockToRepeat>& blocks, std::size_t firstRow, std::size_t endRow,
+                         SceneDegradation* degradation)
+{
+    SceneDegradation repeated;
+    FlatSet<int> repeatedLines;
+    for (const ComponentBlockToRepeat& block : blocks)
+    {
+        if (std::ranges::none_of(block.UnknownEntityIds, [&ctx](const std::string& id)
+                                 { return ctx.EntityIdMap->contains(ctx.EntityIdPrefix + id) ||
+                                          SubsceneOfId(ctx, id); }))
+            continue;
+        if (!block.Schema)
+        {
+            AddNamedEntities(world, ctx, block);
+            continue;
+        }
+        ApplyBlock(world, ctx, *block.Schema, block.Entity, block.Lines, block.EntityId, sceneFile, block.HeaderLine,
+                   block.Overrides, &repeated);
+        for (const auto& [property, value] : block.Lines.props)
+            repeatedLines.Insert(value.line);
+    }
+    if (degradation)
+        ReplaceRowsOfLines(degradation->skips, firstRow, endRow, sceneFile, repeatedLines, repeated.skips);
+}
+
+std::string FaultText(const SceneIOError& fault, const std::filesystem::path& projectRoot)
+{
+    if (fault.file.empty())
+        return fault.message;
+    const std::filesystem::path relative = RelativePathUnderRoot(fault.file, projectRoot);
+    return PathToUtf8(relative.empty() ? fault.file : relative) +
+           (fault.line > 0 ? ":" + std::to_string(fault.line) : std::string()) + ": " + fault.message;
+}
+
+void ReportLostFile(std::string_view effect, const SceneIOError& fault, const std::string& id, ECS::EntityHandle root,
+                    const std::filesystem::path& ownerFile, int line, const std::filesystem::path& projectRoot,
+                    SceneDegradation* degradation)
+{
+    if (!degradation)
+        return;
+    SceneDegradation::Skip row;
+    row.entityId = id;
+    row.message = std::string(effect) + FaultText(fault, projectRoot);
+    row.file = ownerFile;
+    row.line = line;
+    row.preserved = true;
+    row.entityHandle = root;
+    row.kind = SceneDegradation::SkipKind::LostFile;
+    degradation->skips.push_back(std::move(row));
+}
+
 static bool LoadParsedIntoWorld(ECS::World& world,
                                 const std::filesystem::path& sceneFilePath,
                                 const SceneDoc& doc,
@@ -3553,36 +4460,16 @@ static bool LoadParsedIntoWorld(ECS::World& world,
                                 std::string* outError,
                                 std::filesystem::path* outErrorFile,
                                 int* outErrorLine,
-                                SceneDegradation* degradation)
+                                SceneDegradation* degradation);
+
+// Places each [subscene] of `doc`: a root entity, with the objects of its file under it. `idsOfSubscenes` gets the ids
+// of each one. False when the world has no room for more entities.
+static bool PlaceSubscenes(ECS::World& world, const SceneReadContext& sceneCtx,
+                           const std::filesystem::path& sceneFilePath, const SceneDoc& doc,
+                           const SceneLoadOptions& options, const std::string& idPrefix, PrefabPlacement& placement,
+                           Instantiated& out, EntityByFileName& idsOfSubscenes, const LoadFailure& failure,
+                           SceneDegradation* degradation)
 {
-    // Build the per-load context. Threaded through schema dispatch and
-    // SceneIO helpers (TryResolveAssetReference et al) by const reference.
-    SceneReadContext localCtx = MakeDocumentLoadContext(world, sceneFilePath, doc, options);
-
-    // The scene's own entities, then its prefab instances, then the lines of its own entities: an entity
-    // field or a parent of a scene entity can name an instance member.
-    const std::size_t firstCreated = out.created.size();
-    if (!CreateSceneEntities(world, sceneFilePath, doc, idPrefix, out, outError, outErrorFile, outErrorLine))
-        return false;
-
-    const std::size_t instanceRows = degradation ? degradation->skips.size() : 0;
-    if (!PlaceSceneInstances(placement, localCtx, sceneFilePath, doc, idPrefix, out,
-                             LoadFailure{outError, outErrorFile, outErrorLine}))
-        return false;
-
-    const std::size_t entityRows = degradation ? degradation->skips.size() : 0;
-    if (!ApplySceneEntities(world, localCtx, sceneFilePath, doc, idPrefix, firstCreated, out, outError, outErrorFile,
-                            outErrorLine, degradation))
-        return false;
-    // The load report lists the rows of the scene's own entities ahead of the rows of its instances.
-    if (degradation)
-    {
-        std::vector<SceneDegradation::Skip>& skips = degradation->skips;
-        std::rotate(skips.begin() + static_cast<std::ptrdiff_t>(instanceRows),
-                    skips.begin() + static_cast<std::ptrdiff_t>(entityRows), skips.end());
-    }
-
-    // Subscenes
     for (const auto& ss : doc.subscenes)
     {
         auto rit = doc.resources.find(ss.sourceResourceId);
@@ -3592,16 +4479,10 @@ static bool LoadParsedIntoWorld(ECS::World& world,
         // Represent the subscene instance itself as a root entity (useful for editor hierarchy + re-serialization).
         ECS::EntityHandle subsceneRoot = world.CreateEntity();
         if (!subsceneRoot.IsValid())
-        {
-            if (outError)
-                *outError = "The subscene \"" + ss.id + "\" is not placed: " + world.DescribeCreateRefusal();
-            if (outErrorFile)
-                *outErrorFile = sceneFilePath;
-            if (outErrorLine)
-                *outErrorLine = ss.headerLine;
-            return false;
-        }
-        world.AddComponentImmediate(subsceneRoot, MakeTag(idPrefix + ss.id));
+            return failure.Fail(sceneFilePath, ss.headerLine,
+                                "The subscene \"" + ss.id + "\" is not placed: " + world.DescribeCreateRefusal());
+        const std::string subsceneId = idPrefix + ss.id;
+        world.AddComponentImmediate(subsceneRoot, Components::MakeSceneEntityTag(subsceneId));
         {
             Components::SceneSubsceneInstance inst{};
             std::memset(inst.sourcePath, 0, sizeof(inst.sourcePath));
@@ -3626,37 +4507,122 @@ static bool LoadParsedIntoWorld(ECS::World& world,
             inst.offsetY = ss.offset.y;
             inst.offsetZ = ss.offset.z;
             world.AddComponentImmediate(subsceneRoot, inst);
+            if (ss.place)
+                world.AddComponentImmediate(subsceneRoot, Components::HierarchyOrder{*ss.place});
             if (!ss.enabled)
-                ECS::Entity(&world, subsceneRoot).SetEnabled<Components::SceneSubsceneInstance>(false);
+                world.AddComponentImmediate(subsceneRoot, ECS::Disabled{});
         }
         out.created.push_back(subsceneRoot);
-        out.idToEntity[idPrefix + ss.id] = subsceneRoot;
+        idsOfSubscenes.emplace(subsceneId, subsceneRoot);
+        if (ss.parent)
+            sceneCtx.ChildrenToLink->push_back({subsceneRoot, ss.id, *ss.parent, ss.headerLine, subsceneId});
 
-        if (!ss.enabled)
-            continue;
-
-        const std::filesystem::path subPath = localCtx.ResourceAbsPathById.at(ss.sourceResourceId).lexically_normal();
-        const auto* source = placement.files->Sources.Find(subPath.generic_string());
-        if (!source)
+        if (ss.readError)
         {
-            ReportUnreadableResource("Subscene", rit->second, subPath, options.Read.ProjectRoot, sceneFilePath,
-                                     ss.headerLine, outError, outErrorFile, outErrorLine);
-            return false;
+            ReportLostFile("the subscene has no objects, because its file did not load: ", *ss.readError, subsceneId,
+                           subsceneRoot, sceneFilePath, ss.headerLine, options.Read.ProjectRoot, degradation);
+            continue;
         }
-        const SceneDoc& subDoc = **source;
+        const std::filesystem::path subPath = sceneCtx.ResourceAbsPathById.at(ss.sourceResourceId).lexically_normal();
+        const std::shared_ptr<const SceneDoc>* source = placement.files->Sources.Find(PathToUtf8(subPath));
+        assert(source && "The read has a source or a readError for each subscene");
 
         Instantiated subInst{};
-        const std::string subPrefix = idPrefix + ss.id + ".";
-        if (!LoadParsedIntoWorld(world, subPath, subDoc, options, subPrefix, placement, subInst, outError, outErrorFile, outErrorLine, degradation))
-            return false;
-        if (ss.hasOffset)
-            ApplyOffsetToRoots(world, subInst, ss.offset);
-        ParentRootsTo(world, subInst, subsceneRoot);
-
+        const std::size_t firstRow = degradation ? degradation->skips.size() : 0;
+        const bool subsceneLoaded = LoadParsedIntoWorld(world, subPath, **source, options, subsceneId + ".", placement,
+                                                        subInst, failure.message, failure.file, failure.line,
+                                                        degradation);
         out.created.insert(out.created.end(), subInst.created.begin(), subInst.created.end());
-        out.idToEntity.insert(subInst.idToEntity.begin(), subInst.idToEntity.end());
+        if (!subsceneLoaded)
+            return false;
+        if (degradation)
+            for (SceneDegradation::Skip& row : std::span(degradation->skips).subspan(firstRow))
+                row.isInSubscene = true;
+        if (ss.hasOffset)
+            ApplyOffset(world, subInst, ss.offset);
+        // By its own file alone: an object with no place follows none of the scene's own objects under the subscene.
+        PlaceLoadedEntities(world, {subInst.created, subInst.partsBegin, subInst.partsEnd}, /*addedBehind=*/nullptr);
+        ParentRootsTo(world, subInst, subsceneRoot);
+        idsOfSubscenes.merge(subInst.idToEntity);
+    }
+    return true;
+}
+
+static bool LoadParsedIntoWorld(ECS::World& world,
+                                const std::filesystem::path& sceneFilePath,
+                                const SceneDoc& doc,
+                                const SceneLoadOptions& options,
+                                const std::string& idPrefix,
+                                PrefabPlacement& placement,
+                                Instantiated& out,
+                                std::string* outError,
+                                std::filesystem::path* outErrorFile,
+                                int* outErrorLine,
+                                SceneDegradation* degradation)
+{
+    // Build the per-load context. Threaded through schema dispatch and
+    // SceneIO helpers (TryResolveAssetReference et al) by const reference.
+    if (options.Read.AssetResolver)
+        options.Read.AssetResolver->ForgetReferencesFoundByPath(sceneFilePath);
+    SceneReadContext localCtx = MakeDocumentLoadContext(world, sceneFilePath, doc, options);
+    localCtx.CountsPlaces = true;
+    const bool isDocument = &doc == &placement.files->Scene; // else a subscene of it
+    localCtx.IsCopyOfScene = isDocument && !options.Read.CopyOf.empty() && options.Read.CopyOf != sceneFilePath;
+    std::vector<ComponentBlockToRepeat> blocksToRepeat;
+    std::vector<ChildInFile> childrenToLink;
+    if (!doc.subscenes.empty())
+    {
+        localCtx.BlocksToRepeat = &blocksToRepeat;
+        localCtx.ChildrenToLink = &childrenToLink;
     }
 
+    // The scene's own entities, then its prefab instances, then the lines of its own entities: an entity
+    // field or a parent of a scene entity can name an instance member.
+    const std::size_t firstCreated = out.created.size();
+    if (!CreateSceneEntities(world, sceneFilePath, doc, idPrefix, out, outError, outErrorFile, outErrorLine))
+        return false;
+
+    const std::size_t instanceRows = degradation ? degradation->skips.size() : 0;
+    if (!PlaceSceneInstances(placement, localCtx, sceneFilePath, doc, idPrefix, out,
+                             LoadFailure{outError, outErrorFile, outErrorLine}))
+        return false;
+
+    const std::size_t entityRows = degradation ? degradation->skips.size() : 0;
+    ApplySceneEntities(world, localCtx, sceneFilePath, doc, idPrefix, firstCreated, out, degradation);
+    // The load report lists the rows of the scene's own entities ahead of the rows of its instances.
+    if (degradation)
+    {
+        std::vector<SceneDegradation::Skip>& skips = degradation->skips;
+        std::rotate(skips.begin() + static_cast<std::ptrdiff_t>(instanceRows),
+                    skips.begin() + static_cast<std::ptrdiff_t>(entityRows), skips.end());
+    }
+    const std::size_t subsceneRows = degradation ? degradation->skips.size() : 0;
+
+    EntityByFileName idsOfSubscenes;
+    if (!PlaceSubscenes(world, localCtx, sceneFilePath, doc, options, idPrefix, placement, out, idsOfSubscenes,
+                        LoadFailure{outError, outErrorFile, outErrorLine}, degradation))
+        return false;
+
+    if (!blocksToRepeat.empty() || !childrenToLink.empty())
+    {
+        EntityByFileName ids = out.idToEntity;
+        ids.insert(idsOfSubscenes.begin(), idsOfSubscenes.end());
+        localCtx.BlocksToRepeat = nullptr;
+        localCtx.ChildrenToLink = nullptr;
+        localCtx.CountsPlaces = false;
+        localCtx.EntityIdMap = &ids;
+        localCtx.EntityIdPrefix = idPrefix;
+        const std::size_t linkRows = degradation ? degradation->skips.size() : 0;
+        for (ChildInFile& child : childrenToLink)
+            LinkToParent(world, std::move(child), localCtx, doc, sceneFilePath, degradation);
+        // The rows of the scene's own children stay ahead of the rows of its subscenes.
+        if (degradation)
+            std::rotate(degradation->skips.begin() + static_cast<std::ptrdiff_t>(subsceneRows),
+                        degradation->skips.begin() + static_cast<std::ptrdiff_t>(linkRows), degradation->skips.end());
+        RepeatBlocks(world, localCtx, sceneFilePath, blocksToRepeat, instanceRows, subsceneRows, degradation);
+    }
+    // A scene with this one as a subscene knows the ids of the inner subscenes too.
+    out.idToEntity.merge(idsOfSubscenes);
     return true;
 }
 
@@ -3668,6 +4634,7 @@ struct SourceRead
     SceneDocumentFiles& files;
     std::vector<std::filesystem::path> chain; // the scene, then the prefab and subscene files being read
     SceneIOError& error;
+    FlatMap<std::string, SceneIOError> faults; // why each source with a fault is no source, by its absolute path
 };
 
 // Records into `doc` the absolute path of each of its resources, so that nothing resolves them again.
@@ -3684,21 +4651,26 @@ static std::string SubsceneCycleMessage(const std::vector<std::filesystem::path>
 {
     std::string loop;
     for (const auto& file : chain)
-        loop += file.filename().string() + " places ";
-    loop += closing.filename().string();
+        loop += PathToNativeUtf8(file.filename()) + " places ";
+    loop += PathToNativeUtf8(closing.filename());
     return "Scene cycle: " + loop + ". Remove the subscene \"" + subscene.id + "\" on line " +
            std::to_string(subscene.headerLine) + ", which closes the loop.";
 }
 
 // Reads into the read's files the source at `path`, which line `line` of `file` names through `resource`,
-// once per path. `fresh` is true when this call read it. Null, with the error set, when the source cannot
-// be read, parsed or validated.
+// once per path. `fresh` is the source when this call read it, else null. Null, with the error set, when the source
+// cannot be read, parsed or validated, or when an earlier call found a fault in a source that it names.
 static const SceneDoc* ReadSource(SourceRead& read, std::string_view kind, const std::filesystem::path& file,
                                   const SceneDoc::Resource& resource, const std::filesystem::path& path, int line,
-                                  bool& fresh)
+                                  SceneDoc*& fresh)
 {
-    fresh = false;
-    const std::string key = path.generic_string();
+    fresh = nullptr;
+    const std::string key = PathToUtf8(path);
+    if (const SceneIOError* fault = read.faults.Find(key))
+    {
+        read.error = *fault;
+        return nullptr;
+    }
     if (const auto* found = read.files.Sources.Find(key))
         return found->get();
 
@@ -3717,15 +4689,28 @@ static const SceneDoc* ReadSource(SourceRead& read, std::string_view kind, const
         !ValidateDocument(*source, &read.error.message, &read.error.line))
     {
         read.error.file = errorFile;
+        read.faults.InsertOrAssign(key, read.error);
         return nullptr;
     }
     RecordResourcePaths(read.resolveContext, path, *source);
     read.files.Sources.InsertOrAssign(key, source);
-    fresh = true;
-    return source.get();
+    fresh = source.get();
+    return fresh;
 }
 
-static bool ReadDocumentSources(SourceRead& read, const std::filesystem::path& file, const SceneDoc& doc);
+static bool ReadDocumentSources(SourceRead& read, const std::filesystem::path& file, SceneDoc& doc);
+
+// Reads the sources that `source` names: the file at `path`, which this read added. The next section that names the
+// file finds its fault too.
+static bool ReadSourcesOf(SourceRead& read, const std::filesystem::path& path, SceneDoc& source)
+{
+    read.chain.push_back(path);
+    const bool sourcesRead = ReadDocumentSources(read, path, source);
+    read.chain.pop_back();
+    if (!sourcesRead)
+        read.faults.InsertOrAssign(PathToUtf8(path), read.error);
+    return sourcesRead;
+}
 
 // Reads the source of the [prefab] section `section` of `file`, then the sources that it names. False,
 // with the error set, when the source cannot be read, is not a prefab, or places a file on the chain.
@@ -3736,7 +4721,7 @@ static bool ReadPrefabSource(SourceRead& read, const std::filesystem::path& file
     if (rit == doc.resources.end())
         return true;
     const std::filesystem::path path = doc.resolvedResourcePaths.Find(section.sourceResourceId)->lexically_normal();
-    bool fresh = false;
+    SceneDoc* fresh = nullptr;
     const SceneDoc* source = ReadSource(read, "Prefab", file, rit->second, path, section.headerLine, fresh);
     if (!source)
         return false;
@@ -3751,15 +4736,10 @@ static bool ReadPrefabSource(SourceRead& read, const std::filesystem::path& file
         read.error = SceneIOError{file, section.headerLine, PrefabCycleMessage(loop, path, section)};
         return false;
     }
-    if (!fresh)
-        return true;
-    read.chain.push_back(path);
-    const bool sourcesRead = ReadDocumentSources(read, path, *source);
-    read.chain.pop_back();
-    return sourcesRead;
+    return !fresh || ReadSourcesOf(read, path, *fresh);
 }
 
-// Reads the source of the enabled [subscene] section `subscene` of `file`, then the sources that it names.
+// Reads the source of the [subscene] section `subscene` of `file`, then the sources that it names.
 // False, with the error set, when the source cannot be read or places a file on the chain.
 static bool ReadSubsceneSource(SourceRead& read, const std::filesystem::path& file, const SceneDoc& doc,
                                const SceneDoc::Subscene& subscene)
@@ -3774,33 +4754,57 @@ static bool ReadSubsceneSource(SourceRead& read, const std::filesystem::path& fi
         read.error = SceneIOError{file, subscene.headerLine, SubsceneCycleMessage(loop, path, subscene)};
         return false;
     }
-    bool fresh = false;
+    SceneDoc* fresh = nullptr;
     const SceneDoc* source = ReadSource(read, "Subscene", file, rit->second, path, subscene.headerLine, fresh);
     if (!source)
         return false;
-    if (!fresh)
-        return true;
-    read.chain.push_back(path);
-    const bool sourcesRead = ReadDocumentSources(read, path, *source);
-    read.chain.pop_back();
-    return sourcesRead;
+    return !fresh || ReadSourcesOf(read, path, *fresh);
 }
 
-// Reads into the read's files each prefab and enabled subscene source that `doc` (the file `file`) names,
-// and the sources that those name.
-static bool ReadDocumentSources(SourceRead& read, const std::filesystem::path& file, const SceneDoc& doc)
+// Reads into the read's files each prefab and subscene source that `doc` (the file `file`) names, and the sources that
+// those name. A section whose source has a fault keeps it, and the read goes on. False, with the error set, only for a
+// prefab that another file places: without one of its prefabs it is no prefab, and its instances have no parts.
+static bool ReadDocumentSources(SourceRead& read, const std::filesystem::path& file, SceneDoc& doc)
 {
-    for (const SceneDoc::PrefabInstanceSection& section : doc.prefabInstances)
+    const bool isPlacedPrefab = doc.isPrefab && read.chain.size() > 1;
+    for (SceneDoc::PrefabInstanceSection& section : doc.prefabInstances)
     {
-        if (!ReadPrefabSource(read, file, doc, section))
+        if (ReadPrefabSource(read, file, doc, section))
+            continue;
+        if (isPlacedPrefab)
             return false;
+        section.readError = std::exchange(read.error, SceneIOError{});
     }
-    for (const SceneDoc::Subscene& subscene : doc.subscenes)
+    for (SceneDoc::Subscene& subscene : doc.subscenes)
     {
-        if (subscene.enabled && !ReadSubsceneSource(read, file, doc, subscene))
-            return false;
+        if (!ReadSubsceneSource(read, file, doc, subscene))
+            subscene.readError = std::exchange(read.error, SceneIOError{});
     }
     return true;
+}
+
+// The fault of a source that `doc` itself names.
+static const SceneIOError* FindFaultOfSource(const SceneDoc& doc)
+{
+    for (const SceneDoc::PrefabInstanceSection& section : doc.prefabInstances)
+        if (section.readError)
+            return &*section.readError;
+    for (const SceneDoc::Subscene& subscene : doc.subscenes)
+        if (subscene.readError)
+            return &*subscene.readError;
+    return nullptr;
+}
+
+const SceneIOError* FindLostFile(const SceneDocument& document)
+{
+    if (!document.Files)
+        return nullptr;
+    if (const SceneIOError* fault = FindFaultOfSource(document.Files->Scene))
+        return fault;
+    for (const auto& [path, source] : document.Files->Sources)
+        if (const SceneIOError* fault = FindFaultOfSource(*source))
+            return fault;
+    return nullptr;
 }
 
 // The scene file as the chain spells a source path: absolute and lexically normal.
@@ -3827,7 +4831,7 @@ SceneReadResult ReadSceneDocument(const std::filesystem::path& sceneFilePath, co
     if (sceneFilePath.empty() || !ReadTextFile(sceneFilePath, text))
     {
         result.Error = SceneIOError{sceneFilePath, 0, "Failed to read file"};
-        Logger::Log::Debug("Scene: '{}' stopped at read.", sceneFilePath.string());
+        Logger::Log::Debug("Scene: '{}' stopped at read.", PathToNativeUtf8(sceneFilePath));
         return result;
     }
     markPhase(result.Timings.ReadMs);
@@ -3836,9 +4840,10 @@ SceneReadResult ReadSceneDocument(const std::filesystem::path& sceneFilePath, co
     files->ReadOptions = options;
     SceneDoc& doc = files->Scene;
     SceneIOError error{sceneFilePath};
-    if (!ParseDocument(sceneFilePath, text, doc, &error.message, &error.line))
+    // The parse makes each [include] path absolute: from the folder of the scene, also in a copy of it.
+    if (!ParseDocument(options.CopyOf.empty() ? sceneFilePath : options.CopyOf, text, doc, &error.message, &error.line))
     {
-        Logger::Log::Debug("Scene: '{}' stopped at parse, line {}.", sceneFilePath.string(), error.line);
+        Logger::Log::Debug("Scene: '{}' stopped at parse, line {}.", PathToNativeUtf8(sceneFilePath), error.line);
         result.Error = std::move(error);
         return result;
     }
@@ -3849,8 +4854,8 @@ SceneReadResult ReadSceneDocument(const std::filesystem::path& sceneFilePath, co
         {
             if (!errFile.empty())
                 error.file = errFile;
-            Logger::Log::Debug("Scene: '{}' stopped at include expansion, {}:{}.", sceneFilePath.string(),
-                               error.file.string(), error.line);
+            Logger::Log::Debug("Scene: '{}' stopped at include expansion, {}:{}.", PathToNativeUtf8(sceneFilePath),
+                               PathToNativeUtf8(error.file), error.line);
             result.Error = std::move(error);
             return result;
         }
@@ -3859,21 +4864,15 @@ SceneReadResult ReadSceneDocument(const std::filesystem::path& sceneFilePath, co
 
     if (!ValidateDocument(doc, &error.message, &error.line))
     {
-        Logger::Log::Debug("Scene: '{}' stopped at validation, line {}.", sceneFilePath.string(), error.line);
+        Logger::Log::Debug("Scene: '{}' stopped at validation, line {}.", PathToNativeUtf8(sceneFilePath), error.line);
         result.Error = std::move(error);
         return result;
     }
     markPhase(result.Timings.ValidateMs);
 
-    SourceRead sourceRead{options, MakeResolveContext(options), *files, {ChainPath(sceneFilePath)}, error};
+    SourceRead sourceRead{options, MakeResolveContext(options), *files, {ChainPath(sceneFilePath)}, error, {}};
     RecordResourcePaths(sourceRead.resolveContext, sceneFilePath, doc);
-    if (!ReadDocumentSources(sourceRead, sceneFilePath, doc))
-    {
-        Logger::Log::Debug("Scene: '{}' stopped at a source, {}:{}.", sceneFilePath.string(), error.file.string(),
-                           error.line);
-        result.Error = std::move(error);
-        return result;
-    }
+    (void)ReadDocumentSources(sourceRead, sceneFilePath, doc); // false for a prefab that another file places only
     markPhase(result.Timings.SourcesMs);
 
     result.Document.Path = sceneFilePath;
@@ -3927,98 +4926,71 @@ struct SceneEntityCounter
     FastHashMap<std::string, SceneEntityCount, StringHash, std::equal_to<>> SubsceneCountByPath;
 };
 
-// Resolves every prefab template in `doc` and its enabled subscenes and sums the entities the load
-// creates, before creating the first entity. Each distinct prefab and subscene is resolved once.
-static bool CountParsedSceneEntities(SceneEntityCounter& counter,
-                                     const std::filesystem::path& sceneFilePath,
-                                     const SceneDoc& doc,
-                                     SceneEntityCount& outCount,
-                                     const LoadFailure& failure)
+// The number of entities of the instance `section` of `doc`, whose prefab this builds once. An instance whose prefab
+// did not read or cannot be built has its root alone.
+static std::size_t CountInstanceEntities(SceneEntityCounter& counter, const std::filesystem::path& sceneFilePath,
+                                         const SceneDoc& doc, const SceneDoc::PrefabInstanceSection& section,
+                                         std::optional<SceneReadContext>& ownerContext)
+{
+    constexpr std::size_t kRootAlone = 1;
+    if (section.readError)
+        return kRootAlone;
+    const std::filesystem::path& path = *doc.resolvedResourcePaths.Find(section.sourceResourceId);
+    const std::string pathKey = PathToUtf8(path.lexically_normal());
+    if (const auto counted = counter.PrefabCountByPath.find(pathKey); counted != counter.PrefabCountByPath.end())
+        return counted->second;
+    if (!ownerContext)
+        ownerContext = MakeDocumentLoadContext(counter.World, sceneFilePath, doc, counter.Options);
+    std::size_t count = kRootAlone;
+    SceneIOError fault;
+    if (!ResolveInstanceEntityCount(counter.Placement, *ownerContext, sceneFilePath, doc, section, count,
+                                    LoadFailure{&fault.message, &fault.file, &fault.line}))
+        counter.Placement.unbuiltPrefabs.InsertOrAssign(pathKey, std::move(fault));
+    counter.PrefabCountByPath.emplace(pathKey, count);
+    return count;
+}
+
+// Builds every prefab template of `doc` and its subscenes and sums the entities that the load creates, before the first
+// one. Each distinct prefab and subscene is resolved once.
+static SceneEntityCount CountParsedSceneEntities(SceneEntityCounter& counter,
+                                                 const std::filesystem::path& sceneFilePath, const SceneDoc& doc)
 {
     SceneEntityCount total{};
     AddEntityCount(total, doc.entities.size());
 
-    if (!doc.prefabInstances.empty())
+    std::optional<SceneReadContext> ownerContext;
+    FastHashMap<std::string_view, std::size_t, StringHash, std::equal_to<>> countByResourceId;
+    countByResourceId.reserve(doc.resources.size());
+    for (const SceneDoc::PrefabInstanceSection& section : doc.prefabInstances)
     {
-        std::optional<SceneReadContext> ownerContext;
-        FastHashMap<std::string_view, std::size_t, StringHash, std::equal_to<>> countByResourceId;
-        countByResourceId.reserve(doc.resources.size());
-        for (const SceneDoc::PrefabInstanceSection& section : doc.prefabInstances)
-        {
-            if (const auto cachedForResource = countByResourceId.find(section.sourceResourceId);
-                cachedForResource != countByResourceId.end())
-            {
-                AddEntityCount(total, cachedForResource->second);
-                continue;
-            }
-            const std::filesystem::path* recordedPath = doc.resolvedResourcePaths.Find(section.sourceResourceId);
-            if (!recordedPath && doc.resources.find(section.sourceResourceId) == doc.resources.end())
-                continue;
-            const std::string pathKey =
-                recordedPath ? recordedPath->lexically_normal().generic_string() : std::string{};
-            if (!pathKey.empty())
-            {
-                if (const auto cachedForPath = counter.PrefabCountByPath.find(pathKey);
-                    cachedForPath != counter.PrefabCountByPath.end())
-                {
-                    countByResourceId.insert_or_assign(section.sourceResourceId, cachedForPath->second);
-                    AddEntityCount(total, cachedForPath->second);
-                    continue;
-                }
-            }
-            if (!ownerContext)
-                ownerContext = MakeDocumentLoadContext(counter.World, sceneFilePath, doc, counter.Options);
-            std::size_t instanceCount = 0;
-            if (!ResolveInstanceEntityCount(counter.Placement, *ownerContext, sceneFilePath, doc, section,
-                                            instanceCount, failure))
-                return false;
-            if (!pathKey.empty())
-                counter.PrefabCountByPath.insert_or_assign(pathKey, instanceCount);
-            countByResourceId.insert_or_assign(section.sourceResourceId, instanceCount);
-            AddEntityCount(total, instanceCount);
-        }
+        auto counted = countByResourceId.find(section.sourceResourceId);
+        if (counted == countByResourceId.end())
+            counted = countByResourceId
+                          .emplace(section.sourceResourceId,
+                                   CountInstanceEntities(counter, sceneFilePath, doc, section, ownerContext))
+                          .first;
+        AddEntityCount(total, counted->second);
     }
 
     for (const SceneDoc::Subscene& subscene : doc.subscenes)
     {
-        const auto resourceEntry = doc.resources.find(subscene.sourceResourceId);
-        if (resourceEntry == doc.resources.end())
-            continue;
-
-        // Every subscene creates a root entity, whether enabled or disabled.
+        // Every subscene creates a root entity, also one without objects.
         AddEntityCount(total, 1u);
-        if (!subscene.enabled)
+        if (subscene.readError)
             continue;
-
-        const std::filesystem::path* recordedPath = doc.resolvedResourcePaths.Find(subscene.sourceResourceId);
-        const std::filesystem::path subscenePath =
-            recordedPath
-                ? recordedPath->lexically_normal()
-                : ResolveResourcePath(MakeResolveContext(counter.Options.Read), sceneFilePath, resourceEntry->second)
-                      .lexically_normal();
-        const std::string subsceneKey = subscenePath.generic_string();
-        if (const auto cachedSubscene = counter.SubsceneCountByPath.find(subsceneKey);
-            cachedSubscene != counter.SubsceneCountByPath.end())
+        const std::filesystem::path path =
+            doc.resolvedResourcePaths.Find(subscene.sourceResourceId)->lexically_normal();
+        const std::string key = PathToUtf8(path);
+        auto counted = counter.SubsceneCountByPath.find(key);
+        if (counted == counter.SubsceneCountByPath.end())
         {
-            AddEntityCount(total, cachedSubscene->second);
-            continue;
+            const SceneEntityCount count =
+                CountParsedSceneEntities(counter, path, **counter.Placement.files->Sources.Find(key));
+            counted = counter.SubsceneCountByPath.emplace(key, count).first;
         }
-        const auto* source = counter.Placement.files ? counter.Placement.files->Sources.Find(subsceneKey) : nullptr;
-        if (!source)
-        {
-            ReportUnreadableResource("Subscene", resourceEntry->second, subscenePath, counter.Options.Read.ProjectRoot,
-                                     sceneFilePath, subscene.headerLine, failure.message, failure.file, failure.line);
-            return false;
-        }
-        SceneEntityCount subsceneCount{};
-        if (!CountParsedSceneEntities(counter, subscenePath, **source, subsceneCount, failure))
-            return false;
-        counter.SubsceneCountByPath.insert_or_assign(subsceneKey, subsceneCount);
-        AddEntityCount(total, subsceneCount);
+        AddEntityCount(total, counted->second);
     }
-
-    outCount = total;
-    return true;
+    return total;
 }
 
 static std::string FormatSceneEntityCount(SceneEntityCount count)
@@ -4027,17 +4999,20 @@ static std::string FormatSceneEntityCount(SceneEntityCount count)
                             : FormatCount(count.Total, "entity", "entities");
 }
 
-// The refusal of a scene whose counted entities exceed the room left in `world`.
-static std::string SceneEntityLimitMessage(const ECS::World& world,
-                                           SceneEntityCount required,
-                                           std::size_t room,
-                                           bool worldIsEmpty)
+// True when a cleared world holds the counted entities.
+static bool FitsInClearedWorld(const ECS::World& world, SceneEntityCount required)
+{
+    return !required.Overflowed && required.Total <= world.GetEntityLimit();
+}
+
+// The refusal of a scene whose counted entities do not fit in `world`.
+static std::string SceneEntityLimitMessage(const ECS::World& world, SceneEntityCount required)
 {
     const std::string countText = FormatSceneEntityCount(required);
-    if (worldIsEmpty || required.Overflowed || required.Total > world.GetEntityLimit())
+    if (!FitsInClearedWorld(world, required))
         return "The scene is not loaded (" + countText + "): " + world.DescribeEntityLimit();
-    return "The scene needs " + countText + ", and the world has room for " + FormatGroupedInteger(room) +
-           " more. Unload a scene, or remove objects from this one.";
+    return "The scene needs " + countText + ", and the world has room for " +
+           FormatGroupedInteger(world.GetEntityRoom()) + " more. Unload a scene, or remove objects from this one.";
 }
 
 SceneInstantiateResult InstantiateSceneDocument(ECS::World& world,
@@ -4064,18 +5039,6 @@ SceneInstantiateResult InstantiateSceneDocument(ECS::World& world,
         phaseStart = now;
     };
 
-    // The read checked every file, so the clear runs before template resolution and entity counting.
-    std::string err;
-    bool worldCleared = false;
-    if (options.ClearWorldFirst)
-    {
-        world.Clear();
-        worldCleared = true;
-        markPhase(result.Timings.ClearMs);
-    }
-
-    std::filesystem::path loadErrFile;
-    int loadErrLine = 0;
     SceneDegradation& degradation = result.Degradation;
     PrefabPlacement placement{world, loadOptions, &degradation};
     placement.files = document.Files.get();
@@ -4086,33 +5049,38 @@ SceneInstantiateResult InstantiateSceneDocument(ECS::World& world,
     PrefabLibrary* const engineLibrary = engine.IsMainThread() ? engine.TryGetPrefabLibrary() : nullptr;
     placement.library = engineLibrary;
 
-    SceneEntityCount requiredEntities{};
+    // The check runs before the clear, so that a refused scene leaves the world as it was. The count builds the
+    // templates in the library's world, and the placement below uses them.
     SceneEntityCounter entityCounter{world, loadOptions, placement, {}, {}};
-    const LoadFailure countFailure{&err, &loadErrFile, &loadErrLine};
-    if (!CountParsedSceneEntities(entityCounter, sceneFilePath, doc, requiredEntities, countFailure))
-    {
-        result.Error = SceneIOError{loadErrFile.empty() ? sceneFilePath : loadErrFile, loadErrLine, err, worldCleared};
-        Logger::Log::Debug("Scene: '{}' stopped at template resolution, {}:{}. The world was {}cleared and holds {}.",
-                           sceneFilePath.string(), result.Error->file.string(), loadErrLine,
-                           worldCleared ? "" : "not ",
-                           FormatCount(world.GetEntityCount(), "entity", "entities"));
-        return result;
-    }
+    const SceneEntityCount requiredEntities = CountParsedSceneEntities(entityCounter, sceneFilePath, doc);
 
+    // CheckEntityRoom compares with the room beside the world's entities, and logs a refusal for the world.
     const std::uint64_t requiredCount = requiredEntities.Overflowed
                                             ? std::numeric_limits<std::uint64_t>::max()
                                             : static_cast<std::uint64_t>(requiredEntities.Total);
-    if (!world.CheckEntityRoom(requiredCount))
+    const bool fits =
+        options.ClearWorldFirst ? FitsInClearedWorld(world, requiredEntities) : world.CheckEntityRoom(requiredCount);
+    if (!fits)
     {
-        const std::size_t room = world.GetEntityRoom();
-        const bool worldIsEmpty = options.ClearWorldFirst || world.GetEntityIndexBound() == 0u;
-        result.Error = SceneIOError{sceneFilePath, 0,
-                                    SceneEntityLimitMessage(world, requiredEntities, room, worldIsEmpty), worldCleared};
-        Logger::Log::Debug("Scene: '{}' refused before instantiation ({}). The world was {}cleared and holds {}.",
-                           sceneFilePath.string(), FormatSceneEntityCount(requiredEntities),
-                           worldCleared ? "" : "not ",
+        result.Error = SceneIOError{sceneFilePath, 0, SceneEntityLimitMessage(world, requiredEntities)};
+        Logger::Log::Debug("Scene: '{}' refused before instantiation ({}). The world is as it was and holds {}.",
+                           PathToNativeUtf8(sceneFilePath), FormatSceneEntityCount(requiredEntities),
                            FormatCount(world.GetEntityCount(), "entity", "entities"));
         return result;
+    }
+    double checksMs = 0.0;
+    markPhase(checksMs);
+
+    if (options.ClearWorldFirst)
+    {
+        if (options.BeforeClear)
+            options.BeforeClear();
+        world.Clear();
+        // The references that count for the open scene, under no file: those of a component that waited for its script,
+        // and those of a scene that was read from its backup.
+        if (loadOptions.Read.AssetResolver)
+            loadOptions.Read.AssetResolver->ForgetReferencesFoundByPath({});
+        markPhase(result.Timings.ClearMs);
     }
 
     // An additive load keeps the world's tick; a scene saved with no tick keeps it too.
@@ -4120,23 +5088,37 @@ SceneInstantiateResult InstantiateSceneDocument(ECS::World& world,
         world.GetSimulationClock().Restore(*doc.simulationTick);
 
     Instantiated inst{};
-    std::string idPrefix;
-    if (!options.ClearWorldFirst)
+    const std::optional<HierarchyEnd> addedBehind =
+        options.ClearWorldFirst ? std::optional<HierarchyEnd>() : FindHierarchyEnd(world);
+    const std::string idPrefix = options.ClearWorldFirst ? std::string() : IdPrefixOfAddedScene(world);
+    ECS::UnresolvedComponentStore::ReferencePathTable openPaths;
+    if (const auto* known = options.ClearWorldFirst ? nullptr : world.TryGetUnresolvedComponents())
+        openPaths = known->ReferencePaths();
+    SceneIOError stop{sceneFilePath, 0, {}, options.ClearWorldFirst};
+    const bool loaded = LoadParsedIntoWorld(world, sceneFilePath, doc, loadOptions, idPrefix, placement, inst,
+                                            &stop.message, &stop.file, &stop.line, &degradation);
+    if (placement.library)
+        TakeMissingAssetPaths(world, placement.library->GetWorld());
+    // An added scene, also one that fails, does not change the paths that the open scenes save.
+    for (const auto& [guid, path] : openPaths)
+        world.GetUnresolvedComponents().NoteUnresolvedReference(guid, path);
+    if (!loaded)
     {
-        const uint64_t additiveImportNumber = ++g_AdditiveImportCounter;
-        idPrefix = "import_" + std::to_string(additiveImportNumber) + ".";
-    }
-    if (!LoadParsedIntoWorld(world, sceneFilePath, doc, loadOptions, idPrefix, placement, inst, &err, &loadErrFile,
-                             &loadErrLine, &degradation))
-    {
-        result.Error = SceneIOError{loadErrFile.empty() ? sceneFilePath : loadErrFile, loadErrLine, err, worldCleared};
+        // The memory for the objects ended. A part of a scene is no scene, so none of it stays.
+        if (options.ClearWorldFirst)
+            world.Clear();
+        else
+            world.DestroyEntitiesImmediate(inst.created);
+        degradation.skips.clear();
+        result.Error = std::move(stop);
         Logger::Log::Debug("Scene: '{}' stopped at instantiation, {}:{}. The world was {}cleared and holds {}.",
-                           sceneFilePath.string(), result.Error->file.string(), loadErrLine,
-                           worldCleared ? "" : "not ",
+                           PathToNativeUtf8(sceneFilePath), PathToNativeUtf8(result.Error->file), result.Error->line,
+                           options.ClearWorldFirst ? "" : "not ",
                            FormatCount(world.GetEntityCount(), "entity", "entities"));
         return result;
     }
 
+    PlaceLoadedEntities(world, {inst.created, inst.partsBegin, inst.partsEnd}, addedBehind ? &*addedBehind : nullptr);
     if (engineLibrary)
         HoldReferencedPrefabs(*engineLibrary, world, loadOptions, inst.created);
 
@@ -4147,29 +5129,30 @@ SceneInstantiateResult InstantiateSceneDocument(ECS::World& world,
     if (degradation.IsDegraded())
     {
         constexpr std::size_t kMaxLoggedSkips = 10;
-        const std::size_t dropped = degradation.DroppedCount();
         Logger::Log::Error("Scene: '{}' loaded with {} line(s) that did not apply (a value that could not be read, "
-                           "a reference that did not resolve, a field the component does not have, or a line "
-                           "that is not an assignment). A save writes {} of them back as written and does not "
-                           "keep {}. Everything else loaded; each line below says how to fix it.",
-                           sceneFilePath.string(), degradation.skips.size(),
-                           degradation.skips.size() - dropped, dropped);
+                           "a reference that did not resolve, a parent that is not there, a field the component does "
+                           "not have, a line that is not an assignment, or a prefab or subscene whose file did not "
+                           "load). {} Everything else loaded; each line below says how to fix it.",
+                           PathToNativeUtf8(sceneFilePath), degradation.skips.size(), degradation.DescribeSave());
         const std::size_t shown = std::min(kMaxLoggedSkips, degradation.skips.size());
         for (std::size_t i = 0; i < shown; ++i)
         {
             const SceneDegradation::Skip& s = degradation.skips[i];
-            Logger::Log::Error("  [{}/{}] entity '{}'{}{}{}{} at {}:{} — {}{}", i + 1,
+            Logger::Log::Error("  [{}/{}] entity '{}'{}{}{}{} at {}:{} — {} ({})", i + 1,
                                degradation.skips.size(), s.entityId, s.component.empty() ? "" : ", ",
-                               s.component, s.field.empty() ? "" : ".", s.field, s.file.string(), s.line,
-                               s.message, s.preserved ? " (a save writes it back)" : " (a save does not keep it)");
+                               s.component, s.field.empty() ? "" : ".", s.field, PathToNativeUtf8(s.file), s.line,
+                               s.message, SaveEffectText(s.GetSaveEffect()));
         }
         if (degradation.skips.size() > shown)
             Logger::Log::Error("  ... and {} more", degradation.skips.size() - shown);
     }
 
     world.ProcessCommands();
+    // An object below one that is switched off is off for a query that comes before the systems of this frame.
+    ECS::DisabledInHierarchySystem{}.Update(world, 0.0f);
 
     markPhase(result.Timings.InstantiateMs);
+    result.Timings.InstantiateMs += checksMs;
     return result;
 }
 
@@ -4216,34 +5199,17 @@ static bool LineBelongsToComponent(const std::string& line, std::string_view tok
     return line.size() > token.size() && line[token.size()] == '.' && StartsWithIgnoreCase(line, token);
 }
 
-// Every component of `entity` switched off through its ECS::ComponentDisabled tag saves as
-// "Token.enabled = false" ahead of its own lines, whatever schema writes those; a component that is
-// on writes no switch line. A type with no tag (ComponentRegistry::SwitchesThroughDisabledTag is
-// false) writes none either: one that keeps its own Enabled field carries its value in that field's
-// line, and one declared NotToggleable has no on/off state.
-static void SerializeSwitchedOffComponents(const ECS::World& world, ECS::EntityHandle entity,
-                                           std::vector<std::string>& lines)
+// Puts "Token.enabled = false" for each token of `switchedOff` ahead of the component's own lines, whatever schema
+// writes those; a component that is on writes no switch line. A type with no ECS::ComponentDisabled tag writes none
+// either: one that keeps its own Enabled field carries its value in that field's line, and one declared NotToggleable
+// has no on/off state.
+static void InsertSwitchLines(std::span<const std::string_view> switchedOff, std::vector<std::string>& lines)
 {
-    auto* arch = world.GetEntityArchetype(entity);
-    if (!arch)
-        return;
-    const auto& signature = arch->GetSignature();
-    for (ECS::ComponentTypeId typeId : signature.GetComponents())
+    for (const std::string_view token : switchedOff)
     {
-        const ECS::ComponentRegistry::ComponentInfo* info = ECS::ComponentRegistry::GetComponentInfo(typeId);
-        if (!info || !signature.Contains(ECS::ComponentDisabledTypeId(info->Name)))
-            continue;
-        if (!ECS::ComponentRegistry::SwitchesThroughDisabledTag(typeId))
-            continue;
-        const std::string_view token = SceneSchemaRegistry::SchemaTokenForComponentType(typeId);
-        if (token.empty())
-            continue;
-        std::string line(token);
-        line += ".enabled = false";
-        const auto first = std::find_if(lines.begin(), lines.end(), [token](const std::string& l) {
-            return LineBelongsToComponent(l, token);
-        });
-        lines.insert(first, std::move(line));
+        const auto first = std::find_if(lines.begin(), lines.end(), [token](const std::string& line)
+                                        { return LineBelongsToComponent(line, token); });
+        lines.insert(first, std::string(token) + ".enabled = false");
     }
 }
 
@@ -4279,12 +5245,43 @@ static void SerializePreservedComponents(const ECS::World& world, ECS::EntityHan
     }
 }
 
-// Puts a kept line that has no line of its field in `lines` after the last line of its component.
-// Text with no line of the component, or with a line of the field, gets nothing. True when the line went in.
-static bool InsertKeptLine(const ECS::PreservedField& pf, const std::string& wantComp,
-                           const std::string& wantField, std::vector<std::string>& lines)
+// The lower-case names of the fields that a save writes after `field` of the component `typeId` of `entity`. A schema of
+// its own writes in an order that the field table does not have. None when no save writes `field`.
+static std::vector<std::string> FieldsWrittenAfter(const ECS::World& world, ECS::EntityHandle entity,
+                                                   ECS::ComponentTypeId typeId, const std::string& field)
 {
-    std::size_t last = lines.size();
+    std::vector<std::string> later;
+    const ISceneComponentSchema* schema = SceneSchemaRegistry::SchemaForComponentType(typeId);
+    if (!schema)
+        return later;
+    bool isAfter = false;
+    for (const std::string& line : SerializedLines(world, entity, *schema, /*everyField=*/true))
+    {
+        std::string component, property, value;
+        if (!ParseComponentLine(line, component, property, value))
+            continue;
+        if (isAfter)
+            later.push_back(std::move(property));
+        else
+            isAfter = property == field;
+    }
+    return later;
+}
+
+// Puts the line `keptLine` of the kept field `kept`, which has no line in `lines`, where a save writes the field: before
+// the lines of the fields that come after it in the component, so that no line moves when the field gets its value back.
+// The line of a field that the component does not have goes after the last line of the component. The name alone, which
+// says that the component is there without a line, goes when the line of a field of the component comes.
+// Text with no line of the component, or with a line of the field, gets nothing. True when the line went in.
+static bool InsertKeptLine(const ECS::World& world, ECS::EntityHandle entity, const ECS::PreservedField& kept,
+                           const std::string& keptLine, const std::string& wantComp, const std::string& wantField,
+                           std::vector<std::string>& lines)
+{
+    std::vector<std::string> later;
+    if (!kept.AwaitsField)
+        later = FieldsWrittenAfter(world, entity, kept.TypeId, wantField);
+    std::optional<std::size_t> behindTheLast;
+    std::optional<std::size_t> beforeALaterField;
     for (std::size_t lineIndex = 0; lineIndex < lines.size(); ++lineIndex)
     {
         std::string component, property, value;
@@ -4294,18 +5291,47 @@ static bool InsertKeptLine(const ECS::PreservedField& pf, const std::string& wan
                 continue;
             if (property == wantField)
                 return false;
+            if (!beforeALaterField && std::ranges::find(later, property) != later.end())
+                beforeALaterField = lineIndex;
         }
         else if (ToLowerAscii(TrimLineSpace(lines[lineIndex])) != wantComp)
         {
             continue;
         }
-        last = lineIndex;
+        else if (!kept.AwaitsField)
+        {
+            lines[lineIndex] = keptLine;
+            return true;
+        }
+        behindTheLast = lineIndex + 1;
     }
-    if (last == lines.size())
+    if (!behindTheLast)
         return false;
-    lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(last + 1),
-                 pf.Component + "." + pf.Field + " = " + pf.RawText);
+    lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(beforeALaterField.value_or(*behindTheLast)), keptLine);
     return true;
+}
+
+// The name of the component of `kept` in a save now: as authored, while it is still the name of the component. A module
+// that loads or leaves after the kept line was read can change it.
+static std::string SavedComponentName(const ECS::PreservedField& kept)
+{
+    const std::string_view name = SceneSchemaRegistry::SchemaTokenForComponentType(kept.TypeId);
+    return name.empty() || EqualsIgnoreCase(name, kept.Component) ? kept.Component : std::string(name);
+}
+
+std::optional<std::string> KeptTextForSave(const ECS::World& world, const SceneWriteContext& context,
+                                           const ECS::PreservedField& field)
+{
+    if (HasLostItsSubscene(world, field))
+        return std::nullopt;
+    const std::string idInSubscene = context.EntityTagById ? IdInSubscene(field) : std::string();
+    if (idInSubscene.empty())
+        return field.RawText;
+    const auto& [id, subscene] = field.NamedEntities.front();
+    const auto saved = context.EntityTagById->find(subscene);
+    if (saved == context.EntityTagById->end())
+        return std::nullopt;
+    return saved->second == id ? field.RawText : FormatQuoted(saved->second + idInSubscene);
 }
 
 // Put back the authored text of fields this binary could not parse at load time.
@@ -4325,24 +5351,27 @@ static bool InsertKeptLine(const ECS::PreservedField& pf, const std::string& wan
 // component to the entity relocates its row, and editing a SIBLING field writes the same component.
 // Both then retire a live override and the next save writes the fallback over the user's unreadable
 // data, which is the loss this table exists to prevent.
-void ApplyPreservedFieldOverrides(ECS::World& world, ECS::EntityHandle entity,
+void ApplyPreservedFieldOverrides(const ECS::World& world, const SceneWriteContext& context, ECS::EntityHandle entity,
                                   std::vector<std::string>& lines)
 {
-    if (!world.TryGetUnresolvedComponents() || world.TryGetUnresolvedComponents()->FieldsEmpty())
-        return;
-    std::vector<ECS::PreservedField>* fields =
-        world.GetUnresolvedComponents().FieldsForMutable(entity);
+    const ECS::UnresolvedComponentStore* store = world.TryGetUnresolvedComponents();
+    const std::vector<ECS::PreservedField>* fields = store ? store->FieldsFor(entity) : nullptr;
     if (!fields)
         return;
 
-    for (ECS::PreservedField& pf : *fields)
+    for (const ECS::PreservedField& pf : *fields)
     {
-        const std::string wantComp = ToLowerAscii(pf.Component);
+        const std::string component = SavedComponentName(pf);
+        const std::string wantComp = ToLowerAscii(component);
         const std::string wantField = ToLowerAscii(pf.Field);
+        const std::optional<std::string> keptText = KeptTextForSave(world, context, pf);
+        if (!keptText)
+            continue;
+        const std::string keptLine = component + "." + pf.Field + " = " + *keptText;
         // A reflected field whose value writes no line (an empty entity field) gets the kept line until a
         // write to the field.
         const bool heldByBytes = pf.FieldSize != 0 && !ECS::IsPreservedFieldSuperseded(world, entity, pf);
-        if ((pf.AwaitsField || heldByBytes) && InsertKeptLine(pf, wantComp, wantField, lines))
+        if ((pf.AwaitsField || heldByBytes) && InsertKeptLine(world, entity, pf, keptLine, wantComp, wantField, lines))
             continue;
         for (std::string& l : lines)
         {
@@ -4350,25 +5379,12 @@ void ApplyPreservedFieldOverrides(ECS::World& world, ECS::EntityHandle entity,
             if (!ParseComponentLine(l, comp, prop, value) || comp != wantComp || prop != wantField)
                 continue;
 
-            if (pf.FieldSize != 0)
-            {
-                // Reflected: the field's own bytes, and nothing else, decide this.
-                if (ECS::IsPreservedFieldSuperseded(world, entity, pf))
-                    break; // written since the load — that value is the truth now
-            }
-            else if (!pf.FallbackTextCaptured)
-            {
-                // String tier, first save: this is the earliest a real save context exists, so it is
-                // the earliest the fallback's serialized form can be known at all.
-                pf.FallbackText = value;
-                pf.FallbackTextCaptured = true;
-            }
-            else if (value != pf.FallbackText)
-            {
-                break; // written since the first save
-            }
+            // Written since the load: that value is the truth now. Reflected: the field's own bytes, and
+            // nothing else, decide this.
+            if (IsKeptValueReplaced(world, entity, pf))
+                break;
 
-            l.assign(pf.Component).append(1, '.').append(pf.Field).append(" = ").append(pf.RawText);
+            l = keptLine;
             break;
         }
     }
@@ -4376,12 +5392,33 @@ void ApplyPreservedFieldOverrides(ECS::World& world, ECS::EntityHandle entity,
 
 std::string FormatEntityReferenceForSave(const SceneWriteContext& ctx, ECS::EntityHandle handle)
 {
-    if (!handle.IsValid() || !ctx.EntityTagById)
+#if !defined(NDEBUG)
+    if (!ctx.StoredTemplateLinesOf.empty())
+    {
+        Logger::Log::Error("{}: Serialize writes an entity reference; return false from LinesFollowComponentBytes",
+                           ctx.StoredTemplateLinesOf);
+        Logger::Log::Flush();
+    }
+    assert(ctx.StoredTemplateLinesOf.empty() &&
+           "Serialize writes an entity reference; return false from LinesFollowComponentBytes");
+#endif
+    if (!handle.IsValid())
+        return {};
+    if (ctx.WriteReferencesAsHandles)
+        return FormatQuoted(handle.ToString());
+    if (!ctx.EntityTagById)
         return {};
     auto it = ctx.EntityTagById->find(handle);
     if (it == ctx.EntityTagById->end())
         return {}; // referenced entity is not part of this save -> drop the link
     return FormatQuoted(it->second);
+}
+
+std::string FormatEntityFieldForSave(const SceneWriteContext& ctx, ECS::EntityHandle handle)
+{
+    std::string reference = FormatEntityReferenceForSave(ctx, handle);
+    const bool isEmptyLink = reference.empty() && (!handle.IsValid() || ctx.HasTagOfEachEntity);
+    return isEmptyLink && ctx.WriteEveryField ? FormatQuoted({}) : reference;
 }
 
 bool TryResolveEntityReference(const SceneReadContext& ctx, std::string_view value, ECS::EntityHandle& out)
@@ -4393,7 +5430,7 @@ bool TryResolveEntityReference(const SceneReadContext& ctx, std::string_view val
     if (id.empty() || !ctx.EntityIdMap)
         return true; // empty/clear reference -> leave invalid
     auto it = ctx.EntityIdMap->find(ctx.EntityIdPrefix + id);
-    if (it != ctx.EntityIdMap->end())
+    if (it != ctx.EntityIdMap->end() && it->second.IsValid())
         out = it->second;
     else if (ctx.UnknownEntityIds)
         ctx.UnknownEntityIds->push_back(std::move(id));
@@ -4414,9 +5451,250 @@ std::vector<std::string> SerializeEntityLines(ECS::World& world, ECS::EntityHand
     return lines;
 }
 
-SceneIOResult WriteSceneFile(ECS::World& world,
-                             const std::filesystem::path& sceneFilePath,
-                             const SceneWriteOptions& options)
+std::optional<std::string> DescribeComponentOfRefusedModule(const ECS::World& world, ECS::EntityHandle entity)
+{
+    const ECS::Archetype* archetype = world.GetEntityArchetype(entity);
+    if (!archetype)
+        return std::nullopt;
+    for (const ECS::ComponentTypeId type : archetype->GetSignature().GetComponents())
+    {
+        if (const ECS::ComponentRegistry::ComponentInfo* purged = ECS::ComponentRegistry::GetPurgedComponentInfo(type))
+            return std::format("entity '{}' holds the component '{}' of the native module '{}', and no loaded build of "
+                               "the module has this component, so the file would lose its values. Repair the module so "
+                               "that it loads with this component",
+                               DescribeEntity(world, entity), purged->Name, purged->Module.ModuleId);
+    }
+    return std::nullopt;
+}
+
+// The reason that no file can hold `world`, or nullopt. The entities of `notInThisFile` are the ones that the engine
+// made, and the ones that come from the file of a subscene.
+static std::optional<std::string> DescribeRefusedSave(
+    const ECS::World& world, const FastHashSet<ECS::EntityHandle, ECS::EntityHandleHash>& notInThisFile)
+{
+    for (const ECS::Archetype* archetype : world.GetAllArchetypes())
+    {
+        if (!archetype || archetype->GetEntityCount() == 0)
+            continue;
+        // The entities of one archetype have the same components.
+        const ECS::EntityHandle first = archetype->GetTable().GetChunks().front().GetEntityHandles()[0];
+        if (!DescribeComponentOfRefusedModule(world, first))
+            continue;
+        for (const ECS::EntityHandle entity : archetype->CollectEntities())
+        {
+            if (!notInThisFile.contains(entity))
+                return *DescribeComponentOfRefusedModule(world, entity) +
+                       ", or remove the component, then save again. If this project does not have the module or its "
+                       "package, remove the component";
+        }
+    }
+    return std::nullopt;
+}
+
+// Why a save that writes the parts of each instance (SceneWriteOptions::preservePrefabInstances) cannot write
+// `entities`, or nullopt.
+static std::optional<std::string> DescribeInstanceWithoutParts(const ECS::World& world,
+                                                               std::span<const ECS::EntityHandle> entities)
+{
+    for (const ECS::EntityHandle entity : entities)
+    {
+        if (const auto* lost = world.GetComponent<Components::SceneLostPrefab>(entity))
+            return std::format("'{}' is an instance of a prefab that did not load, so its parts cannot be written. "
+                               "Repair the prefab and open the scene again, or save the instances as sections "
+                               "(SceneWriteOptions::preservePrefabInstances). {}",
+                               DescribeEntity(world, entity), lost->Reason.View());
+    }
+    return std::nullopt;
+}
+
+// `file`, with the part of its folder that is also above or at `folder` on the disk spelled as `folder` spells it: one
+// folder can have two texts, by the letter case, a link or a short name. The part below it gets the letter case of the
+// disk, and a link in it keeps its name.
+static std::filesystem::path SpelledAsFolder(const std::filesystem::path& file, const std::filesystem::path& folder)
+{
+    for (std::filesystem::path above = file.parent_path();; above = above.parent_path())
+    {
+        for (std::filesystem::path shared = folder;; shared = shared.parent_path())
+        {
+            if (above == shared || IsSameIncludeFile(above, shared))
+            {
+                const std::filesystem::path below = file.lexically_relative(above);
+                const std::filesystem::path onDisk =
+                    FileSystem::PathAsOnDisk(file).lexically_relative(FileSystem::PathAsOnDisk(above));
+                const bool sameNames =
+                    AssetPaths::NormalizeForRegistryKey(onDisk) == AssetPaths::NormalizeForRegistryKey(below);
+                return shared / (sameNames ? onDisk : below);
+            }
+            if (shared == shared.parent_path())
+                break;
+        }
+        if (above == above.parent_path())
+            return file;
+    }
+}
+
+std::optional<std::string> MovedIncludePath(const std::filesystem::path& to, std::string_view line,
+                                            const std::filesystem::path& from)
+{
+    const std::filesystem::path fromFolder = ChainPath(from).parent_path();
+    const std::filesystem::path toFolder = ChainPath(to).parent_path();
+    Section header;
+    if (fromFolder == toFolder || !ParseSectionHeader(line, header.type, header.attrs) || header.type != "include")
+        return std::nullopt;
+    const std::optional<std::string_view> path = FindAttribute(header.attrs, "path");
+    const std::optional<std::filesystem::path> written = path ? PathFromUtf8IfValid(*path) : std::nullopt;
+    if (!written || written->is_absolute())
+        return std::nullopt;
+    const std::filesystem::path included = SpelledAsFolder((fromFolder / *written).lexically_normal(), toFolder);
+    const std::filesystem::path relative = included.lexically_relative(toFolder); // empty between two drives
+    if (relative == written->lexically_normal())
+        return std::nullopt;
+    return PathToUtf8(relative.empty() ? included : relative);
+}
+
+static SceneIOResult RefuseAssetWithoutIdentity(const std::filesystem::path& sceneFilePath, const std::string& path)
+{
+    return SceneIOResult{SceneIOError{
+        sceneFilePath, 0,
+        std::format("the path of the asset '{}' has a quotation mark or a control character, and no scene or prefab "
+                    "file can hold it. Rename the file or the folder",
+                    path)}};
+}
+
+static void AppendLines(std::string& out, const std::vector<std::string>& lines)
+{
+    for (const std::string& line : lines)
+        out.append(line).append(1, '\n');
+}
+
+// Appends ` name="value"` to a section header, or nothing for an empty value.
+static void AppendHeaderAttribute(std::string& out, std::string_view name, std::string_view value)
+{
+    if (!value.empty())
+        out.append(1, ' ').append(name).append("=\"").append(value).append(1, '"');
+}
+
+// A load skips a [resource] without a path, so the line has an empty path where it cannot hold the real one. The load
+// then finds the file by its GUID, and so does the next save: the line gets a path again after a rename of the file.
+static void AppendResourceLine(std::string& out, const SceneWriteContext& ctx, const SceneDoc::Resource& resource)
+{
+    std::string path = resource.path;
+    if (path.empty())
+    {
+        SceneReadContext byGuid{};
+        byGuid.Resolver = ctx.Resolver;
+        path = RelativizeToAssetRoot(ctx, ResolveResourcePath(byGuid, *ctx.SceneFile, resource));
+    }
+    if (!FitsQuotedValue(path))
+    {
+        ctx.AssetPathTexts->RecordPathLeftOut(path, !resource.guid.empty());
+        path.clear();
+    }
+    out.append("[resource id=\"").append(resource.id).append("\" path=\"").append(path).append(1, '"');
+    AppendHeaderAttribute(out, "guid", resource.guid);
+    out.append("]\n");
+}
+
+// The parent of `entity` when the engine made it, else an invalid handle. The parent is in no file, so a section that
+// names it would not load. The entities of `excluded` are no test for this: they hold the roots of prefab instances and
+// subscenes, which are in the file as sections of their own.
+static ECS::EntityHandle FindRuntimeOnlyParent(const ECS::World& world, ECS::EntityHandle entity)
+{
+    const auto* parent = world.GetComponent<Components::Parent>(entity);
+    const bool isMadeByTheEngine = parent && parent->Entity.IsValid() && world.IsValid(parent->Entity) &&
+                                   world.HasComponent<Components::RuntimeOnlyEntity>(parent->Entity);
+    return isMadeByTheEngine ? parent->Entity : ECS::EntityHandle{};
+}
+
+// Appends the [entity] section of each entity of `entities` that is not in `excluded`, and records it in `sections`.
+// Returns why the file cannot hold one of them, or nullopt.
+static std::optional<std::string> AppendEntitySections(
+    ECS::World& world, std::span<const ECS::EntityHandle> entities,
+    const FastHashSet<ECS::EntityHandle, ECS::EntityHandleHash>& excluded, const SceneTagMap& tagByEntity,
+    const SceneWriteContext& context, SavedComponentSchemas& schemas, const PreservedSceneText& preserved,
+    std::vector<SavedSection>& sections, std::string& out)
+{
+    std::vector<std::string> lines;
+    for (const ECS::EntityHandle entity : entities)
+    {
+        if (excluded.contains(entity))
+            continue;
+        const auto tag = tagByEntity.find(entity);
+        const std::string id = tag != tagByEntity.end() ? tag->second : SceneEntityFallbackId(entity);
+        if (const ECS::EntityHandle parent = FindRuntimeOnlyParent(world, entity); parent.IsValid())
+            return "Cannot save: entity '" + id + "' is parented under generated entity '" +
+                   DescribeEntity(world, parent) +
+                   "', which is never written to the scene. Re-parent it under the entity that "
+                   "generates those pieces.";
+
+        std::string parentId = SavedParentId(world, entity, tagByEntity);
+        out.append(preserved.FindCommentsBefore("entity", id));
+        out.append("[entity id=\"").append(id).append(1, '"');
+        AppendHeaderAttribute(out, "parent", parentId);
+        out.append("]\n");
+        sections.push_back({entity, id, std::move(parentId), SavedSectionKind::Entity});
+
+        lines.clear();
+        if (const ECS::Archetype* archetype = world.GetEntityArchetype(entity))
+        {
+            const SavedComponentSchemas::EntitySchemas& chosen = schemas.FindForArchetype(*archetype);
+            for (const ISceneComponentSchema* schema : chosen.Schemas)
+                schema->Serialize(world, entity, context, lines);
+            InsertSwitchLines(chosen.SwitchedOff, lines);
+        }
+        SerializePreservedComponents(world, entity, lines);
+        ApplyPreservedFieldOverrides(world, context, entity, lines);
+        RemoveDrivenLines(context, world, entity, lines);
+        AppendLines(out, lines);
+        out.append(1, '\n');
+    }
+    return std::nullopt;
+}
+
+// The error of a save that gets no memory. A save makes it first, because the failure leaves no memory for a text.
+// "out of memory" needs no allocation, for a save that has none at its start.
+static SceneIOResult NoMemoryRefusal(const std::filesystem::path& file)
+{
+    SceneIOResult refusal{SceneIOError{{}, 0, "out of memory"}};
+    try
+    {
+        refusal.Error->file = file;
+        refusal.Error->message = kNoMemoryToSave;
+    }
+    catch (const std::bad_alloc&)
+    {
+    }
+    return refusal;
+}
+
+// Bytes of an [entity] section in a large scene: a guess that is near lets the text of the file grow in few steps.
+constexpr std::size_t kUsualEntitySectionBytes = 640;
+
+// The entities that a save writes a section for, in the order of the file: `entities` without the `excluded` ones, then
+// the prefab instances and the subscenes.
+static SectionsInFile ListSections(const std::vector<ECS::EntityHandle>& entities,
+                                   const FastHashSet<ECS::EntityHandle, ECS::EntityHandleHash>& excluded,
+                                   const std::vector<SavedPrefabInstance>& instances, const SavedSubscenes& subscenes)
+{
+    SectionsInFile file;
+    file.Entities.reserve(entities.size());
+    for (const ECS::EntityHandle entity : entities)
+    {
+        if (!excluded.contains(entity))
+            file.Entities.push_back(entity);
+    }
+    for (const SavedPrefabInstance& instance : instances)
+        file.PrefabInstances.push_back(instance.h);
+    for (const SavedSubscene& subscene : subscenes.All)
+        file.Subscenes.push_back(subscene.h);
+    return file;
+}
+
+// MakeSceneFileText, which turns the std::bad_alloc of this function into an error. The text grows in a string and not
+// in a stream: a stream that gets no memory drops the rest of the text and goes on.
+static SceneIOResult BuildSceneFileText(ECS::World& world, const std::filesystem::path& sceneFilePath,
+                                        const KeptSceneLines& kept, const SceneWriteOptions& options,
+                                        SceneTextUse use, std::string& outText)
 {
     if (sceneFilePath.empty())
         return SceneIOResult{SceneIOError{sceneFilePath, 0, "Failed to write file"}};
@@ -4430,288 +5708,71 @@ SceneIOResult WriteSceneFile(ECS::World& world,
     saveCtx.AssetRoot = !options.assetRootOverride.empty()
                             ? options.assetRootOverride
                             : (options.assetResolver ? options.assetResolver->GetAssetRoot() : std::filesystem::path{});
+    SavedAssetPathTexts assetPathTexts(saveCtx.AssetRoot);
+    saveCtx.AssetPathTexts = &assetPathTexts;
     saveCtx.Resolver = options.assetResolver;
     saveCtx.Unresolved = world.TryGetUnresolvedComponents();
     saveCtx.IsGameSave = options.writeSimulationTick && !options.writePrefabHeader;
     std::vector<DrivenLineLeftOut> linesLeftOut;
     saveCtx.LinesLeftOut = &linesLeftOut;
 
-    // Collect entities
-    std::vector<ECS::EntityHandle> entities;
-    {
-        auto arches = world.GetAllArchetypes();
-        for (auto* a : arches)
-        {
-            if (!a)
-                continue;
-            for (const auto& h : a->CollectEntities())
-            {
-                if (h.IsValid() && world.IsValid(h))
-                    entities.push_back(h);
-            }
-        }
-    }
+    std::vector<ECS::EntityHandle> entities = CollectSceneEntities(world);
+    // The ids that the file gets.
+    FastHashMap<ECS::EntityHandle, std::string, ECS::EntityHandleHash> tagByEntity =
+        IdsForSave(world, entities, options.ensureSceneEntityTags);
 
-    if (options.ensureSceneEntityTags)
-    {
-        EnsureTags(world, entities);
-    }
+    SavedSubscenes subscenes;
+    if (options.preserveSubscenes)
+        subscenes = CollectSubscenes(world, entities, tagByEntity);
+    const std::vector<SavedSibling> siblings = OrderEntitiesForSave(world, subscenes, entities);
 
-    NormalizeHierarchySiblingOrderForSave(world, entities);
-    SortEntitiesDepthFirstForSave(world, entities);
-
-    // Build tag map
-    FastHashMap<ECS::EntityHandle, std::string, ECS::EntityHandleHash> tagByEntity;
-    tagByEntity.reserve(entities.size());
-    for (auto h : entities)
-    {
-        if (auto* tag = world.GetComponent<Components::SceneEntityTag>(h))
-            tagByEntity[h] = GetTagString(*tag);
-    }
     // Let EntityHandle fields serialize a stable reference to any of these entities.
     saveCtx.EntityTagById = &tagByEntity;
+    saveCtx.HasTagOfEachEntity = true;
 
-    std::ostringstream out;
+    const PreservedSceneText preserved = ParsePreservedSceneText(kept.Text);
+    std::string out;
+    out.reserve(entities.size() * kUsualEntitySectionBytes);
+    out.append(preserved.Preamble);
 
-    // The file whose comments, includes, resources and embeds the save carries over.
-    const std::filesystem::path& preservedSource = options.preserveFrom.empty() ? sceneFilePath : options.preserveFrom;
-
-    // Preserve comments (best-effort) by carrying over contiguous ';' comment blocks immediately preceding
-    // section headers from the existing file. This is not a perfect AST-preserving rewrite, but it keeps
-    // most human-authored commentary stable across saves.
-    FastHashMap<std::string, std::vector<std::string>, StringHash, std::equal_to<>> commentsBeforeSection;
-    std::vector<std::string> commentsAtEnd;
-    {
-        std::string existing;
-        if (ReadTextFile(preservedSource, existing))
-        {
-            std::istringstream in(existing);
-            std::string line;
-            std::vector<std::string> pending;
-            std::vector<std::string> leading;
-            bool beforeFirstSection = true;
-
-            auto makeKey = [](const std::string& type, const FastHashMap<std::string, std::string, StringHash, std::equal_to<>>& attrs) -> std::string
-            {
-                if (type == "resource")
-                {
-                    if (auto it = attrs.find("guid"); it != attrs.end() && !it->second.empty())
-                        return "resource:guid:" + it->second;
-                    if (auto it = attrs.find("path"); it != attrs.end() && !it->second.empty())
-                        return "resource:path:" + it->second;
-                }
-                if (type == "include")
-                {
-                    if (auto it = attrs.find("path"); it != attrs.end() && !it->second.empty())
-                        return "include:path:" + it->second;
-                }
-                if ((type == "scene" || type == "prefab") && attrs.find("version") != attrs.end())
-                    return type + ":__header__";
-                auto it = attrs.find("id");
-                if (it != attrs.end() && !it->second.empty())
-                    return type + ":" + it->second;
-                return type + ":__noid__";
-            };
-
-            while (std::getline(in, line))
-            {
-                const std::string_view t = TrimLineSpace(line);
-                if (t.empty() || (!t.empty() && t.front() == ';'))
-                {
-                    pending.push_back(line);
-                    if (beforeFirstSection)
-                        leading.push_back(line);
-                    continue;
-                }
-                if (t.front() == '[' && t.back() == ']')
-                {
-                    beforeFirstSection = false;
-                    std::string type;
-                    FastHashMap<std::string, std::string, StringHash, std::equal_to<>> attrs;
-                    if (ParseSectionHeader(t, type, attrs))
-                    {
-                        const std::string key = makeKey(type, attrs);
-                        TrimBlankLines(pending);
-                        if (!pending.empty() && commentsBeforeSection.find(key) == commentsBeforeSection.end())
-                            commentsBeforeSection.emplace(key, pending);
-                    }
-                    pending.clear();
-                    continue;
-                }
-
-                // Any other content breaks the pending "immediately preceding header" block.
-                beforeFirstSection = false;
-                pending.clear();
-            }
-
-            // The comment block after the last section stays at the end of the file.
-            if (!beforeFirstSection)
-            {
-                TrimBlankLines(pending);
-                commentsAtEnd = std::move(pending);
-            }
-
-            // Emit file preamble (comments before first header) if present.
-            TrimBlankLines(leading);
-            if (!leading.empty())
-            {
-                for (const auto& l : leading)
-                    out << l << "\n";
-                out << "\n";
-            }
-        }
-    }
-
-    // Preserve include/resource/embed sections that are not represented in the ECS world.
-    // These are copied from the existing on-disk file (if any) to keep authoring data stable.
-    struct PreservedResourceSection
-    {
-        std::string key;  // "guid:..." or "path:..."
-        std::string id;
-        std::string path;
-        std::string guid;
-    };
-    struct PreservedEmbedBlock
-    {
-        std::string id;
-        std::string guid; // as authored; empty means the block predates persisted identity
-        std::string headerLine;
-        std::vector<std::string> bodyLines; // raw lines up to the last line that is not blank and not a ';' comment
-    };
-
-    std::vector<std::string> preservedIncludes;
-    std::vector<PreservedResourceSection> preservedResources;
-    FastHashMap<std::string, std::string, StringHash, std::equal_to<>> preservedResourceIdByKey;
-    FastHashSet<std::string, StringHash, std::equal_to<>> preservedResourceIds;
-    std::vector<PreservedEmbedBlock> preservedEmbeds;
-
-    {
-        std::string existing;
-        if (ReadTextFile(preservedSource, existing))
-        {
-            std::vector<std::string> lines;
-            {
-                std::istringstream in(existing);
-                std::string line;
-                while (std::getline(in, line))
-                    lines.push_back(line);
-            }
-
-            auto isHeaderLine = [&](const std::string& l) -> bool
-            {
-                const std::string_view t = TrimLineSpace(l);
-                return !t.empty() && t.front() == '[' && t.back() == ']';
-            };
-
-            auto makeResourceKey = [](const FastHashMap<std::string, std::string, StringHash, std::equal_to<>>& attrs) -> std::string
-            {
-                auto itGuid = attrs.find("guid");
-                if (itGuid != attrs.end() && !itGuid->second.empty())
-                    return "guid:" + itGuid->second;
-                auto itPath = attrs.find("path");
-                if (itPath != attrs.end() && !itPath->second.empty())
-                    return "path:" + itPath->second;
-                return "path:";
-            };
-
-            for (size_t i = 0; i < lines.size(); ++i)
-            {
-                if (!isHeaderLine(lines[i]))
-                    continue;
-
-                std::string type;
-                FastHashMap<std::string, std::string, StringHash, std::equal_to<>> attrs;
-                if (!ParseSectionHeader(TrimLineSpace(lines[i]), type, attrs))
-                    continue;
-
-                if (type == "include")
-                {
-                    preservedIncludes.emplace_back(TrimLineSpace(lines[i]));
-                    continue;
-                }
-                if (type == "resource")
-                {
-                    const std::string key = makeResourceKey(attrs);
-                    auto itId = attrs.find("id");
-                    auto itPath = attrs.find("path");
-                    auto itGuid = attrs.find("guid");
-                    if (itId != attrs.end() && !itId->second.empty())
-                    {
-                        PreservedResourceSection r{};
-                        r.key = key;
-                        r.id = itId->second;
-                        r.path = (itPath != attrs.end()) ? itPath->second : std::string{};
-                        r.guid = (itGuid != attrs.end()) ? itGuid->second : std::string{};
-                        preservedResources.push_back(r);
-                        if (preservedResourceIdByKey.find(key) == preservedResourceIdByKey.end())
-                            preservedResourceIdByKey[key] = r.id;
-                        preservedResourceIds.insert(r.id);
-                    }
-                    continue;
-                }
-                if (type == "embed")
-                {
-                    PreservedEmbedBlock b{};
-                    auto itId = attrs.find("id");
-                    b.id = (itId != attrs.end()) ? itId->second : std::string{};
-                    if (auto itGuid = attrs.find("guid"); itGuid != attrs.end())
-                        b.guid = itGuid->second;
-                    b.headerLine = TrimLineSpace(lines[i]);
-                    size_t j = i + 1;
-                    for (; j < lines.size(); ++j)
-                    {
-                        if (isHeaderLine(lines[j]))
-                            break;
-                        b.bodyLines.push_back(lines[j]);
-                    }
-                    while (!b.bodyLines.empty() && IsBlankOrCommentLine(b.bodyLines.back()))
-                        b.bodyLines.pop_back();
-                    preservedEmbeds.push_back(std::move(b));
-                    i = j - 1;
-                    continue;
-                }
-
-                // Skip bodies of other section types.
-                size_t j = i + 1;
-                for (; j < lines.size(); ++j)
-                {
-                    if (isHeaderLine(lines[j]))
-                        break;
-                }
-                i = j - 1;
-            }
-        }
-    }
+    std::string sectionHeaders;
+    for (const std::string& include : preserved.Includes)
+        sectionHeaders.append(include).append(1, '\n');
+    for (const PreservedSceneText::EmbedSection& embed : preserved.Embeds)
+        sectionHeaders.append(embed.HeaderLine).append(1, '\n');
+    // Without the sections of the old file, a line cannot name a material of them.
+    const bool keepsSections = options.preservePrefabInstances || options.preserveSubscenes;
+    const KeptSectionIds keptIds =
+        keepsSections ? ReadKeptSectionIds(kept.File, sectionHeaders, saveCtx.Resolver) : KeptSectionIds{};
+    saveCtx.EmbedIdByGuid = &keptIds.EmbedByGuid;
 
     if (options.writePrefabHeader)
-        out << "[prefab version=1]\n\n";
+        out.append("[prefab version=1]\n\n");
     else
     {
-        out << "[scene name=\"" << sceneFilePath.stem().string() << "\" version=1";
+        // Without a name, a load takes that of the file, the same one.
+        const std::string name = PathToNativeUtf8(sceneFilePath.stem());
+        out.append("[scene");
+        if (FitsQuotedValue(name))
+            AppendHeaderAttribute(out, "name", name);
+        out.append(" version=1");
         if (options.writeSimulationTick)
-            out << " simulation_tick=" << world.GetSimulationClock().GetTick();
-        if (!options.backupOf.empty())
-            out << " backup_of=\"" << options.backupOf << "\"";
-        out << "]\n\n";
+            out.append(" simulation_tick=").append(std::to_string(world.GetSimulationClock().GetTick()));
+        AppendHeaderAttribute(out, "backup_of", options.backupOf);
+        out.append("]\n\n");
     }
-    const auto schemas = SceneSchemaRegistry::GetAllSorted();
+    SavedComponentSchemas componentSchemas;
 
     // If requested, re-serialize prefab instances back to [prefab] sections (plus [resource] lines),
     // rather than flattening all instantiated entities.
     std::vector<SavedPrefabInstance> prefabRoots;
     PrefabTemplates prefabTemplates(options);
-    struct SubsceneRoot
-    {
-        ECS::EntityHandle h{};
-        std::string id;         // SceneEntityTag of subscene root (instance id)
-        std::string sourcePath; // as-authored resource path
-        std::string sourceGuid; // optional
-        bool hasOffset = false;
-        float ox = 0, oy = 0, oz = 0;
-        bool enabled = true;
-    };
-    std::vector<SubsceneRoot> subsceneRoots;
+    SubsceneFaults subsceneFaults;
+    std::vector<SavedSection> sections; // the header of each section written, for the check at the end
+    sections.reserve(entities.size());
     FastHashSet<ECS::EntityHandle, ECS::EntityHandleHash> excluded; // instance roots and members, subscene roots and children, runtime-only entities
+    SavedPlaces placesToWrite; // filled when the sections are known
+    saveCtx.PlacesToWrite = &placesToWrite;
 
     // Runtime-only entities (HLOD proxies, spline placement pieces, terrain collider
     // tiles) are engine-created and reconstructed at runtime; they must never be written
@@ -4723,66 +5784,45 @@ SceneIOResult WriteSceneFile(ECS::World& world,
             excluded.insert(h);
     }
 
-    // An entity parented to a runtime-only one would emit a parent= naming no block
-    // in the file, and the loader hard-rejects a missing parent — a scene that fails
-    // to open, silently. Refuse the save and name the fix, as the instanced-parent
-    // cases do. Keyed on the tag rather than on `excluded`, which also holds
-    // prefab and subscene roots: those ARE written, as their own sections, and
-    // parenting under one is legal.
-    const auto RuntimeOnlyParentOf = [&world](ECS::EntityHandle h) -> ECS::EntityHandle
-    {
-        const auto* p = world.GetComponent<Components::Parent>(h);
-        if (p && p->Entity.IsValid() && world.IsValid(p->Entity) &&
-            world.HasComponent<Components::RuntimeOnlyEntity>(p->Entity))
-        {
-            return p->Entity;
-        }
-        return {};
-    };
+    // The objects of a subscene stay in its own file.
+    for (const auto& [object, root] : subscenes.RootByObject)
+        excluded.insert(object);
+    std::optional<std::string> refusedWorld = DescribeRefusedSave(world, excluded);
+    if (!refusedWorld && !options.preservePrefabInstances)
+        refusedWorld = DescribeInstanceWithoutParts(world, entities);
+    if (refusedWorld)
+        return SceneIOResult{SceneIOError{sceneFilePath, 0, std::move(*refusedWorld)}};
 
-    if (options.preservePrefabInstances || options.preserveSubscenes)
+    if (keepsSections)
     {
-        if (options.preserveSubscenes)
-        {
-            for (auto h : entities)
-            {
-                const auto* ss = world.GetComponent<Components::SceneSubsceneInstance>(h);
-                if (!ss)
-                    continue;
-                const std::string id = tagByEntity.count(h) ? tagByEntity[h] : SceneEntityFallbackId(h);
-                SubsceneRoot r{};
-                r.h = h;
-                r.id = id;
-                r.sourcePath = std::string(ss->SourcePath());
-                r.sourceGuid = std::string(ss->SourceGuid());
-                r.hasOffset = ss->hasOffset;
-                r.ox = ss->offsetX;
-                r.oy = ss->offsetY;
-                r.oz = ss->offsetZ;
-                r.enabled = !world.HasComponent<ECS::ComponentDisabled<Components::SceneSubsceneInstance>>(h);
-                subsceneRoots.push_back(std::move(r));
-            }
-        }
-
-        // Exclude subscene roots and their prefixed children from normal [entity] blocks.
-        for (const auto& sr : subsceneRoots)
-        {
-            excluded.insert(sr.h);
-            const std::string prefix = sr.id + ".";
-            for (auto h : entities)
-            {
-                auto it = tagByEntity.find(h);
-                if (it == tagByEntity.end())
-                    continue;
-                if (it->second.starts_with(prefix))
-                    excluded.insert(h);
-            }
-        }
+        subsceneFaults = FindSubsceneFaults(world, entities, subscenes, tagByEntity);
+        // Nobody watches an autosave or a game save, and a save that writes no file loses more than one move.
+        if (subsceneFaults.Refusal.empty() && subsceneFaults.LostMoveCount > 0 && IsDocumentSave(options))
+            subsceneFaults.Refusal = subsceneFaults.LostMove + ". " + subsceneFaults.UndoLostMove;
+        if (!subsceneFaults.Refusal.empty())
+            return SceneIOResult{SceneIOError{sceneFilePath, 0, std::move(subsceneFaults.Refusal)}};
 
         SceneIOError collectError;
         if (!CollectPrefabInstances(world, entities, options, saveCtx, sceneFilePath, tagByEntity, excluded,
                                     prefabTemplates, prefabRoots, collectError))
             return SceneIOResult{std::move(collectError)};
+        // A spawn gives its world no path of a missing asset, and the parts of a spawned prefab write their own lines.
+        if (prefabTemplates.world)
+        {
+            TakeMissingAssetPaths(world, *prefabTemplates.world);
+            saveCtx.Unresolved = world.TryGetUnresolvedComponents();
+        }
+
+        // The ids of the [resource] lines that the file keeps, by GUID or path.
+        SceneTextMap preservedResourceIdByKey;
+        FastHashSet<std::string, StringHash, std::equal_to<>> usedIds;
+        for (const PreservedSceneText::ResourceSection& resource : preserved.Resources)
+        {
+            if (resource.Id.empty())
+                continue;
+            usedIds.insert(resource.Id);
+            preservedResourceIdByKey.try_emplace(resource.Key, resource.Id);
+        }
 
         // Emit resources for prefab instances (deduped by guid/path).
         struct ResourceKey
@@ -4792,7 +5832,7 @@ SceneIOResult WriteSceneFile(ECS::World& world,
             std::string guid; // optional
         };
         std::vector<ResourceKey> resourceKeys;
-        resourceKeys.reserve(prefabRoots.size() + subsceneRoots.size());
+        resourceKeys.reserve(prefabRoots.size() + subscenes.All.size());
         {
             FastHashSet<std::string, StringHash, std::equal_to<>> seen;
             for (const auto& instance : prefabRoots)
@@ -4803,8 +5843,13 @@ SceneIOResult WriteSceneFile(ECS::World& world,
                     continue;
                 resourceKeys.push_back(ResourceKey{k, instance.sourcePath, instance.sourceGuid});
             }
-            for (const auto& sr : subsceneRoots)
+            for (SavedSubscene& sr : subscenes.All)
             {
+                // A scene may name its subscene by the path alone. The line that this save adds gets a GUID, also for a
+                // file that the asset database does not list yet, and the key has it, so the next save into the same
+                // file finds the line. A line of the file with the path alone stays as it is.
+                if (sr.sourceGuid.empty() && !preservedResourceIdByKey.contains("path:" + sr.sourcePath))
+                    sr.sourceGuid = HealGuidFromAuthoredPath(saveCtx, sr.sourcePath, /*mintIfUnknown=*/true);
                 const std::string k = !sr.sourceGuid.empty() ? ("guid:" + sr.sourceGuid) : ("path:" + sr.sourcePath);
                 if (!seen.insert(k).second)
                     continue;
@@ -4813,10 +5858,11 @@ SceneIOResult WriteSceneFile(ECS::World& world,
             std::sort(resourceKeys.begin(), resourceKeys.end(), [](const ResourceKey& a, const ResourceKey& b) { return a.key < b.key; });
         }
 
-        // Determine resource ids, reusing any existing ids from the previous file (keyed by guid/path).
+        // Determine resource ids, reusing the ids of the kept lines.
         FastHashMap<std::string, std::string, StringHash, std::equal_to<>> resourceIdByKey;
         resourceIdByKey.reserve(resourceKeys.size());
-        FastHashSet<std::string, StringHash, std::equal_to<>> usedIds = preservedResourceIds;
+        // A load refuses a file in which a new resource has the id of an embed, or of a section of an included file.
+        usedIds.insert(keptIds.All.begin(), keptIds.All.end());
 
         auto allocId = [&]() -> std::string
         {
@@ -4834,374 +5880,293 @@ SceneIOResult WriteSceneFile(ECS::World& world,
         for (const auto& rk : resourceKeys)
         {
             auto it = preservedResourceIdByKey.find(rk.key);
-            if (it != preservedResourceIdByKey.end())
-            {
-                resourceIdByKey[rk.key] = it->second;
-                usedIds.insert(it->second);
-            }
-            else
-            {
-                resourceIdByKey[rk.key] = allocId();
-            }
+            resourceIdByKey[rk.key] = it != preservedResourceIdByKey.end() ? it->second : allocId();
         }
 
         // Emit preserved includes.
-        for (const auto& inc : preservedIncludes)
+        for (const std::string& include : preserved.Includes)
         {
             std::string type;
-            FastHashMap<std::string, std::string, StringHash, std::equal_to<>> attrs;
-            if (ParseSectionHeader(inc, type, attrs))
-            {
-                if (auto itPath = attrs.find("path"); itPath != attrs.end())
-                {
-                    const std::string ckey = "include:path:" + itPath->second;
-                    if (auto it = commentsBeforeSection.find(ckey); it != commentsBeforeSection.end())
-                    {
-                        for (const auto& l : it->second)
-                            out << l << "\n";
-                    }
-                }
-            }
-            out << inc << "\n";
+            SectionAttributes attributes;
+            if (ParseSectionHeader(include, type, attributes))
+                out.append(preserved.FindCommentsBefore(
+                    "include:path", FindAttribute(attributes, "path").value_or(std::string_view{})));
+            const std::optional<std::string> movedPath =
+                options.backupOf.empty() ? MovedIncludePath(sceneFilePath, include, kept.File) : std::nullopt;
+            out.append(movedPath ? "[include path=\"" + *movedPath + "\"]" : include).append(1, '\n');
         }
-        if (!preservedIncludes.empty())
-            out << "\n";
+        if (!preserved.Includes.empty())
+            out.append(1, '\n');
 
         // Emit resources: keep any existing resource lines, then add missing required ones.
         FastHashSet<std::string, StringHash, std::equal_to<>> emittedKeys;
-        emittedKeys.reserve(preservedResources.size() + resourceKeys.size());
-        for (const auto& pr : preservedResources)
+        emittedKeys.reserve(preserved.Resources.size() + resourceKeys.size());
+        for (const PreservedSceneText::ResourceSection& resource : preserved.Resources)
         {
-            const std::string ckey = !pr.guid.empty() ? ("resource:guid:" + pr.guid) : ("resource:path:" + pr.path);
-            if (auto it = commentsBeforeSection.find(ckey); it != commentsBeforeSection.end())
+            out.append(preserved.FindCommentsBefore("resource", resource.Key));
+            if (!resource.LineWithoutId.empty())
             {
-                for (const auto& l : it->second)
-                    out << l << "\n";
+                // No reference can name it, so an object that uses the same asset still gets a line with an id.
+                out.append(resource.LineWithoutId).append(1, '\n');
+                continue;
             }
-            out << "[resource id=\"" << pr.id << "\"";
-            if (!pr.path.empty())
-                out << " path=\"" << pr.path << "\"";
-            if (!pr.guid.empty())
-                out << " guid=\"" << pr.guid << "\"";
-            out << "]\n";
-            emittedKeys.insert(pr.key);
+            AppendResourceLine(out, saveCtx, SceneDoc::Resource{resource.Id, resource.Path, resource.Guid});
+            emittedKeys.insert(resource.Key);
         }
         for (const auto& rk : resourceKeys)
         {
             if (emittedKeys.find(rk.key) != emittedKeys.end())
                 continue;
-            const std::string ckey = !rk.guid.empty() ? ("resource:guid:" + rk.guid) : ("resource:path:" + rk.path);
-            if (auto it = commentsBeforeSection.find(ckey); it != commentsBeforeSection.end())
-            {
-                for (const auto& l : it->second)
-                    out << l << "\n";
-            }
-
-            // If we didn't already have a GUID in the authoring file, try to
-            // resolve one via the registry. mintIfUnknown=true because the
-            // [resource] section is a stable indirection target — every
-            // entry should round-trip through reload, so we mint a fresh
-            // guid for paths the registry hasn't observed yet (e.g. assets
-            // imported in this session before scan completion).
-            std::string guidOut = rk.guid;
-            if (guidOut.empty())
-                guidOut = HealGuidFromAuthoredPath(saveCtx, rk.path, /*mintIfUnknown=*/true);
-
-            out << "[resource id=\"" << resourceIdByKey[rk.key] << "\"";
-            if (!rk.path.empty())
-                out << " path=\"" << rk.path << "\"";
-            if (!guidOut.empty())
-                out << " guid=\"" << guidOut << "\"";
-            out << "]\n";
+            out.append(preserved.FindCommentsBefore("resource", rk.key));
+            AppendResourceLine(out, saveCtx, SceneDoc::Resource{resourceIdByKey[rk.key], rk.path, rk.guid});
             emittedKeys.insert(rk.key);
         }
-        if (!preservedResources.empty() || !resourceKeys.empty())
-            out << "\n";
+        if (!preserved.Resources.empty() || !resourceKeys.empty())
+            out.append(1, '\n');
+        // A load refuses the whole file for one resource that it cannot find.
+        if (const std::string& path = assetPathTexts.GetPathWithoutIdentity(); !path.empty())
+            return RefuseAssetWithoutIdentity(sceneFilePath, path);
 
-        // Emit embeds verbatim (they are not represented in the ECS world), except
-        // that a block without a persisted identity gains one. The value written is
-        // the identity this very file resolved to on load, so the first save after
-        // this feature migrates the embed in place without moving it; from then on
-        // the identity is a property of the block rather than of the scene's path.
-        //
-        // Only with a resolver bound: the derivation reproduces the identity a load
-        // saw only if both agree on where the scene's GUID comes from. Stamping a
-        // path-derived GUID into a file the editor loads registry-backed would
-        // freeze the wrong identity, so a resolver-less save leaves the block
-        // unmigrated (which is what it did before this attribute existed).
-        for (const auto& eb : preservedEmbeds)
+        // Emit embeds verbatim: they are not represented in the ECS world. ReadKeptSceneLines gave each header the
+        // identity that the world holds, so the next save finds the block of its references, also after a save under
+        // another name.
+        for (const PreservedSceneText::EmbedSection& embed : preserved.Embeds)
         {
-            if (!eb.id.empty())
-            {
-                if (auto it = commentsBeforeSection.find("embed:" + eb.id); it != commentsBeforeSection.end())
-                {
-                    for (const auto& l : it->second)
-                        out << l << "\n";
-                }
-            }
-            if (eb.guid.empty() && !eb.id.empty() && saveCtx.Resolver)
-            {
-                const GUID legacyGuid = DeriveLegacyEmbedGuid(saveCtx.Resolver, sceneFilePath, eb.id);
-                out << InsertHeaderAttribute(eb.headerLine, "guid", legacyGuid.ToString()) << "\n";
-            }
-            else
-            {
-                out << eb.headerLine << "\n";
-            }
-            for (const auto& l : eb.bodyLines)
-                out << l << "\n";
-            out << "\n";
+            if (!embed.Id.empty())
+                out.append(preserved.FindCommentsBefore("embed", embed.Id));
+            out.append(embed.HeaderLine).append(1, '\n').append(embed.Body).append(1, '\n');
         }
 
-        // Sort prefab instances so an instance whose parent belongs to another comes after it.
-        std::vector<size_t> sorted;
-        sorted.reserve(prefabRoots.size());
-        enum class Mark : uint8_t
-        {
-            None,
-            Temp,
-            Perm
-        };
-        std::vector<Mark> marks(prefabRoots.size(), Mark::None);
-        std::function<bool(size_t)> dfs = [&](size_t i) -> bool
-        {
-            if (marks[i] == Mark::Perm)
-                return true;
-            if (marks[i] == Mark::Temp)
-                return false;
-            marks[i] = Mark::Temp;
-            if (const auto parentInstance = prefabRoots[i].parentInstance)
-            {
-                if (!dfs(*parentInstance))
-                    return false;
-            }
-            marks[i] = Mark::Perm;
-            sorted.push_back(i);
-            return true;
-        };
-        for (size_t i = 0; i < prefabRoots.size(); ++i)
-        {
-            if (marks[i] == Mark::None)
-            {
-                if (!dfs(i))
-                {
-                    return SceneIOResult{SceneIOError{sceneFilePath, 0, "Cycle detected in prefab instance parenting (cannot save)"}};
-                }
-            }
-        }
-        std::reverse(sorted.begin(), sorted.end());
+        placesToWrite = FindPlacesToWrite(world, NumberEntitiesForSave(world, subscenes, prefabRoots, siblings),
+                                          ListSections(entities, excluded, prefabRoots, subscenes));
 
         // Emit non-instanced entities first (depth-first hierarchy order matching the editor Hierarchy panel).
-        std::vector<std::string> lines;
-        for (auto h : entities)
-        {
-            lines.clear();
-            if (excluded.count(h) > 0)
-                continue;
-
-            const std::string id = tagByEntity.count(h) ? tagByEntity[h] : SceneEntityFallbackId(h);
-
-            if (const ECS::EntityHandle generatedParent = RuntimeOnlyParentOf(h); generatedParent.IsValid())
-            {
-                return SceneIOResult{SceneIOError{sceneFilePath, 0,
-                         "Cannot save: entity '" + id + "' is parented under generated entity '" +
-                             DescribeEntity(world, generatedParent) +
-                             "', which is never written to the scene. Re-parent it under the entity that "
-                             "generates those pieces."}};
-            }
-
-            // Parent
-            std::string parentStr;
-            if (auto* p = world.GetComponent<Components::Parent>(h))
-            {
-                auto it = tagByEntity.find(p->Entity);
-                if (p->Entity.IsValid() && it != tagByEntity.end())
-                    parentStr = it->second;
-            }
-
-            // Disallow parenting under a subscene's entity (cannot be represented in file). An entity
-            // under a prefab instance's member is an entity added on the instance, written here.
-            if (!parentStr.empty())
-            {
-                for (const auto& sr : subsceneRoots)
-                {
-                    const std::string pref = sr.id + ".";
-                    if (parentStr.starts_with(pref))
-                    {
-                        return SceneIOResult{SceneIOError{sceneFilePath, 0, "Cannot save: entity '" + id + "' is parented under subscene-instanced entity '" + parentStr + "'"}};
-                    }
-                }
-            }
-
-            if (auto it = commentsBeforeSection.find("entity:" + id); it != commentsBeforeSection.end())
-            {
-                for (const auto& l : it->second)
-                    out << l << "\n";
-            }
-            out << "[entity id=\"" << id << "\"";
-            if (!parentStr.empty())
-                out << " parent=\"" << parentStr << "\"";
-            out << "]\n";
-
-            for (const auto* schema : schemas)
-            {
-                if (schema)
-                    schema->Serialize(world, h, saveCtx, lines);
-            }
-            SerializeReflectedComponents(world, h, saveCtx, lines);
-            SerializeSwitchedOffComponents(world, h, lines);
-            SerializePreservedComponents(world, h, lines);
-            ApplyPreservedFieldOverrides(world, h, lines);
-            RemoveDrivenLines(saveCtx, world, h, lines);
-            for (const auto& l : lines)
-                out << l << "\n";
-            out << "\n";
-        }
+        if (std::optional<std::string> refusal = AppendEntitySections(world, entities, excluded, tagByEntity, saveCtx,
+                                                                      componentSchemas, preserved, sections, out))
+            return SceneIOResult{SceneIOError{sceneFilePath, 0, std::move(*refusal)}};
 
         // Emit prefab instance sections. Each body is what the instance changes in its prefab.
-        for (size_t si : sorted)
+        for (const SavedPrefabInstance& instance : prefabRoots)
         {
-            const SavedPrefabInstance& instance = prefabRoots[si];
+            sections.push_back({instance.h, instance.id, instance.parentId, SavedSectionKind::PrefabInstance});
             const std::string rkKey =
                 !instance.sourceGuid.empty() ? ("guid:" + instance.sourceGuid) : ("path:" + instance.sourcePath);
             const std::string sourceId = resourceIdByKey.count(rkKey) ? resourceIdByKey[rkKey] : std::string{};
 
-            if (auto it = commentsBeforeSection.find("prefab:" + instance.id); it != commentsBeforeSection.end())
-            {
-                for (const auto& l : it->second)
-                    out << l << "\n";
-            }
-            out << "[prefab id=\"" << instance.id << "\"";
-            if (!sourceId.empty())
-                out << " source=\"" << sourceId << "\"";
-            if (!instance.parentId.empty())
-                out << " parent=\"" << instance.parentId << "\"";
-            out << "]\n";
-            std::string body;
-            WritePrefabInstanceBody(world, instance, prefabTemplates, saveCtx, schemas, body);
-            out << body << "\n";
+            out.append(preserved.FindCommentsBefore("prefab", instance.id));
+            out.append("[prefab id=\"").append(instance.id).append(1, '"');
+            AppendHeaderAttribute(out, "source", sourceId);
+            AppendHeaderAttribute(out, "parent", instance.parentId);
+            out.append("]\n");
+            WritePrefabInstanceBody(world, instance, prefabTemplates, saveCtx, componentSchemas, out);
+            out.append(1, '\n');
         }
 
-        // Emit subscene instance sections (deterministic by id).
-        std::sort(subsceneRoots.begin(), subsceneRoots.end(), [](const SubsceneRoot& a, const SubsceneRoot& b) { return a.id < b.id; });
-        for (const auto& sr : subsceneRoots)
+        // Emit subscene instance sections.
+        for (const SavedSubscene& sr : subscenes.All)
         {
+            sections.push_back({sr.h, sr.id, sr.parentId, SavedSectionKind::Subscene});
             const std::string rkKey = !sr.sourceGuid.empty() ? ("guid:" + sr.sourceGuid) : ("path:" + sr.sourcePath);
             const std::string sourceId = resourceIdByKey.count(rkKey) ? resourceIdByKey[rkKey] : std::string{};
 
-            if (auto it = commentsBeforeSection.find("subscene:" + sr.id); it != commentsBeforeSection.end())
-            {
-                for (const auto& l : it->second)
-                    out << l << "\n";
-            }
-            out << "[subscene id=\"" << sr.id << "\"";
-            if (!sourceId.empty())
-                out << " source=\"" << sourceId << "\"";
-            out << "]\n";
+            out.append(preserved.FindCommentsBefore("subscene", sr.id));
+            out.append("[subscene id=\"").append(sr.id).append(1, '"');
+            AppendHeaderAttribute(out, "source", sourceId);
+            AppendHeaderAttribute(out, "parent", sr.parentId);
+            out.append("]\n");
 
             if (sr.hasOffset)
-                out << "offset = " << FormatFloat3(sr.ox, sr.oy, sr.oz) << "\n";
+                out.append("offset = ").append(FormatFloat3(sr.ox, sr.oy, sr.oz)).append(1, '\n');
             if (!sr.enabled)
-                out << "enabled = false\n";
-            out << "\n";
+                out.append("enabled = false\n");
+            if (const auto place = placesToWrite.find(sr.h); place != placesToWrite.end())
+                out.append(kSubscenePlaceKey).append(" = ").append(std::to_string(place->second)).append(1, '\n');
+            out.append(1, '\n');
         }
     }
     else
     {
-        FastHashSet<std::string, StringHash, std::equal_to<>> usedTags;
-        usedTags.reserve(tagByEntity.size());
-        for (const auto& [entityId, tag] : tagByEntity)
-            usedTags.insert(tag);
+        TakenIds taken(tagByEntity);
         for (auto h : entities)
         {
             if (excluded.count(h) == 0)
-                AssignSceneLevelIdIfNeeded(world, h, tagByEntity, usedTags);
+                AssignSceneLevelIdIfNeeded(world, h, tagByEntity, taken);
         }
+        placesToWrite = FindPlacesToWrite(world, NumberEntitiesForSave(world, subscenes, prefabRoots, siblings),
+                                          ListSections(entities, excluded, prefabRoots, subscenes));
 
-        std::vector<std::string> lines;
-        for (auto h : entities)
-        {
-            lines.clear();
-            if (excluded.count(h) > 0)
-                continue;
-
-            const std::string id = tagByEntity.count(h) ? tagByEntity[h] : SceneEntityFallbackId(h);
-
-            if (const ECS::EntityHandle generatedParent = RuntimeOnlyParentOf(h); generatedParent.IsValid())
-            {
-                return SceneIOResult{SceneIOError{sceneFilePath, 0,
-                         "Cannot save: entity '" + id + "' is parented under generated entity '" +
-                             DescribeEntity(world, generatedParent) +
-                             "', which is never written to the scene. Re-parent it under the entity that "
-                             "generates those pieces."}};
-            }
-
-            // Parent
-            std::string parentStr;
-            if (auto* p = world.GetComponent<Components::Parent>(h))
-            {
-                auto it = tagByEntity.find(p->Entity);
-                if (p->Entity.IsValid() && it != tagByEntity.end())
-                    parentStr = it->second;
-            }
-
-            out << "[entity id=\"" << id << "\"";
-            if (!parentStr.empty())
-                out << " parent=\"" << parentStr << "\"";
-            out << "]\n";
-
-            for (const auto* schema : schemas)
-            {
-                if (schema)
-                    schema->Serialize(world, h, saveCtx, lines);
-            }
-            SerializeReflectedComponents(world, h, saveCtx, lines);
-            SerializeSwitchedOffComponents(world, h, lines);
-            SerializePreservedComponents(world, h, lines);
-            ApplyPreservedFieldOverrides(world, h, lines);
-            RemoveDrivenLines(saveCtx, world, h, lines);
-            for (const auto& l : lines)
-                out << l << "\n";
-            out << "\n";
-        }
+        // This form of a file keeps no comments of its sections.
+        if (std::optional<std::string> refusal =
+                AppendEntitySections(world, entities, excluded, tagByEntity, saveCtx, componentSchemas,
+                                     PreservedSceneText{}, sections, out))
+            return SceneIOResult{SceneIOError{sceneFilePath, 0, std::move(*refusal)}};
     }
 
+    if (std::optional<std::string> refusal = DescribeRefusedSections(world, sections))
+        return SceneIOResult{SceneIOError{sceneFilePath, 0, std::move(*refusal)}};
+    // Nobody watches an autosave or a game save, and one that writes no file loses more than the asset of a component.
+    if (IsDocumentSave(options))
+    {
+        if (const std::string& path = assetPathTexts.GetPathWithoutIdentity(); !path.empty())
+            return RefuseAssetWithoutIdentity(sceneFilePath, path);
+        if (const std::string leftOut = assetPathTexts.DescribePathsLeftOut(); !leftOut.empty())
+            Logger::Log::Warning("Scene: '{}' or a prefab in it uses an asset whose path has a quotation mark or a "
+                                 "control character. The file names the asset by its GUID alone: {}. Rename the file "
+                                 "or the folder.",
+                                 PathToNativeUtf8(sceneFilePath), leftOut);
+    }
+    if (subsceneFaults.LostMoveCount > 0)
+    {
+        const std::size_t more = subsceneFaults.LostMoveCount - 1;
+        Logger::Log::Warning("Scene: this save of '{}' leaves out a move that a scene file cannot hold: {}.{}",
+                             PathToNativeUtf8(sceneFilePath), subsceneFaults.LostMove,
+                             more > 0 ? " " + FormatCount(more, "more move is left out.", "more moves are left out.")
+                                      : std::string());
+    }
+
+    for (const std::string& section : preserved.UnknownSections)
+        out.append(section).append(1, '\n');
+
+    // The comments of a section that this save does not write go to the end of the file.
+    std::string commentsAtEnd;
+    const std::string_view hierarchyComments = preserved.FindCommentsBefore("hierarchy_ui", kNoSectionId);
+    const std::string_view cameraComments = preserved.FindCommentsBefore("editor_camera", kNoSectionId);
     if (options.hierarchyUi)
     {
-        out << "\n[hierarchy_ui]\n";
+        out.append(1, '\n').append(hierarchyComments).append("[hierarchy_ui]\n");
         std::vector<std::string> sorted = options.hierarchyUi->expandedSceneEntityTags;
         std::sort(sorted.begin(), sorted.end());
-        out << "expanded = " << FormatQuoted(Join(sorted, ",")) << "\n";
-        out << "selection = " << FormatQuoted(Join(options.hierarchyUi->selectionSceneEntityTagsOrdered, ";")) << "\n";
+        out.append("expanded = ").append(FormatQuoted(Join(sorted, ","))).append(1, '\n');
+        out.append("selection = ")
+            .append(FormatQuoted(Join(options.hierarchyUi->selectionSceneEntityTagsOrdered, ";")))
+            .append(1, '\n');
+    }
+    else
+    {
+        commentsAtEnd.append(hierarchyComments);
     }
 
     if (options.editorCamera)
     {
         const SceneEditorCamera& c = *options.editorCamera;
-        out << "\n[editor_camera]\n";
-        out << "pos_x = " << FormatDouble(c.Position.X) << "\n";
-        out << "pos_y = " << FormatDouble(c.Position.Y) << "\n";
-        out << "pos_z = " << FormatDouble(c.Position.Z) << "\n";
-        out << "yaw_deg = " << c.YawDeg << "\n";
-        out << "pitch_deg = " << c.PitchDeg << "\n";
-        out << "distance = " << c.Distance << "\n";
-        out << "is_2d = " << (c.Is2D ? "true" : "false") << "\n";
+        out.append(1, '\n').append(cameraComments).append("[editor_camera]\n");
+        out.append("pos_x = ").append(FormatDouble(c.Position.X)).append(1, '\n');
+        out.append("pos_y = ").append(FormatDouble(c.Position.Y)).append(1, '\n');
+        out.append("pos_z = ").append(FormatDouble(c.Position.Z)).append(1, '\n');
+        out.append(std::format("yaw_deg = {:g}\npitch_deg = {:g}\ndistance = {:g}\n", c.YawDeg, c.PitchDeg, c.Distance));
+        out.append(c.Is2D ? "is_2d = true\n" : "is_2d = false\n");
+    }
+    else
+    {
+        commentsAtEnd.append(cameraComments);
     }
 
-    std::string text = out.str();
+    commentsAtEnd.append(preserved.CommentsAtEnd);
     if (!commentsAtEnd.empty())
     {
-        if (!text.ends_with("\n\n"))
-            text += '\n';
-        for (const std::string& commentLine : commentsAtEnd)
-            text += commentLine + '\n';
+        if (!out.ends_with("\n\n"))
+            out.append(1, '\n');
+        out.append(commentsAtEnd);
     }
-    if (!WriteTextFileAtomic(sceneFilePath, text))
+
+    // The [include] lines of a backup are those of its scene.
+    const bool hasLinesOfTheScene = !options.backupOf.empty() && !kept.File.empty();
+    QuoteUnknownFileIds(sceneFilePath, hasLinesOfTheScene ? kept.File : sceneFilePath,
+                        {.AssetResolver = options.assetResolver, .AssetRootOverride = options.assetRootOverride}, out);
+
+    if (use == SceneTextUse::File)
     {
-        Logger::Log::Error("Scene: failed to write '{}'", sceneFilePath.string());
-        return SceneIOResult{SceneIOError{sceneFilePath, 0, "Failed to write file"}};
+        if (IsDocumentSave(options))
+            WriteTagsBack(world, entities, tagByEntity);
+        else
+            KeepSavedEntityIds(world, tagByEntity);
     }
+
+    outText = std::move(out);
     return SceneIOResult{std::nullopt, std::move(linesLeftOut)};
+}
+
+SceneIOResult MakeSceneFileText(ECS::World& world, const std::filesystem::path& sceneFilePath,
+                                const KeptSceneLines& kept, const SceneWriteOptions& options, SceneTextUse use,
+                                std::string& outText)
+{
+    SceneIOResult noMemory = NoMemoryRefusal(sceneFilePath);
+    try
+    {
+        return BuildSceneFileText(world, sceneFilePath, kept, options, use, outText);
+    }
+    catch (const std::bad_alloc&)
+    {
+        return noMemory;
+    }
+}
+
+static std::atomic<SavedSceneFileCheck> s_SavedSceneFileCheck = nullptr;
+
+SavedSceneFileCheck SetSavedSceneFileCheckForTesting(SavedSceneFileCheck check)
+{
+    return s_SavedSceneFileCheck.exchange(check);
+}
+
+// The asset database of the engine. Empty in a program with no engine.
+static std::optional<AssetManagerSceneResolver> MakeEngineAssetResolver()
+{
+    EngineCore& engine = EngineCore::GetInstance();
+    AssetManager* assets = engine.TryGetAssetManager();
+    if (!assets)
+        return std::nullopt;
+    return std::optional<AssetManagerSceneResolver>(std::in_place, *assets, engine.GetResolvedAssetRoot(),
+                                                    AssetManagerSceneResolver::UnknownFile::AssignGuid);
+}
+
+SceneIOResult WriteSceneFile(ECS::World& world,
+                             const std::filesystem::path& sceneFilePath,
+                             const SceneWriteOptions& requested)
+{
+    SceneIOResult noMemory = NoMemoryRefusal(sceneFilePath);
+    try
+    {
+        SceneWriteOptions options = requested;
+        std::optional<AssetManagerSceneResolver> engineAssets =
+            requested.assetResolver ? std::nullopt : MakeEngineAssetResolver();
+        if (engineAssets)
+            options.assetResolver = &*engineAssets;
+
+        KeptSceneLines inPlace;
+        if (!options.keptLines)
+            inPlace = ReadKeptSceneLines(sceneFilePath, options.assetResolver).value_or(KeptSceneLines{});
+        std::string text;
+        SceneIOResult made = MakeSceneFileText(world, sceneFilePath, options.keptLines ? *options.keptLines : inPlace,
+                                               options, SceneTextUse::File, text);
+        if (!made)
+            return made;
+        if (std::string reason; !WriteTextFileAtomic(sceneFilePath, text, &reason))
+        {
+            Logger::Log::Error("Scene: failed to write '{}': {}", PathToNativeUtf8(sceneFilePath), reason);
+            // No full stop at the end: the editor puts the text into a sentence.
+            return SceneIOResult{SceneIOError{sceneFilePath, 0,
+                                              "Failed to write file: " + reason +
+                                                  ". Make sure that its folder exists, that the file and the folder "
+                                                  "are writable, that no other program holds the file and that the "
+                                                  "disk has free space"}};
+        }
+        // The file has the GUIDs of the assets that the world uses now. A backup leaves the scene's own file as it is.
+        if (options.assetResolver && options.backupOf.empty())
+            options.assetResolver->ForgetReferencesFoundByPath(sceneFilePath);
+        if (const SavedSceneFileCheck check = s_SavedSceneFileCheck)
+            check(sceneFilePath, options);
+        made.WrittenText = std::move(text);
+        return made;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return noMemory;
+    }
+}
+
+bool IsSavedGame(const std::filesystem::path& sceneFilePath)
+{
+    return !ReadSceneHeaderAttribute(sceneFilePath, "simulation_tick").value_or(std::string{}).empty();
 }
 
 } // namespace GameEngine::Scene

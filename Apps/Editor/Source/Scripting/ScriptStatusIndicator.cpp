@@ -19,6 +19,8 @@ std::string DescribeManaged(const ScriptAssemblyStatus& managed)
     case ScriptAssemblyState::Building:
         return "Building C# scripts...";
     case ScriptAssemblyState::Loaded:
+        if (managed.TypeCount == 0)
+            return "No C# components or systems";
         return "C# scripts loaded (" + std::to_string(managed.TypeCount) +
                (managed.TypeCount == 1 ? " type)" : " types)");
     case ScriptAssemblyState::Failed:
@@ -36,6 +38,8 @@ std::string DescribeNative(NativeScriptState native)
 {
     switch (native)
     {
+    case NativeScriptState::Waiting:
+        return "C++ modules wait for the running build...";
     case NativeScriptState::Building:
         return "building C++ modules...";
     case NativeScriptState::Loaded:
@@ -48,13 +52,15 @@ std::string DescribeNative(NativeScriptState native)
     return {};
 }
 
-std::string StateClassFor(NativeScriptState native, ScriptAssemblyState managed)
+std::string StateClassFor(NativeScriptState native, const ScriptAssemblyStatus& managed)
 {
-    if (native == NativeScriptState::Failed || managed == ScriptAssemblyState::Failed)
+    if (native == NativeScriptState::Failed || managed.State == ScriptAssemblyState::Failed)
         return kFailClass;
-    if (native == NativeScriptState::Building || managed == ScriptAssemblyState::Building)
+    if (native == NativeScriptState::Waiting || native == NativeScriptState::Building ||
+        managed.State == ScriptAssemblyState::Building)
         return kBuildingClass;
-    if (native == NativeScriptState::Loaded || managed == ScriptAssemblyState::Loaded)
+    if (native == NativeScriptState::Loaded ||
+        (managed.State == ScriptAssemblyState::Loaded && managed.TypeCount > 0))
         return kOkClass;
     return {};
 }
@@ -92,7 +98,7 @@ ScriptStatusDisplay ScriptStatusIndicator::Describe(NativeScriptState native, co
     const std::string nativeText = DescribeNative(native);
     if (!nativeText.empty())
         display.Text += ", " + nativeText;
-    display.StateClass = StateClassFor(native, managed.State);
+    display.StateClass = StateClassFor(native, managed);
     return display;
 }
 

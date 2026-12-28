@@ -437,8 +437,8 @@ TEST(AiRegistryTests, AReloadLogsTheNamesThatItRemoved)
         Logger::Log::Flush();
     }
     ASSERT_EQ(lines.size(), 1u);
-    EXPECT_NE(lines[0].find("the reload of module 'GuardModule' removed the names that its new code does not "
-                            "register: input 'Threat', condition 'SeesEnemy', event 'Alarm', task 'Walk'."),
+    EXPECT_NE(lines[0].find("these names of module 'GuardModule' are not registered now: input 'Threat', condition "
+                            "'SeesEnemy', event 'Alarm', task 'Walk'."),
               std::string::npos)
         << lines[0];
 }

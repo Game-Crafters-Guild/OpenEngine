@@ -18,6 +18,7 @@ SceneProbeWorldEpochs SceneProbeWorldEpochs::Read(const RenderServices& services
     epochs.DynamicDepth = services.GetIdleElisionFrameState().DepthDynamicEpoch;
     epochs.Materials = Material::GetGlobalContentEpoch();
     epochs.Pipelines = services.Materials().PipelineReadinessEpoch();
+    epochs.FeatureContent = services.FeatureContentVersion();
     return epochs;
 }
 
@@ -25,15 +26,8 @@ void SceneProbeRecaptureSchedule::Tick(float deltaTimeSeconds, const SceneProbeW
                                        bool pipelinesBuilding)
 {
     m_SecondsSinceBake += deltaTimeSeconds;
-    if (pipelinesBuilding || epochs.Pipelines != m_ObservedPipelines)
-    {
-        m_ObservedPipelines = epochs.Pipelines;
-        m_FramesPipelinesRested = 0;
-    }
-    else if (m_FramesPipelinesRested < kPipelineRestFrames)
-    {
-        ++m_FramesPipelinesRested;
-    }
+    m_PipelinesRest.Observe(epochs.Pipelines, pipelinesBuilding);
+    m_FeatureContentRest.Observe(epochs.FeatureContent, false);
 }
 
 bool SceneProbeRecaptureSchedule::Due(uint64_t inputDigest, const SceneProbeWorldEpochs& epochs,
@@ -45,7 +39,8 @@ bool SceneProbeRecaptureSchedule::Due(uint64_t inputDigest, const SceneProbeWorl
         return true;
     if (realtimeInterval < 0.0f)
         return m_ConvergenceBakesRemaining > 0 ||
-               (epochs.Pipelines != m_LastEpochs.Pipelines && PipelinesRested());
+               (epochs.FeatureContent != m_LastEpochs.FeatureContent && m_FeatureContentRest.Rested()) ||
+               (epochs.Pipelines != m_LastEpochs.Pipelines && m_PipelinesRest.Rested());
     if (realtimeInterval == 0.0f)
         return true;
     return m_SecondsSinceBake >= realtimeInterval &&
@@ -55,22 +50,42 @@ bool SceneProbeRecaptureSchedule::Due(uint64_t inputDigest, const SceneProbeWorl
 void SceneProbeRecaptureSchedule::ConsumeBake(uint64_t inputDigest, const SceneProbeWorldEpochs& epochs,
                                               bool realtime)
 {
-    // A Once probe takes a Pipelines move only once the epoch has rested; until
-    // then it keeps the old value, so the move re-arms it after the burst.
-    const bool pipelinesTaken = realtime || PipelinesRested();
+    // A Once probe takes a Pipelines or FeatureContent move at its first bake or once that epoch has
+    // rested; until then it keeps the old value, so the move re-arms it after the burst.
+    const bool takeAtOnce = realtime || m_LastInputDigest == 0;
+    const bool pipelinesTaken = takeAtOnce || m_PipelinesRest.Rested();
     const bool pipelinesLanded = pipelinesTaken && epochs.Pipelines != m_LastEpochs.Pipelines;
-    const bool changed = inputDigest != m_LastInputDigest || pipelinesLanded ||
+    const bool featureContentTaken = takeAtOnce || m_FeatureContentRest.Rested();
+    const bool featureContentLanded =
+        featureContentTaken && epochs.FeatureContent != m_LastEpochs.FeatureContent;
+    const bool changed = inputDigest != m_LastInputDigest || pipelinesLanded || featureContentLanded ||
                          (realtime && epochs != m_LastEpochs);
     if (changed)
         m_ConvergenceBakesRemaining = kConvergenceBakes;
     else if (m_ConvergenceBakesRemaining > 0)
         --m_ConvergenceBakesRemaining;
     const uint64_t keptPipelines = m_LastEpochs.Pipelines;
+    const uint64_t keptFeatureContent = m_LastEpochs.FeatureContent;
     m_LastInputDigest = inputDigest;
     m_LastEpochs = epochs;
     if (!pipelinesTaken)
         m_LastEpochs.Pipelines = keptPipelines;
+    if (!featureContentTaken)
+        m_LastEpochs.FeatureContent = keptFeatureContent;
     m_SecondsSinceBake = 0.0f;
+}
+
+void SceneProbeRecaptureSchedule::EpochRest::Observe(uint64_t value, bool reset)
+{
+    if (reset || value != Observed)
+    {
+        Observed = value;
+        FramesRested = 0;
+    }
+    else if (FramesRested < kPipelineRestFrames)
+    {
+        ++FramesRested;
+    }
 }
 
 } // namespace Engine::Renderer

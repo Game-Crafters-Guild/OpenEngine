@@ -3,7 +3,10 @@
 #include "TerrainECS/TerrainRenderPublication.h"
 #include "TerrainECS/SurfaceHeightQuery.h"
 #include "TerrainECS/TerrainPages.h"
+#include "TerrainECS/HeightPageStoreLoader.h"
+#include "TerrainECS/TerrainSizingPlan.h"
 #include "TerrainECS/Planet/PlanetChart.h"
+#include "Ground/TerrainPendingGround.h"
 #include "Planet/PlanetPageBodyFill.h"
 #include "TerrainECS/Components/TerrainPageCollider.h"
 #include "TerrainECS/Components/TerrainPlanetPageCollider.h"
@@ -11,6 +14,7 @@
 #include "Components/RuntimeOnlyEntity.h"
 #include "Components/Transform.h"
 #include "Core/CpuProfiler.h"
+#include "Core/Engine.h"
 #include "ECS/ECS.h"
 #include "ECS/WorldTemplateImplementations.inl"
 #include "ECS/ECSTemplates.h"
@@ -21,12 +25,14 @@
 #include "PhysicsECS/Components/PhysicsBody.h"
 #include "PhysicsECS/Components/PhysicsCollider.h"
 #include "PhysicsECS/Components/HeightFieldColliderShape.h"
+#include "PhysicsECS/Systems/PhysicsWorldHooks.h"
 #include "Types/FlatSet.h"
 
 #include <algorithm>
 #include <atomic>
 #include <compare>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -173,9 +179,8 @@ bool ContainsKey(const std::vector<uint64>& sortedKeys, uint64 key)
     return std::binary_search(sortedKeys.begin(), sortedKeys.end(), key);
 }
 
-// Wakes the dynamic bodies over the built footprint of the released heightfield `entity`. A body asleep
-// on the ground does not wake when the ground's body goes, so it would stay above the ground that
-// replaces it. Each `grounds` heightfield moves the bodies over it that its surface buries on top of it.
+// Settles the dynamic bodies over the built footprint of the released heightfield `entity`: each `grounds`
+// heightfield moves the bodies over it that its surface buries on top of it.
 void SettleBodiesOverReleasedHeightField(const ECS::World& world, Physics::PhysicsWorld& physicsWorld,
                                          ECS::EntityHandle entity, std::span<const ECS::EntityHandle> grounds)
 {
@@ -203,34 +208,23 @@ void SettleBodiesOverReleasedHeightField(const ECS::World& world, Physics::Physi
                 std::span(groundData.samples, static_cast<size_t>(groundData.sampleCount) * groundData.sampleCount),
                 groundData.sampleCount, box);
     }
-    physicsWorld.ActivateBodiesInAABB(box);
 }
 
-// Frees the entity's backend body now and settles the bodies over it on each of `grounds` (with none it only
-// wakes them). The entity stays live until the next flush, so its runtime handles are cleared here: nothing
+// Frees the entity's backend body now, which wakes the bodies asleep on it, and settles the bodies over it on each
+// of `grounds`. The entity stays live until the next flush, so its runtime handles are cleared here: nothing
 // reads the freed body before the removal, and the OnRemove<PhysicsBody> hook finds them cleared.
 void ReleaseColliderBody(ECS::World& world, ECS::EntityHandle entity, std::span<const ECS::EntityHandle> grounds = {})
 {
-    auto* pw = PhysicsECS::PhysicsWorldService::TryGet();
+    auto* physicsWorld = PhysicsECS::PhysicsWorldService::TryGet();
     auto* body = world.GetComponentForWrite<Components::PhysicsBody>(entity);
-    if (!pw || !body || !body->initialized)
+    if (!physicsWorld || !body || !body->initialized)
         return;
     if (body->body.IsValid())
     {
-        pw->DestroyBody(body->body);
-        SettleBodiesOverReleasedHeightField(world, *pw, entity, grounds);
+        physicsWorld->DestroyBody(body->body);
+        SettleBodiesOverReleasedHeightField(world, *physicsWorld, entity, grounds);
     }
-    if (body->shape.IsValid())
-        pw->DestroyShape(body->shape);
-    for (uint16 i = 0; i < body->childShapeCount; ++i)
-        if (body->childShapes[i].IsValid())
-            pw->DestroyShape(body->childShapes[i]);
-    body->body = {};
-    body->shape = {};
-    for (uint16 i = 0; i < body->childShapeCount; ++i)
-        body->childShapes[i] = {};
-    body->childShapeCount = 0;
-    body->initialized = false;
+    PhysicsECS::ReleasePhysicsBody(*body);
 }
 
 // Points the collider at the terrain's current data and dimensions and clears its
@@ -323,6 +317,7 @@ bool CurrentKeyBelow(const CurrentPageCollider& collider, uint64 key)
 // A paged planar terrain (the first entity of its tiled handle) with its window pages.
 struct PagedTerrain
 {
+    ECS::EntityHandle Entity;
     TiledTerrainHandle Tiled;
     SurfaceHeightQuery Query;
     std::span<const PageStreaming::PageAddress> Window;
@@ -354,25 +349,26 @@ struct PreviousPageCollider
 };
 
 // Adds the terrain and its window pages unless it is spherical, has no page source yet, or shares the tiled
-// handle of one already added (a duplicated entity: the first one's colliders serve it).
-void AddPagedTerrain(std::vector<PagedTerrain>& terrains, FlatSet<WindowPageKey>& windowPages,
-                     TerrainService& service, const Components::Terrain& terrain,
+// handle of one already added (a duplicated entity: the first one's colliders serve it). True when it has pages.
+bool AddPagedTerrain(std::vector<PagedTerrain>& terrains, FlatSet<WindowPageKey>& windowPages,
+                     TerrainService& service, ECS::EntityHandle entity, const Components::Terrain& terrain,
                      const Components::WorldTransform& transform)
 {
     if (terrain.Domain == Components::TerrainDomain::Spherical)
-        return;
+        return false;
     const TiledTerrainHandle tiled{terrain.TiledTerrainHandle, terrain.TiledTerrainGeneration};
     for (const PagedTerrain& paged : terrains)
         if (paged.Tiled == tiled)
-            return;
+            return true;
     SurfaceHeightQuery query = service.SurfaceQuery(terrain, transform);
     if (!query.HasPageSource())
-        return;
+        return false;
     const std::size_t index = terrains.size();
-    PagedTerrain& paged = terrains.emplace_back(PagedTerrain{tiled, std::move(query), {}, {}});
+    PagedTerrain& paged = terrains.emplace_back(PagedTerrain{entity, tiled, std::move(query), {}, {}});
     paged.Window = service.FinestWindowPages(terrain);
     for (const PageStreaming::PageAddress& page : paged.Window)
         windowPages.Insert(WindowPageKey{index, PageKey(page.X, page.Z)});
+    return true;
 }
 
 std::size_t FindPagedTerrain(const std::vector<PagedTerrain>& terrains, uint32 index, uint32 generation)
@@ -411,6 +407,14 @@ bool AddPreviousPageCollider(const ECS::World& world, ECS::EntityHandle entity, 
     return true;
 }
 
+// A current page collider whose body is not built yet.
+struct UnbuiltPageCollider
+{
+    ECS::EntityHandle Entity;
+    std::size_t Terrain = 0; ///< its terrain's index in the update's paged terrains
+    PageStreaming::PageAddress Page;
+};
+
 // Keeps a collider whose page is still in its terrain's window and whose samples come from the
 // stream it reads now: it leaves the window list (not provisioned again) and takes the edits to its
 // page as a region of its body. A collider of an older stream of a paged terrain with a built body
@@ -418,7 +422,8 @@ bool AddPreviousPageCollider(const ECS::World& world, ECS::EntityHandle entity, 
 // collider is an orphan.
 void SweepPageCollider(const ECS::World& world, TerrainService& service, const std::vector<PagedTerrain>& terrains,
                        FlatSet<WindowPageKey>& windowPages, std::vector<PreviousPageCollider>& previous,
-                       PageColliderOrphans& orphans, ECS::EntityHandle entity,
+                       std::vector<UnbuiltPageCollider>& unbuilt, PageColliderOrphans& orphans,
+                       ECS::EntityHandle entity,
                        const Components::TerrainPageCollider& tag)
 {
     const std::size_t terrain = FindPagedTerrain(terrains, tag.TiledIndex, tag.TiledGeneration);
@@ -431,6 +436,8 @@ void SweepPageCollider(const ECS::World& world, TerrainService& service, const s
     {
         service.RefreshPagePhysicsHandle(paged->Query, tag.PageX, tag.PageZ,
                                          {tag.PhysicsHandleIndex, tag.PhysicsHandleGeneration});
+        if (!HasBuiltBody(world, entity))
+            unbuilt.push_back({entity, terrain, PageStreaming::PageAddress{0, 0, tag.PageX, tag.PageZ}});
         return;
     }
     if (paged && data && !current && HasBuiltBody(world, entity) &&
@@ -519,26 +526,91 @@ void HandOverPageColliders(ECS::World& world, const TerrainService& service, std
     }
 }
 
-// The active planet: the enabled spherical terrain with the smallest DrawOrderKey. Only one planet gets
-// page bodies, as only one terrain draws. `planetCount` counts every enabled spherical terrain.
-ECS::EntityHandle FindActivePlanet(ECS::World& world, uint32& planetCount)
+// What the heights of a planar terrain wait for that has no pages yet.
+GroundWait WaitForHeights(TerrainService& service, const Components::Terrain& terrain)
 {
-    ECS::EntityHandle activePlanet{};
-    uint64 activePlanetKey = 0;
-    planetCount = 0;
-    world.Query<ECS::Read<Components::Terrain>, ECS::Read<Components::WorldTransform>>().Each(
-        [&](ECS::EntityHandle entity, const Components::Terrain& terrain, const Components::WorldTransform&) {
-            if (terrain.Domain != Components::TerrainDomain::Spherical)
-                return;
-            ++planetCount;
-            const uint64 key = DrawOrderKey(terrain, entity);
-            if (!activePlanet.IsValid() || key < activePlanetKey)
-            {
-                activePlanet = entity;
-                activePlanetKey = key;
-            }
-        });
-    return activePlanet;
+    GroundWait wait{GroundWaitCause::Heights, /*IsUnderWay=*/!service.IsTiledTerrainBaseReady(terrain)};
+    if (wait.IsUnderWay || terrain.BaseSource != Components::TerrainBaseSource::HeightmapAsset)
+        return wait;
+    wait.IsUnderWay = service.GetHeightPageStores().IsCooking(terrain.TerrainAssetGuid.ToGuid());
+    const TiledTerrainData* tiled =
+        service.GetTiledTerrainData(TiledTerrainHandle{terrain.TiledTerrainHandle, terrain.TiledTerrainGeneration});
+    wait.HasFailed = tiled != nullptr && tiled->HeightPagesFailed;
+    return wait;
+}
+
+// Names the footprint of a planar terrain whose heights decode or cook. A terrain that is refused for its size never
+// gets ground, so nothing waits for it.
+void NameFootprintWithoutHeights(TerrainService& service, ECS::EntityHandle entity,
+                                 const Components::Terrain& terrain, const Components::WorldTransform& transform,
+                                 TerrainPendingGround& pendingGround)
+{
+    if (terrain.Domain == Components::TerrainDomain::Spherical || terrain.TerrainDataHandle != 0 ||
+        terrain.TerrainDataGeneration != 0)
+        return;
+    // The first handle has index 0, so the generation counts too.
+    const bool hasTiles = terrain.TiledTerrainHandle != 0 || terrain.TiledTerrainGeneration != 0;
+    // Asked first: the question for the heights starts their decode.
+    if (!hasTiles && IsPlanarTerrainSizeRefused(terrain.SizeX, terrain.SizeZ, terrain.SamplesPerMeter))
+        return;
+    const GroundWait wait = WaitForHeights(service, terrain);
+    // A base that became ready after the extraction of this frame gets its tiles in the next one.
+    const bool getsTiles = wait.IsUnderWay || pendingGround.WaitedForHeights(entity);
+    if (!hasTiles && !getsTiles)
+        return;
+    pendingGround.AddFootprint(entity, terrain, transform, wait);
+}
+
+// What the collider `entity` waits for. Its body comes in the update that takes the built shape, so a shape with no
+// body after that has nothing under way: the physics refused the body.
+GroundWait WaitForBody(const ECS::World& world, ECS::EntityHandle entity)
+{
+    const auto* shape = world.GetComponent<Components::HeightFieldColliderShape>(entity);
+    if (shape == nullptr)
+        return GroundWait{GroundWaitCause::Body};
+    return GroundWait{GroundWaitCause::Body, /*IsUnderWay=*/shape->lastBuiltVersion == 0u,
+                      /*HasFailed=*/shape->buildFailedVersion != 0u};
+}
+
+// Whether the load of a page runs or waits for its turn. A failed load is tried again, but it can fail for ever.
+bool IsLoading(const PageStreaming::PageLoadProgress& progress)
+{
+    return progress.State == PageStreaming::PageLoadState::UnderWay && progress.FailedLoads == 0u;
+}
+
+// What a page that has no collider waits for, or none when its source has no such page.
+std::optional<GroundWait> WaitForPage(const PageStreaming::PageLoadProgress& progress)
+{
+    if (progress.State == PageStreaming::PageLoadState::Absent)
+        return std::nullopt;
+    if (progress.State == PageStreaming::PageLoadState::OnCpu)
+        return GroundWait{GroundWaitCause::Body};
+    return GroundWait{GroundWaitCause::Page, IsLoading(progress)};
+}
+
+// What a body page with no collider waits for: the pages in `reads`, which its heights come from, or its collider,
+// which a fill makes. `isFilling`: a fill of the planet runs.
+GroundWait WaitForPlanetPage(const TerrainPages& pages, ECS::EntityHandle planet,
+                             std::span<const PageStreaming::PageAddress> reads, bool isFilling)
+{
+    bool hasAllPages = true;
+    GroundWait wait{GroundWaitCause::Page};
+    for (const PageStreaming::PageAddress& read : reads)
+    {
+        const PageStreaming::PageLoadProgress progress = pages.LoadProgress(planet, read);
+        hasAllPages &= progress.State == PageStreaming::PageLoadState::OnCpu;
+        wait.IsUnderWay |= IsLoading(progress);
+    }
+    return hasAllPages ? GroundWait{GroundWaitCause::Body, isFilling} : wait;
+}
+
+// Whether a built collider of an older stream still stands on the page.
+bool HasGroundOfOlderStream(const PagedTerrain& paged, std::size_t terrain, const PageStreaming::PageAddress& page,
+                            const std::vector<PreviousPageCollider>& previous)
+{
+    return std::ranges::any_of(
+        previous, [&paged, terrain, &page](const PreviousPageCollider& collider)
+        { return collider.Terrain == terrain && PageMeetsCollider(paged.Query, page, collider); });
 }
 
 // A terrain switched from Planar to Spherical keeps the planar heightfield collider the single-terrain
@@ -772,14 +844,22 @@ struct PageColliderScratch
 {
     std::vector<PagedTerrain> Terrains;
     FlatSet<WindowPageKey> WindowPages;
+    std::vector<UnbuiltPageCollider> Unbuilt;
 };
 
 TerrainPhysicsSystem::TerrainPhysicsSystem()
-    : m_PlanetScratch(std::make_unique<PlanetColliderScratch>()), m_PageScratch(std::make_unique<PageColliderScratch>())
+    : m_PlanetScratch(std::make_unique<PlanetColliderScratch>())
+    , m_PageScratch(std::make_unique<PageColliderScratch>())
+    , m_PendingGround(std::make_unique<TerrainPendingGround>())
 {
 }
 
 TerrainPhysicsSystem::~TerrainPhysicsSystem() = default;
+
+void TerrainPhysicsSystem::ReportLoadingWork(SceneLoadTracker& tracker)
+{
+    m_PendingGround->ReportLoadingWork(tracker);
+}
 
 bool ColliderMatchesTerrain(const Components::HeightFieldColliderShape& shape, const Components::Terrain& terrain)
 {
@@ -787,7 +867,7 @@ bool ColliderMatchesTerrain(const Components::HeightFieldColliderShape& shape, c
            shape.sizeX == terrain.SizeX && shape.sizeZ == terrain.SizeZ && shape.heightScale == terrain.HeightScale;
 }
 
-void TerrainPhysicsSystem::Update(ECS::World& world, float32 /*deltaTime*/)
+void TerrainPhysicsSystem::Update(ECS::World& world, float32 deltaTime)
 {
     // Only provision components when the physics world exists (play mode).
     if (!PhysicsECS::PhysicsWorldService::IsInitialized())
@@ -804,6 +884,9 @@ void TerrainPhysicsSystem::Update(ECS::World& world, float32 /*deltaTime*/)
         m_TrackedWorld = world.GetWorldId();
         m_TrackedReset = world.GetLifecycleResetGeneration();
     }
+    if (!m_PendingGround->ReportsLoadingWork() && EngineCore::GetInstance().IsInitialized())
+        ReportLoadingWork(EngineCore::GetInstance().GetSceneLoadTracker());
+    m_PendingGround->Begin(world, deltaTime);
     std::vector<ECS::EntityHandle> staleColliders;
 
     // ---- Single (non-tiled) terrain provisioning ----
@@ -874,6 +957,8 @@ void TerrainPhysicsSystem::Update(ECS::World& world, float32 /*deltaTime*/)
 
     // ---- Streamed planet page bodies ----
     UpdatePlanetColliders(world, *terrainService);
+
+    m_PendingGround->Publish(world);
 }
 
 void TerrainPhysicsSystem::UpdatePageColliders(ECS::World& world, TerrainService& service)
@@ -883,9 +968,9 @@ void TerrainPhysicsSystem::UpdatePageColliders(ECS::World& world, TerrainService
     terrains.clear();
     windowPages.Clear();
     world.Query<ECS::Read<Components::Terrain>, ECS::Read<Components::WorldTransform>>().Each(
-        [&terrains, &windowPages, &service](const Components::Terrain& terrain,
-                                            const Components::WorldTransform& transform) {
-            AddPagedTerrain(terrains, windowPages, service, terrain, transform);
+        [&](ECS::EntityHandle entity, const Components::Terrain& terrain, const Components::WorldTransform& transform) {
+            if (!AddPagedTerrain(terrains, windowPages, service, entity, terrain, transform))
+                NameFootprintWithoutHeights(service, entity, terrain, transform, *m_PendingGround);
         });
 
     // Every page collider this system owns, whatever its enable state: one switched off still claims
@@ -895,15 +980,26 @@ void TerrainPhysicsSystem::UpdatePageColliders(ECS::World& world, TerrainService
     // hand-over.
     PageColliderOrphans orphans;
     std::vector<PreviousPageCollider> previous;
+    std::vector<UnbuiltPageCollider>& unbuilt = m_PageScratch->Unbuilt;
+    unbuilt.clear();
     world.Query<ECS::Read<Components::TerrainPageCollider>>().IncludeDisabled().Each(
-        [&world, &service, &terrains, &windowPages, &previous, &orphans](ECS::EntityHandle entity,
-                                                                         const Components::TerrainPageCollider& tag) {
-            SweepPageCollider(world, service, terrains, windowPages, previous, orphans, entity, tag);
+        [&](ECS::EntityHandle entity, const Components::TerrainPageCollider& tag) {
+            SweepPageCollider(world, service, terrains, windowPages, previous, unbuilt, orphans, entity, tag);
         });
     HandOverPageColliders(world, service, terrains, previous, orphans);
     // The body is freed now, in the window PhysicsInit mutates bodies in and before the step; the
     // entity's destruction is deferred to the next flush (ReleaseColliderBody).
     TearDownOrphans(world, service, orphans);
+
+    for (const UnbuiltPageCollider& collider : unbuilt)
+    {
+        const PagedTerrain& paged = terrains[collider.Terrain];
+        // A collider that is switched off gets no body.
+        if (ECS::Entity(&world, collider.Entity).IsEnabledInHierarchy() &&
+            !HasGroundOfOlderStream(paged, collider.Terrain, collider.Page, previous))
+            m_PendingGround->AddPage(paged.Entity, paged.Query, collider.Page,
+                                     WaitForBody(world, collider.Entity));
+    }
 
     // A window page without a collider gets one once it is on the CPU at level 0; the residency's
     // window fetch brings it (design D3), so a page still on its way is provisioned a later frame.
@@ -915,6 +1011,9 @@ void TerrainPhysicsSystem::UpdatePageColliders(ECS::World& world, TerrainService
             const PagedTerrain& paged = terrains[terrain];
             if (!windowPages.Contains(WindowPageKey{terrain, PageKey(page.X, page.Z)}))
                 continue;
+            const std::optional<GroundWait> wait = WaitForPage(service.FinestPageLoadProgress(paged.Tiled, page));
+            if (wait && !HasGroundOfOlderStream(paged, terrain, page, previous))
+                m_PendingGround->AddPage(paged.Entity, paged.Query, page, *wait);
             const TerrainService::PagePhysicsHandle handle = service.AcquirePagePhysicsHandle(paged.Query, page.X, page.Z);
             if (handle.Index == 0)
                 continue;
@@ -965,9 +1064,11 @@ void TerrainPhysicsSystem::RemoveOrphanedPlanarColliders(ECS::World& world)
 void TerrainPhysicsSystem::UpdatePlanetColliders(ECS::World& world, TerrainService& service)
 {
     GE_CPU_PROFILE_SCOPE("Terrain.PlanetColliders");
-    uint32 planetCount = 0;
-    const ECS::EntityHandle planet = FindActivePlanet(world, planetCount);
-    if (planetCount > 1 && !m_WarnedDuplicatePlanetClaim)
+    const ActivePlanet active = FindActivePlanet(world);
+    // Only the active planet gets page bodies, and none while it has no place in the world.
+    const ECS::EntityHandle planet =
+        world.HasComponent<Components::WorldTransform>(active.Entity) ? active.Entity : ECS::EntityHandle{};
+    if (active.Count > 1 && !m_WarnedDuplicatePlanetClaim)
     {
         Logger::Log::Warning("TerrainPhysicsSystem: multiple spherical terrains; only the one that draws first "
                              "gets planet colliders");
@@ -1042,6 +1143,36 @@ void TerrainPhysicsSystem::UpdatePlanetColliders(ECS::World& world, TerrainServi
             continue;
         m_PlanetFills.push_back(std::move(fill));
         ++started;
+    }
+    NamePendingPlanetPages(world, *pages, planet, view);
+}
+
+void TerrainPhysicsSystem::NamePendingPlanetPages(ECS::World& world, const TerrainPages& pages,
+                                                  ECS::EntityHandle planet, const PlanetCpuView& view)
+{
+    const PlanetBodySweep& sweep = m_PlanetScratch->Sweep;
+    std::vector<PageStreaming::PageAddress>& reads = m_PlanetScratch->Reads;
+    for (const PageStreaming::PageAddress& page : view.BodyPages)
+    {
+        const uint64 key = PlanetPageKey(page);
+        if (FindBody(sweep.BuiltCurrent, key) != nullptr ||
+            std::ranges::any_of(sweep.Previous, [&world, key](const PlanetBodyRecord& record)
+                                { return record.Key == key && HasBuiltBody(world, record.Entity); }))
+            continue;
+        GroundWait wait{GroundWaitCause::Body};
+        if (const PlanetBodyRecord* body = FindBody(sweep.Current, key))
+        {
+            if (!ECS::Entity(&world, body->Entity).IsEnabledInHierarchy())
+                continue;
+            wait = WaitForBody(world, body->Entity);
+        }
+        else
+        {
+            reads.clear();
+            AppendPlanetPageBodyReads(view.Layout, view.ReferenceRadius, page.Face, page.X, page.Z, reads);
+            wait = WaitForPlanetPage(pages, planet, reads, /*isFilling=*/!m_PlanetFills.empty());
+        }
+        m_PendingGround->AddPlanetPage(planet, view, pages.PlanetSurfaceQuery(planet), page, wait);
     }
 }
 

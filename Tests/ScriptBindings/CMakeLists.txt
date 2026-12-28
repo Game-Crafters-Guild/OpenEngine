@@ -7,10 +7,11 @@ set(testOutput "$<TARGET_FILE_DIR:BindingTestScene>")
 file(REAL_PATH "${DOTNET_EXECUTABLE}" dotnetExecutable)
 get_filename_component(dotnetDir "${dotnetExecutable}" DIRECTORY)
 
-# The physics scene that the tests step, on the same Engine. The tests load it through
-# DllImport("BindingTestScene"), so it keeps the shared-library suffix on every platform.
-add_library(BindingTestScene MODULE BindingTestScene.cpp)
+# The physics scene that the tests step and the schedule that ticks their C# systems, on the same Engine. The
+# tests load it through DllImport("BindingTestScene"), so it keeps the shared-library suffix on every platform.
+add_library(BindingTestScene MODULE BindingTestScene.cpp BindingTestScripts.cpp BindingTestTerrain.cpp)
 target_link_libraries(BindingTestScene PRIVATE Engine)
+target_include_directories(BindingTestScene PRIVATE ${CMAKE_SOURCE_DIR}/Tests/Audio)
 set_target_properties(BindingTestScene PROPERTIES
     FOLDER "Tests"
     SUFFIX "${CMAKE_SHARED_LIBRARY_SUFFIX}")
@@ -33,7 +34,8 @@ add_dependencies(BuildManagedBindingTests GameEngine.Native BindingTestScene)
 
 # ProjectReferences share these outputs with application builds. Finish their
 # CMake producers before the test project's MSBuild graph visits them again.
-add_dependencies(BuildManagedBindingTests ScriptingBindingsAssembly ScriptingAbiAssembly EntitySystemGeneratorAssembly)
+add_dependencies(BuildManagedBindingTests ScriptingBindingsAssembly ScriptingAbiAssembly ScriptingRuntimeAssembly
+    EntitySystemGeneratorAssembly)
 
 # The interop test build compiles the same projects, and two MSBuild runs at the same
 # time race on their obj/ outputs (CS2012).

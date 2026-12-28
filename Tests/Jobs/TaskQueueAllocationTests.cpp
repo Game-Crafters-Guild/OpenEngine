@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <string>
 #include <thread>
 
 namespace
@@ -196,6 +197,84 @@ TEST(TaskQueueAllocation, JobCounterQueueGrowthIsSeenByTheCounter)
                 static_cast<unsigned long long>(growth.Allocations),
                 static_cast<unsigned long long>(growth.SlabHeapAllocations));
     EXPECT_GE(queueAllocations, kTaggedBlocks - 1);
+}
+
+// Blocks of the lane backlog pin: more than moodycamel's default block index of 32 entries, fewer than a lane of a
+// pool with kBacklogWorkers workers starts with.
+constexpr std::size_t kBacklogWorkers = 8;
+constexpr std::size_t kBacklogBlocks = 36;
+constexpr std::size_t kBacklogTasks = kBacklogBlocks * TaskQueue::BLOCK_SIZE;
+
+// Publishes kBacklogTasks tasks into `lane` from this thread while no worker dequeues. Returns the allocations of the
+// lane's queue: the slab pool counts the envelopes that miss its freelist, and they are subtracted.
+std::uint64_t CountBacklogAllocations(JobSystem::WorkStealingThreadPool& pool, WorkerGate& gate,
+                                      JobSystem::JobPriority lane)
+{
+    std::atomic<std::size_t> ran{0};
+    const auto publish = [&pool, &ran, lane]
+    { pool.EnqueueWork([&ran] { ran.fetch_add(1, std::memory_order_acq_rel); }, lane); };
+    // The first publish of a thread into a lane builds its producer and its block index.
+    publish();
+    YieldUntilCount(ran, 1);
+
+    gate.Hold();
+    const std::uint64_t slabHeapBefore = JobSystem::Detail::GetTaskSlabStatsForTests().HeapAllocs;
+    std::uint64_t allocations = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::Process);
+        for (std::size_t i = 0; i < kBacklogTasks; ++i)
+        {
+            publish();
+        }
+        allocations = scope.Count();
+    }
+    allocations -= JobSystem::Detail::GetTaskSlabStatsForTests().HeapAllocs - slabHeapBefore;
+    gate.Release();
+    YieldUntilCount(ran, kBacklogTasks + 1);
+    return allocations;
+}
+
+// A thread outside the pool starts with a block index that holds every block a lane starts with, so a backlog that
+// fits in those blocks allocates nothing.
+TEST(TaskQueueAllocation, ABacklogFromOutsideThePoolGrowsNoLane)
+{
+    JobSystem::WorkStealingThreadPool pool(kBacklogWorkers);
+    WorkerGate gate(pool);
+    EXPECT_EQ(CountBacklogAllocations(pool, gate, JobSystem::JobPriority::Normal), 0u);
+    EXPECT_EQ(CountBacklogAllocations(pool, gate, JobSystem::JobPriority::Awaited), 0u);
+    EXPECT_EQ(CountBacklogAllocations(pool, gate, JobSystem::JobPriority::Background), 0u);
+}
+
+// Publishes kBacklogTasks tasks into `lane` from the worker of a pool with one worker, so nothing dequeues meanwhile.
+// The worker's producer keeps the blocks that it takes.
+void PublishBacklogFromTheWorker(JobSystem::WorkStealingThreadPool& pool, JobSystem::JobPriority lane)
+{
+    std::atomic<std::size_t> ran{0};
+    pool.EnqueueWork(
+        [&pool, &ran, lane]
+        {
+            for (std::size_t i = 0; i < kBacklogTasks; ++i)
+            {
+                pool.EnqueueWork([&ran] { ran.fetch_add(1, std::memory_order_acq_rel); }, lane);
+            }
+        });
+    YieldUntilCount(ran, kBacklogTasks);
+}
+
+// A lane uses its blocks again. With one worker and one blocking thread it starts with 34 blocks, and the backlog of the
+// worker takes them all. So the first backlog from outside the pool needs the heap, and the second one uses its blocks.
+TEST(TaskQueueAllocation, ASecondBacklogFromOutsideThePoolAllocatesNothing)
+{
+    JobSystem::WorkStealingThreadPool pool(1, /*blockingThreadBudget=*/1);
+    WorkerGate gate(pool);
+    for (const JobSystem::JobPriority lane :
+         {JobSystem::JobPriority::Normal, JobSystem::JobPriority::Awaited, JobSystem::JobPriority::Background})
+    {
+        SCOPED_TRACE("lane " + std::to_string(static_cast<int>(lane)));
+        PublishBacklogFromTheWorker(pool, lane);
+        EXPECT_GT(CountBacklogAllocations(pool, gate, lane), 0u) << "the lane still had blocks of its start";
+        EXPECT_EQ(CountBacklogAllocations(pool, gate, lane), 0u);
+    }
 }
 
 // A graph task with no dependency, submitted on a worker, goes to that worker's local

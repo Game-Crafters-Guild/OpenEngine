@@ -1,31 +1,34 @@
 #include "SVNIntegration.h"
 #include "SVNCommandExecutor.h"
+#include "VCSIntegration/VCSCommandExecutor.h"
+#include "VCSIntegration/VCSOperationHelpers.h"
 #include "VCSIntegration/VCSPathKey.h"
 #include "Logger/Logger.h"
-#include "Platform/Shell.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
 #include <filesystem>
-#include <fstream>
-#include <thread>
 #include <chrono>
 #include <sstream>
 #include <algorithm>
 #include <cstdlib>
 #include <atomic>
 
-#ifndef _WIN32
-#include <unistd.h>
-#endif
-
 namespace GameEngine
 {
+namespace
+{
+// The line-end bytes that svn prints after a one-line answer.
+constexpr std::string_view kLineEndBytes = "\r\n";
+} // namespace
+
 SVNIntegration& SVNIntegration::GetInstance()
 {
     static SVNIntegration instance;
     return instance;
 }
 
-bool SVNIntegration::Initialize(const std::filesystem::path& projectRoot, 
+bool SVNIntegration::Initialize(const std::filesystem::path& projectRoot, VCSStatusPollHost& statusPolls,
                                  const std::filesystem::path& svnExecutable)
 {
     if (m_IsRepository)
@@ -64,10 +67,10 @@ bool SVNIntegration::Initialize(const std::filesystem::path& projectRoot,
         }
 
         m_IsRepository = true;
-        Logger::Log::Info("SVN integration initialized. Repository: {}", m_RepositoryRoot.string());
+        Logger::Log::Info("SVN integration initialized. Repository: {}", PathToUtf8(m_RepositoryRoot));
 
         // Start status tracking (non-blocking): one poll at once, then one per interval.
-        m_StatusPoller.Start("SVN Status", [this] { PollStatus(); });
+        m_StatusPoller.Start(statusPolls, "SVN Status", [this] { PollStatus(); });
 
         return true;
     }
@@ -89,8 +92,8 @@ bool SVNIntegration::Initialize(const std::filesystem::path& projectRoot,
 
 void SVNIntegration::Shutdown()
 {
-    // The poll thread is joined before the callback is cleared, so no poll
-    // calls into a listener after Shutdown returns.
+    // Stop waits for a running poll before the callback is cleared, so no
+    // poll calls into a listener after Shutdown returns.
     m_IsRepository = false;
     m_StatusPoller.Stop();
     m_StatusChangedCallback = nullptr;
@@ -154,7 +157,7 @@ VCSFileStatus SVNIntegration::GetFileStatus(const std::filesystem::path& filePat
 
     std::lock_guard<std::mutex> lock(m_StatusCacheMutex);
     
-    std::string key = relPath.generic_string();
+    std::string key = PathToUtf8(relPath);
     std::replace(key.begin(), key.end(), '\\', '/');
 
     // No logging here: cache hits run per visible Assets-panel cell, and the
@@ -177,7 +180,7 @@ VCSFileStatus SVNIntegration::GetFileStatus(const std::filesystem::path& filePat
     }
 
     // Cache miss - return Clean immediately to avoid blocking
-    // The background status thread will populate the cache and trigger a UI refresh
+    // A status poll populates the cache and triggers a UI refresh
     // DO NOT query SVN synchronously here as it causes major UI stalls
     return VCSFileStatus::Clean;
 }
@@ -190,20 +193,9 @@ bool SVNIntegration::Add(const std::filesystem::path& filePath)
     }
 
     std::filesystem::path relPath;
-    try
-    {
-        std::error_code ec;
-        relPath = std::filesystem::relative(filePath, m_RepositoryRoot, ec);
-        if (ec)
-        {
-            return false;
-        }
-    }
-    catch (...)
-    {
+    if (!VCS::TryGetPathForAction("SVN", "add", filePath, m_RepositoryRoot, relPath))
         return false;
-    }
-    std::vector<std::string> args = {"add", relPath.string()};
+    std::vector<std::string> args = {"add", "--", VCS::PathArgument(PathToNativeUtf8(relPath), VCS::PathArgumentForm::Subversion)};
     auto result = SVNCommandExecutor::Execute(
         m_SVNExecutable,
         m_RepositoryRoot,
@@ -226,20 +218,9 @@ bool SVNIntegration::Remove(const std::filesystem::path& filePath)
     }
 
     std::filesystem::path relPath;
-    try
-    {
-        std::error_code ec;
-        relPath = std::filesystem::relative(filePath, m_RepositoryRoot, ec);
-        if (ec)
-        {
-            return false;
-        }
-    }
-    catch (...)
-    {
+    if (!VCS::TryGetPathForAction("SVN", "remove", filePath, m_RepositoryRoot, relPath))
         return false;
-    }
-    std::vector<std::string> args = {"remove", relPath.string()};
+    std::vector<std::string> args = {"remove", "--", VCS::PathArgument(PathToNativeUtf8(relPath), VCS::PathArgumentForm::Subversion)};
     auto result = SVNCommandExecutor::Execute(
         m_SVNExecutable,
         m_RepositoryRoot,
@@ -261,10 +242,14 @@ bool SVNIntegration::Move(const std::filesystem::path& oldPath, const std::files
         return false;
     }
 
-    std::filesystem::path relOldPath = std::filesystem::relative(oldPath, m_RepositoryRoot);
-    std::filesystem::path relNewPath = std::filesystem::relative(newPath, m_RepositoryRoot);
+    std::filesystem::path relOldPath;
+    std::filesystem::path relNewPath;
+    if (!VCS::TryGetPathForAction("SVN", "move", oldPath, m_RepositoryRoot, relOldPath) ||
+        !VCS::TryGetPathForAction("SVN", "move", newPath, m_RepositoryRoot, relNewPath))
+        return false;
 
-    std::vector<std::string> args = {"move", relOldPath.string(), relNewPath.string()};
+    std::vector<std::string> args = {"move", "--", VCS::PathArgument(PathToNativeUtf8(relOldPath), VCS::PathArgumentForm::Subversion),
+                                     VCS::PathArgument(PathToNativeUtf8(relNewPath), VCS::PathArgumentForm::Subversion)};
     auto result = SVNCommandExecutor::Execute(
         m_SVNExecutable,
         m_RepositoryRoot,
@@ -302,26 +287,28 @@ bool SVNIntegration::Commit(const std::string& message)
     return result.success;
 }
 
-bool SVNIntegration::Update()
+VCSOperationResult SVNIntegration::Update(const std::atomic<bool>& cancelFlag)
 {
     if (!m_IsRepository)
-    {
-        return false;
-    }
+        return {};
 
-    std::vector<std::string> args = {"update"};
-    auto result = SVNCommandExecutor::Execute(
-        m_SVNExecutable,
-        m_RepositoryRoot,
-        args,
-        true);
+    return VCS::RunRemoteCommand(
+        cancelFlag,
+        [this]() {
+            std::vector<std::string> args = {"update"};
+            auto result = SVNCommandExecutor::Execute(
+                m_SVNExecutable,
+                m_RepositoryRoot,
+                args,
+                true,
+                std::chrono::milliseconds(0));
 
-    if (result.success)
-    {
-        RefreshStatus();
-    }
+            if (result.success)
+                RefreshStatus();
 
-    return result.success;
+            return result.success;
+        },
+        "SVN: Update");
 }
 
 bool SVNIntegration::Revert(const std::filesystem::path& filePath)
@@ -332,20 +319,9 @@ bool SVNIntegration::Revert(const std::filesystem::path& filePath)
     }
 
     std::filesystem::path relPath;
-    try
-    {
-        std::error_code ec;
-        relPath = std::filesystem::relative(filePath, m_RepositoryRoot, ec);
-        if (ec)
-        {
-            return false;
-        }
-    }
-    catch (...)
-    {
+    if (!VCS::TryGetPathForAction("SVN", "revert", filePath, m_RepositoryRoot, relPath))
         return false;
-    }
-    std::vector<std::string> args = {"revert", relPath.string()};
+    std::vector<std::string> args = {"revert", "--", VCS::PathArgument(PathToNativeUtf8(relPath), VCS::PathArgumentForm::Subversion)};
     auto result = SVNCommandExecutor::Execute(
         m_SVNExecutable,
         m_RepositoryRoot,
@@ -368,25 +344,15 @@ bool SVNIntegration::IsIgnored(const std::filesystem::path& filePath)
     }
 
     std::filesystem::path relPath;
-    try
-    {
-        std::error_code ec;
-        relPath = std::filesystem::relative(filePath, m_RepositoryRoot, ec);
-        if (ec)
-        {
-            return false;
-        }
-    }
-    catch (...)
-    {
+    if (!VCS::TryGetPathForAction("SVN", "check the ignore rules for", filePath, m_RepositoryRoot, relPath))
         return false;
-    }
-    std::vector<std::string> args = {"status", "--no-ignore", relPath.string()};
+    std::vector<std::string> args = {"status", "--no-ignore", "--", VCS::PathArgument(PathToNativeUtf8(relPath), VCS::PathArgumentForm::Subversion)};
     auto result = SVNCommandExecutor::Execute(
         m_SVNExecutable,
         m_RepositoryRoot,
         args,
-        true);
+        true,
+        VCSCommandExecutor::kDefaultStatusTimeout);
 
     if (!result.success)
     {
@@ -412,7 +378,7 @@ void SVNIntegration::RefreshStatus(const std::filesystem::path& path)
         {
             // Remove specific path from cache
             std::filesystem::path relPath = std::filesystem::relative(path, m_RepositoryRoot);
-            std::string key = relPath.generic_string();
+            std::string key = PathToUtf8(relPath);
             std::replace(key.begin(), key.end(), '\\', '/');
             m_StatusCache.erase(key);
         }
@@ -435,17 +401,12 @@ std::string SVNIntegration::GetCurrentBranch() const
         m_SVNExecutable,
         m_RepositoryRoot,
         args,
-        true);
+        true,
+        VCSCommandExecutor::kDefaultStatusTimeout);
 
     if (result.success && !result.output.empty())
     {
-        std::string revision = result.output;
-        // Remove trailing newline
-        while (!revision.empty() && (revision.back() == '\n' || revision.back() == '\r'))
-        {
-            revision.pop_back();
-        }
-        return "r" + revision;
+        return "r" + std::string(TrimAnyOfView(result.output, kLineEndBytes));
     }
 
     return "";
@@ -464,20 +425,9 @@ bool SVNIntegration::Lock(const std::filesystem::path& filePath)
     }
 
     std::filesystem::path relPath;
-    try
-    {
-        std::error_code ec;
-        relPath = std::filesystem::relative(filePath, m_RepositoryRoot, ec);
-        if (ec)
-        {
-            return false;
-        }
-    }
-    catch (...)
-    {
+    if (!VCS::TryGetPathForAction("SVN", "lock", filePath, m_RepositoryRoot, relPath))
         return false;
-    }
-    std::vector<std::string> args = {"lock", relPath.string()};
+    std::vector<std::string> args = {"lock", "--", VCS::PathArgument(PathToNativeUtf8(relPath), VCS::PathArgumentForm::Subversion)};
     auto result = SVNCommandExecutor::Execute(
         m_SVNExecutable,
         m_RepositoryRoot,
@@ -500,20 +450,9 @@ bool SVNIntegration::Unlock(const std::filesystem::path& filePath)
     }
 
     std::filesystem::path relPath;
-    try
-    {
-        std::error_code ec;
-        relPath = std::filesystem::relative(filePath, m_RepositoryRoot, ec);
-        if (ec)
-        {
-            return false;
-        }
-    }
-    catch (...)
-    {
+    if (!VCS::TryGetPathForAction("SVN", "unlock", filePath, m_RepositoryRoot, relPath))
         return false;
-    }
-    std::vector<std::string> args = {"unlock", relPath.string()};
+    std::vector<std::string> args = {"unlock", "--", VCS::PathArgument(PathToNativeUtf8(relPath), VCS::PathArgumentForm::Subversion)};
     auto result = SVNCommandExecutor::Execute(
         m_SVNExecutable,
         m_RepositoryRoot,
@@ -577,22 +516,14 @@ std::vector<VCSLogEntry> SVNIntegration::GetLog(const std::filesystem::path& fil
         "--xml"
     };
 
+    // An empty path asks for the log of the whole working copy; a refused path has no log.
     if (!filePath.empty())
     {
         std::filesystem::path relPath;
-        try
-        {
-            std::error_code ec;
-            relPath = std::filesystem::relative(filePath, m_RepositoryRoot, ec);
-            if (!ec)
-            {
-                args.push_back(relPath.string());
-            }
-        }
-        catch (...)
-        {
-            // Ignore errors
-        }
+        if (!VCS::TryGetPathForAction("SVN", "read the log of", filePath, m_RepositoryRoot, relPath))
+            return entries;
+        args.push_back("--");
+        args.push_back(VCS::PathArgument(PathToNativeUtf8(relPath), VCS::PathArgumentForm::Subversion));
     }
 
     auto result = SVNCommandExecutor::Execute(
@@ -612,9 +543,6 @@ std::vector<VCSLogEntry> SVNIntegration::GetLog(const std::filesystem::path& fil
     std::string line;
     VCSLogEntry currentEntry;
     bool inLogEntry = false;
-    bool inAuthor = false;
-    bool inDate = false;
-    bool inMsg = false;
 
     while (std::getline(iss, line))
     {
@@ -637,7 +565,6 @@ std::vector<VCSLogEntry> SVNIntegration::GetLog(const std::filesystem::path& fil
         }
         else if (line.find("<author>") != std::string::npos)
         {
-            inAuthor = true;
             size_t start = line.find(">") + 1;
             size_t end = line.find("<", start);
             if (end != std::string::npos)
@@ -647,7 +574,6 @@ std::vector<VCSLogEntry> SVNIntegration::GetLog(const std::filesystem::path& fil
         }
         else if (line.find("<date>") != std::string::npos)
         {
-            inDate = true;
             size_t start = line.find(">") + 1;
             size_t end = line.find("<", start);
             if (end != std::string::npos)
@@ -657,7 +583,6 @@ std::vector<VCSLogEntry> SVNIntegration::GetLog(const std::filesystem::path& fil
         }
         else if (line.find("<msg>") != std::string::npos)
         {
-            inMsg = true;
             size_t start = line.find(">") + 1;
             size_t end = line.find("<", start);
             if (end != std::string::npos)
@@ -676,6 +601,28 @@ std::vector<VCSLogEntry> SVNIntegration::GetLog(const std::filesystem::path& fil
     }
 
     return entries;
+}
+
+std::optional<std::string> SVNIntegration::ReadBaseContent(const std::filesystem::path& filePath) const
+{
+    if (!m_IsRepository)
+        return {};
+
+    const VCS::RepositoryPath resolved = VCS::ResolveRepositoryPath(filePath, m_RepositoryRoot);
+    if (resolved.Refusal != VCS::RepositoryPathRefusal::None)
+        return {};
+    const std::filesystem::path& relPath = resolved.Relative;
+
+    const std::vector<std::string> catArgs = {"cat", "-r", "BASE", "--",
+                                              VCS::PathArgument(PathToUtf8(relPath), VCS::PathArgumentForm::Subversion)};
+    auto result = SVNCommandExecutor::Execute(m_SVNExecutable, m_RepositoryRoot, catArgs, true);
+    if (!result.success)
+    {
+        if (result.stopReason != VCSCommandExecutor::StopReason::Cancelled)
+            Logger::Log::Warning("SVN: cat failed for {}", PathToUtf8(relPath));
+        return {};
+    }
+    return result.output;
 }
 
 void SVNIntegration::PollStatus()
@@ -713,7 +660,8 @@ void SVNIntegration::UpdateStatusCache()
         m_SVNExecutable,
         m_RepositoryRoot,
         args,
-        true);
+        true,
+        VCSCommandExecutor::kDefaultStatusTimeout);
     
     // Check again after potentially long SVN command
     if (m_StatusPoller.IsStopping())
@@ -851,26 +799,14 @@ bool SVNIntegration::OpenDiff(const std::filesystem::path& filePath,
     }
 
     std::filesystem::path relPath;
-    try
-    {
-        std::error_code ec;
-        relPath = std::filesystem::relative(filePath, m_RepositoryRoot, ec);
-        if (ec)
-        {
-            Logger::Log::Warning("SVN OpenDiff: Failed to get relative path for {}", filePath.string());
-            return false;
-        }
-    }
-    catch (...)
-    {
+    if (!VCS::TryGetPathForAction("SVN", "diff", filePath, m_RepositoryRoot, relPath))
         return false;
-    }
 
     if (!externalDiffTool.empty() && std::filesystem::exists(externalDiffTool))
     {
         // Use external diff tool directly
         // First, get the BASE version (repository version) from SVN
-        std::vector<std::string> catArgs = {"cat", "-r", "BASE", relPath.generic_string()};
+        std::vector<std::string> catArgs = {"cat", "-r", "BASE", "--", VCS::PathArgument(PathToUtf8(relPath), VCS::PathArgumentForm::Subversion)};
         auto catResult = SVNCommandExecutor::Execute(
             m_SVNExecutable,
             m_RepositoryRoot,
@@ -879,32 +815,17 @@ bool SVNIntegration::OpenDiff(const std::filesystem::path& filePath,
 
         if (!catResult.success)
         {
-            Logger::Log::Warning("SVN OpenDiff: Failed to get BASE version for {}", relPath.string());
+            Logger::Log::Warning("SVN OpenDiff: Failed to get BASE version for {}", PathToUtf8(relPath));
             // File might be new/untracked, just open the diff tool anyway
         }
 
-        // Create a temp file with the BASE content
-        std::filesystem::path tempDir = std::filesystem::temp_directory_path();
-        std::filesystem::path originalFile = tempDir / ("original_" + filePath.filename().string());
-        
-        {
-            std::ofstream ofs(originalFile);
-            if (ofs.is_open())
-            {
-                ofs << catResult.output;
-                ofs.close();
-            }
-        }
-
-        // Launch the external diff tool without a shell; arguments are passed
-        // verbatim, so paths containing spaces or shell metacharacters are safe.
-        Platform::LaunchDetached(externalDiffTool, {originalFile.string(), filePath.string()});
-        return true;
+        return VCS::OpenExternalDiff(
+            externalDiffTool, filePath, catResult.success ? std::string_view(catResult.output) : std::string_view{});
     }
     else
     {
         // Use svn diff
-        std::vector<std::string> args = {"diff", relPath.string()};
+        std::vector<std::string> args = {"diff", "--", VCS::PathArgument(PathToNativeUtf8(relPath), VCS::PathArgumentForm::Subversion)};
         auto result = SVNCommandExecutor::Execute(
             m_SVNExecutable,
             m_RepositoryRoot,

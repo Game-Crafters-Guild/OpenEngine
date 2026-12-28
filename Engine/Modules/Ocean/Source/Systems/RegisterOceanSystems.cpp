@@ -15,7 +15,8 @@ namespace GameEngine::Ocean
 {
 
 void AddOceanSystemsToSchedule(ECS::SystemScheduleBuilder& builder,
-                               Engine::Renderer::RenderServices* renderServices)
+                               Engine::Renderer::RenderServices* renderServices,
+                               OceanRenderFeature* headlessFeature)
 {
     // Extraction phase: reads OceanSurface + camera (needs TransformHierarchy +
     // Camera) and pushes per-frame wave params to the render feature.
@@ -25,13 +26,13 @@ void AddOceanSystemsToSchedule(ECS::SystemScheduleBuilder& builder,
     // that ordering has to be a declared edge, not a by-product of which other
     // dependencies happen to push the two apart.
     builder.Add<OceanExtractionSystem>("OceanExtraction", ECS::SystemPhase::Extraction, 1,
-                                       {"TransformHierarchy", "Camera", "SplineExtraction"},
-                                       renderServices);
+                                       {"TransformHierarchy", "Camera", "SplineExtraction", "WindPoses"},
+                                       renderServices, headlessFeature);
     // Buoyancy is a simulation system: the physics backend clears the forces of a
     // body after each step, so it applies them once per step. PhysicsStep declares
     // the edge that puts buoyancy before the step it feeds, never concurrent with it.
     builder.Add<OceanBuoyancySystem>("OceanBuoyancy", ECS::SystemPhase::Extraction, 6,
-                                     {"OceanExtraction"}, renderServices);
+                                     {"OceanExtraction"}, renderServices, headlessFeature);
 }
 
 void RegisterOceanPipelineNodes(Engine::Renderer::Pipeline::RenderPipelineNodeRegistry& registry)

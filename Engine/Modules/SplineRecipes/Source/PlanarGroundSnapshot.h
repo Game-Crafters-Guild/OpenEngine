@@ -68,6 +68,10 @@ struct SnapshotGround
     }
 };
 
+// Asks for the finest terrain heights under `plan`, the plan of `group` of `paved`, and returns whether none is on its
+// way (TerrainECS::RequestFinestSurfaceHeights). The snapshot and the live rays then read no file.
+bool PlanHeightsLanded(ECS::World& world, const PavingWorld& paved, const PavingGroup& group, const PavingPlan& plan);
+
 // Copies the planar terrain height patches under `plan`, the plan of `group` of `paved`, on the main thread for worker
 // meshing, in the group's build frame. `totalSamples` counts the samples that the rebuild copied before. Returns
 // false on Scene conform, spherical terrain, or when the rebuild's samples exceed kMaxPlanarSnapshotSamples.

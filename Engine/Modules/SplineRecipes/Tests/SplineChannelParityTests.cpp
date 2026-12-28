@@ -1,6 +1,6 @@
 // A byte-identity digest of the Channel pipeline (stations, end taper, chunks, strip sweep) over the RiverVignette water
 // run. Any change to its output moves the digest and needs a deliberate new literal. The stations match
-// SplineExtrudeController::Rebuild for an identity placer with conform off, so the path needs no device.
+// SweepExtrudeMeshes for an identity placer with conform off, so the path needs no device.
 
 #include "SplineLayout/CenterlineSampling.h"
 #include "SplineRecipes/SplineChunkSlots.h"
@@ -25,7 +25,7 @@ namespace SG = GameEngine::SplineGeometry;
 namespace
 {
 
-// SplineExtrudeController.cpp pins these.
+// Extrude/ExtrudeBuild.cpp pins these.
 constexpr float32 kChunkLengthMetres = 50.0f;
 constexpr uint32 kMaxChunks = 200;
 

@@ -29,6 +29,10 @@ public:
     static bool Capture(const HistoryComponentTargets& targets, Snapshot& output);
     static bool Restore(const HistoryComponentTargets& targets, const Snapshot& input);
     static bool Equal(const HistoryComponentTargets& targets, const Snapshot& before, const Snapshot& after);
+    /// Takes the references that a save wrote since the step (TakeSavedReferences).
+    static void Refresh(const HistoryComponentTargets& targets, Snapshot& left, Snapshot& entered);
+    /// Drops the kept scene lines whose fields the edit replaced (ECS::EndReplacedLines).
+    static bool Settle(const HistoryComponentTargets& targets);
     static void Notify(const HistoryComponentTargets& targets, EditChangeKind kind);
 
 private:
@@ -41,8 +45,9 @@ private:
 namespace MultiEntityUndo
 {
 /// Snapshot target covering the same component on several entities, so one interactive edit over a
-/// multi-entity selection undoes as one step. Wire format: uint32 entity count, then per entity
-/// uint32 byte count followed by that entity's component bytes.
+/// multi-entity selection undoes as one step. Wire format: uint32 entity count, uint64 component layout
+/// revision of the capture, then per entity uint32 byte count followed by that entity's component bytes. When an entity
+/// has a kept line of a field of the component, the lines of each entity follow (ECS::WriteKeptLines).
 HistorySnapshotTarget MakeComponentSnapshotTarget(ECS::World* world, std::vector<ECS::EntityHandle> entities,
                                                   ECS::ComponentTypeId typeId,
                                                   EditorChangeNotifications* notifications);

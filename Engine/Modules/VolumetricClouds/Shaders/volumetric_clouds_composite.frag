@@ -2,9 +2,9 @@
 
 
 // Folds the temporally-resolved cloud buffer (R=light energy,
-// G=transmittance) over the scene: scene * transmittance + energy * sunColor
-// (upstream Clouds.shader composite; the sun tint is applied here so the
-// march/resolve stay scalar).
+// G=transmittance, B=mean cloud distance, A=light energy of the sky) over the scene:
+// scene * transmittance + energy * sunColor (upstream Clouds.shader composite; the sun
+// and sky colors are applied here so the march/resolve stay scalar).
 //
 // The scene already carries the height fog: every surface took it in its own shader and the sky
 // pass drew the sky fill. The cloud stands in front of what the pixel shows, so it takes the fog
@@ -67,6 +67,17 @@ layout(set = 0, binding = 2, std140) uniform CloudCompositeParamsBlock
     float sunColorB;
     float sunIntensity;
     float historyWeight;
+    float shapeOriginX;
+    float shapeOriginY;
+    float shapeOriginZ;
+    float detailOriginX;
+    float detailOriginY;
+    float detailOriginZ;
+    float multipleScattering;
+    float skyLighting;
+    float marchPhase;
+    float padding1;
+    vec4 iblUp; // xyz = the up along which uSkyIrradiance holds its sky
 } CloudParams;
 
 // The height fog in front of what each pixel shows (height_fog_pixel.glsl): the view depth the fog's
@@ -88,6 +99,19 @@ layout(set = 0, binding = 6, std140) uniform HeightFogParamsBlock
 layout(set = 0, binding = 7) uniform sampler2D uSkyBackdrop;
 #define GE_HEIGHT_FOG_BACKDROP uSkyBackdrop
 #include "../../Rendering/Shaders/Includes/height_fog_pixel.glsl"
+#include "../../Rendering/Shaders/Includes/view_origin.glsl"
+// The view's diffuse environment (radiance, E / pi): what the sky and the ground send to a cloud.
+layout(set = 0, binding = 8) uniform samplerCube uSkyIrradiance;
+
+// The light that reaches a cloud at `height` (0 = the floor of the layer, 1 = its top) from above and from below:
+// its top sees the sky, its floor the ground and the horizon.
+vec3 CloudSkyRadiance(float height)
+{
+    vec3 up = CloudParams.iblUp.xyz;
+    vec3 sky = textureLod(uSkyIrradiance, up, 0.0).rgb;
+    vec3 ground = textureLod(uSkyIrradiance, -up, 0.0).rgb;
+    return mix(ground, sky, mix(0.35, 0.85, height)) * CloudParams.skyLighting;
+}
 
 void main()
 {
@@ -105,6 +129,14 @@ void main()
         ivec2 depthSize = textureSize(uDepth, 0);
         ivec2 pixel = ivec2(clamp(vUV * vec2(depthSize), vec2(0.0), vec2(depthSize) - vec2(1.0)));
         GE_HeightFogAtPixel(vUV, texelFetch(uDepth, pixel, 0).r, fogScattering, fogTransmittance);
+        if (CloudParams.skyLighting > 0.0)
+        {
+            vec4 pV = ViewParams.ge_invProj * vec4(vUV.x * 2.0 - 1.0, 1.0 - vUV.y * 2.0, 0.5, 1.0);
+            vec3 rayDir = normalize(mat3(ViewParams.ge_invViewRel) * (pV.xyz / max(pV.w, 1e-6)));
+            float floorRel = CloudParams.altitude - GE_ViewOriginOf(ViewParams.ge_renderOrigin).y;
+            float height = (ViewParams.ge_cameraPosRel.y + rayDir.y * clouds.b - floorRel) / max(CloudParams.thickness, 1.0);
+            cloudRadiance += clouds.a * CloudSkyRadiance(clamp(height, 0.0, 1.0));
+        }
     }
     vec3 rgb = scene.rgb * cloudTransmittance +
                (cloudRadiance * fogTransmittance + fogScattering * (1.0 - cloudTransmittance)) * GE_PreExposure();

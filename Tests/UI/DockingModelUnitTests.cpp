@@ -1,8 +1,68 @@
 #include <gtest/gtest.h>
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "UI/Layout/Docking.h"
 #include "UI/UIElement.h"
 
+#include <cstdint>
+#include <string_view>
+
 using namespace GameEngine;
+
+namespace
+{
+// Longer than every standard library's inline string buffer, so a lookup that builds a
+// std::string key from them asks for memory on each of them.
+constexpr const char* kLongPanelId = "DockingModel.APanelIdLongerThanAnyInlineStringBuffer";
+constexpr const char* kLongUnknownId = "DockingModel.AnUnknownIdLongerThanAnyInlineStringBuffer";
+} // namespace
+
+// The Editor looks a panel up by a C string once a frame.
+TEST(DockingModel, APanelLookupFromACStringAsksForNoMemory)
+{
+    DockingManager dm;
+    UIElement panel("DockPanel");
+    dm.RegisterPanel(kLongPanelId, &panel);
+
+    UIElement* found = nullptr;
+    UIElement* unknown = &panel;
+    std::uint64_t requests = 0;
+    {
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        found = dm.GetPanel(kLongPanelId);
+        unknown = dm.GetPanel(kLongUnknownId);
+        requests = scope.Count();
+    }
+    EXPECT_EQ(found, &panel);
+    EXPECT_EQ(unknown, nullptr);
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(requests, 0u) << "the lookup builds no string key";
+}
+
+TEST(DockingModel, APanelLookupFromAStringViewAsksForNoMemory)
+{
+    DockingManager dm;
+    UIElement panel("DockPanel");
+    dm.RegisterPanel(kLongPanelId, &panel);
+    const std::string_view knownId = kLongPanelId;
+    const std::string_view unknownId = kLongUnknownId;
+
+    UIElement* found = nullptr;
+    UIElement* unknown = &panel;
+    std::uint64_t requests = 0;
+    {
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        found = dm.GetPanel(knownId);
+        unknown = dm.GetPanel(unknownId);
+        requests = scope.Count();
+    }
+    EXPECT_EQ(found, &panel);
+    EXPECT_EQ(unknown, nullptr);
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(requests, 0u) << "the lookup builds no string key";
+}
 
 TEST(DockingModel, SplitInitialization) {
     auto root = DockNode::MakeSplit(DockPosition::Left, 0.3f);

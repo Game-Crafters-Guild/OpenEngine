@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "JobSystem/AvailableProcessors.h"
+#include "JobSystem/ProcessorCores.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #endif
 
 using JobSystem::AvailableProcessors;
+using JobSystem::ProcessorCores;
 using JobSystem::uint32;
 using JobSystem::uint64;
 
@@ -155,6 +157,9 @@ TEST(AvailableProcessors, QueryReadsTheProcessAffinityMask)
     const AvailableProcessors available = AvailableProcessors::Query();
     EXPECT_EQ(available.Count, 1u);
     EXPECT_EQ(available.LimitedBy, AvailableProcessors::Limit::AffinityMask);
+    const ProcessorCores cores = ProcessorCores::Query();
+    EXPECT_EQ(cores.Physical, 1u) << "a core that holds no processor of the mask counts";
+    EXPECT_EQ(cores.Fast, 1u);
     JobSystem::WorkStealingThreadPool pool;
     EXPECT_EQ(pool.GetWorkerCount(), 1u);
 #else
@@ -170,4 +175,13 @@ TEST(AvailableProcessors, DefaultPoolStartsOneWorkerPerAvailableProcessor)
 {
     JobSystem::WorkStealingThreadPool pool;
     EXPECT_EQ(pool.GetWorkerCount(), AvailableProcessors::Query().Count);
+}
+
+// Every core holds a processor of the process, and a fast core is one of the physical cores.
+TEST(ProcessorCores, QueryGivesNoMoreCoresThanProcessors)
+{
+    const ProcessorCores cores = ProcessorCores::Query();
+    EXPECT_GE(cores.Fast, 1u);
+    EXPECT_LE(cores.Fast, cores.Physical);
+    EXPECT_LE(cores.Physical, AvailableProcessors::Query().Count);
 }

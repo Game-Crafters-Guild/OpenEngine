@@ -331,7 +331,7 @@ TEST(ShaderCacheArchive, AnArchiveCutAfterTheMountLogsOneErrorAndAMissingEntryNo
         EXPECT_FALSE(ReadShaderCacheFile(cache / "b2" / "program.shaderpkg", read));
         Logger::Log::Flush();
         EXPECT_TRUE(errors.empty());
-        errors.clear();
+        capture.Clear();
 
         std::filesystem::resize_file(root / "Content.gepak", kArchivePartCountAt);
         EXPECT_FALSE(ReadShaderCacheFile(program, read));

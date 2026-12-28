@@ -9,23 +9,30 @@
 #include "Assets/TextureCook.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
+#include "Engine/Loading/SceneLoader.h"
 #include "Engine/Rendering/DDGIMaterialMapAtlas.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialRegistry.h"
 #include "Engine/Rendering/MaterialSystem.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/TextureService.h"
+#include "Jobs/HeldWorkers.h"
+#include "Memory/AllocationCountScope.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Materials/MaterialDocument.h"
+#include "Rendering/Materials/Shader/ShaderComposer.h"
+#include "SceneLoadTracker/SceneLoadTracker.h"
 #include "SharedHeadlessDevice.h"
 #include "TestTempDir.h"
 #include "Types/Fnv1a.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -160,6 +167,36 @@ class AwaitedEmissiveTextureUploadJob : public testing::Test
         ASSERT_TRUE(m_Textures.IsMaterialTextureBindingComplete(material)) << "the upload job never settled";
     }
 
+    void ExpectBindLaneThenQuietWait(const GUID& material, Material& mat, bool awaited, bool fromWorker = false)
+    {
+        auto& pool = EngineCore::GetInstance().GetJobSystem();
+        const GUID texture = WriteTexture(/*corrupt=*/false);
+        {
+            Tests::HeldWorkers held(pool);
+            const auto before = pool.GetStatistics();
+            const auto bind = [&] { m_Textures.ScheduleMaterialTextureLoad(texture, material, kEmissive); };
+            if (fromWorker)
+            {
+                std::thread worker(bind);
+                worker.join();
+            }
+            else
+                bind();
+            const auto after = pool.GetStatistics();
+            EXPECT_EQ(after.Awaited.Queued - before.Awaited.Queued, awaited ? 1u : 0u);
+            EXPECT_EQ(after.Background.Queued - before.Background.Queued, awaited ? 0u : 1u);
+
+            // The same bind can wait across many frames before the texture job publishes an upload.
+            m_Textures.FlushPendingUploads();
+            const Memory::AllocationCountScope allocations(Memory::CountWindow::ThisThread);
+            m_Textures.FlushPendingUploads();
+            EXPECT_EQ(allocations.Count(), 0u);
+            EXPECT_FALSE(m_Textures.IsMaterialTextureBindingComplete(material));
+        }
+        PumpUntilSettled(material);
+        EXPECT_TRUE(mat.GetTexture(kEmissive).IsValid());
+    }
+
     fs::path m_Workspace;
     fs::path m_PreviousDirectory;
     IDevice* m_Device = nullptr;
@@ -206,7 +243,8 @@ TEST_F(AwaitedEmissiveTexture, DDGIReadsTheAwaitedEmissiveMapWhereTheSurfaceDecl
     Material* mat = Register(GUID::Generate(), nullptr);
     ASSERT_NE(mat, nullptr);
     const StringId detail = HashStringId("detailMap");
-    mat->SetTextureSlotMap({{"emissiveMap", 0}, {"detailMap", static_cast<uint8_t>(TextureSlot::kEmissive)}});
+    mat->SetTextureSlotMap(
+        {.DeclaredSlots = {{"emissiveMap", 0}, {"detailMap", static_cast<uint8_t>(TextureSlot::kEmissive)}}});
     DDGIMaterialMapAtlas atlas(m_Device, &m_Services->Materials());
 
     mat->MarkTextureAwaited(detail);
@@ -217,6 +255,30 @@ TEST_F(AwaitedEmissiveTexture, DDGIReadsTheAwaitedEmissiveMapWhereTheSurfaceDecl
     mat->MarkTextureAwaited(kEmissive);
     EXPECT_EQ(AtlasEmissiveLayer(atlas, *mat), DDGIMaterialMapAtlas::kAwaitedLayer)
         << "an awaited emissive map declared at another ordinal emits nothing";
+}
+
+TEST_F(AwaitedEmissiveTextureUploadJob, OnlyABindHoldingTheReadyGateStartsItsLoadInTheAwaitedLane)
+{
+    const GUID material = GUID::Generate();
+    Material* mat = m_Materials.Register(material, MaterialDocument::CreateDefaultPBR("AwaitedBind"));
+    ASSERT_NE(mat, nullptr);
+    auto& loader = EngineCore::GetInstance().GetSceneLoader();
+    ASSERT_FALSE(loader.IsLoading());
+
+    loader.Load({.Scene = "Scenes/First.scene"});
+    ExpectBindLaneThenQuietWait(material, *mat, /*awaited=*/false);
+    SceneLoadTracker tracker;
+    m_Textures.ReportLoadingWork(tracker);
+    // Both binds run during the same replacement. Only the main thread can inspect the loader.
+    ExpectBindLaneThenQuietWait(material, *mat, /*awaited=*/false, /*fromWorker=*/true);
+    ExpectBindLaneThenQuietWait(material, *mat, /*awaited=*/true);
+    loader.CancelAll();
+
+    // The tracker stays registered through gameplay and additive streaming.
+    ExpectBindLaneThenQuietWait(material, *mat, /*awaited=*/false);
+    loader.Load({.Scene = "Scenes/Extra.scene", .Mode = SceneLoadMode::Additive});
+    ExpectBindLaneThenQuietWait(material, *mat, /*awaited=*/false);
+    loader.CancelAll();
 }
 
 // An emissive map assigned through an upload job samples black from the assign until the job
@@ -271,4 +333,452 @@ TEST_F(AwaitedEmissiveTextureUploadJob, AnEmbeddedEmissiveMapIsBlackWhenItFailsA
     EXPECT_NE(resident, m_Textures.DefaultWhiteBindlessIndex());
     EXPECT_TRUE(mat->GetTexture(kEmissive).IsValid());
     EXPECT_FALSE(mat->IsTextureAwaited(static_cast<uint32_t>(TextureSlot::kEmissive)));
+}
+
+namespace
+{
+
+// A texture's file that goes away and comes back, as a checkout or another program's save does it.
+class TextureFileComesBack : public AwaitedEmissiveTextureUploadJob
+{
+  protected:
+    static AssetRegistry& Registry() { return EngineCore::GetInstance().GetAssetManager().GetRegistry(); }
+
+    // Writes the 1x1 PNG at `path` and registers it, as the file watcher does for a new file.
+    static GUID WritePngAt(const fs::path& path)
+    {
+        std::ofstream stream(path, std::ios::binary);
+        stream.write(reinterpret_cast<const char*>(kOnePixelPng), sizeof(kOnePixelPng));
+        stream.close();
+        (void)Registry().RegisterAsset(path);
+        EXPECT_TRUE(Registry().SetMetaValue(path, kTextureCompressionMetaKey, "none"));
+        return Registry().GetAssetGUID(path);
+    }
+
+    // Removes the file and its registration, as the file watcher does for a deleted file.
+    static void RemoveFile(const fs::path& path)
+    {
+        std::error_code error;
+        fs::remove(path, error);
+        (void)Registry().TryUnregisterAssetByPath(path);
+    }
+
+    fs::path NewTexturePath() const { return m_Workspace / "Assets" / (GUID::Generate().ToString() + ".png"); }
+
+    Material* RegisterMaterial(const GUID& material)
+    {
+        return m_Materials.Register(material, MaterialDocument::CreateDefaultPBR("TextureFileComesBack"));
+    }
+};
+
+} // namespace
+
+// The file of a drawn texture goes and its load fails; the same bytes come back under the same
+// path, and the slot samples the texture again with no new bind of the material.
+TEST_F(TextureFileComesBack, ASlotWhoseTextureFailedIsBoundAgainWhenItsFileComesBack)
+{
+    const fs::path path = NewTexturePath();
+    const GUID texture = WritePngAt(path);
+    ASSERT_FALSE(texture.IsNull());
+    const GUID material = GUID::Generate();
+    Material* mat = RegisterMaterial(material);
+    ASSERT_NE(mat, nullptr);
+    m_Textures.BindMaterialTextureRef(mat, material, kEmissive, texture, std::nullopt);
+    PumpUntilSettled(material);
+    ASSERT_TRUE(mat->GetTexture(kEmissive).IsValid()) << "drawn";
+
+    // The asset manager no longer holds it (one it holds keeps drawing its old pixels): the load fails.
+    RemoveFile(path);
+    EngineCore::GetInstance().GetAssetManager().UnloadAsset(texture);
+    m_Textures.Evict(texture);
+    PumpUntilSettled(material);
+    ASSERT_FALSE(mat->GetTexture(kEmissive).IsValid()) << "the load must fail while the file is away";
+    EXPECT_EQ(mat->GetBindlessTextureIndex(kEmissive), m_Textures.DefaultBlackBindlessIndex()) << "failed";
+
+    ASSERT_EQ(WritePngAt(path), texture) << "the path names the same texture when its file comes back";
+    m_Textures.OnFileWritten(texture);
+    PumpUntilSettled(material);
+    EXPECT_TRUE(mat->GetTexture(kEmissive).IsValid()) << "bound again";
+    EXPECT_NE(mat->GetBindlessTextureIndex(kEmissive), m_Textures.DefaultBlackBindlessIndex()) << "bound again";
+}
+
+// A material bound to a texture whose file is not registered yet (a checkout brings the file later)
+// samples the texture once the file is registered.
+TEST_F(TextureFileComesBack, ASlotBoundBeforeItsTextureIsRegisteredIsBoundOnceItIs)
+{
+    const fs::path path = NewTexturePath();
+    const GUID texture = WritePngAt(path);
+    ASSERT_FALSE(texture.IsNull());
+    ASSERT_TRUE(Registry().TryUnregisterAssetByPath(path));
+    const GUID material = GUID::Generate();
+    Material* mat = RegisterMaterial(material);
+    ASSERT_NE(mat, nullptr);
+    m_Textures.BindMaterialTextureRef(mat, material, kEmissive, texture, std::nullopt);
+    PumpUntilSettled(material);
+    ASSERT_FALSE(mat->GetTexture(kEmissive).IsValid()) << "no texture is registered under the GUID yet";
+
+    (void)Registry().RegisterAsset(path);
+    ASSERT_EQ(Registry().GetAssetGUID(path), texture) << "the registration names the GUID the material holds";
+    m_Textures.OnFileWritten(texture);
+    PumpUntilSettled(material);
+    EXPECT_TRUE(mat->GetTexture(kEmissive).IsValid()) << "bound once registered";
+}
+
+// A texture that no material slot holds (a terrain layer) gets its color space from its own declaration. A load
+// started here would guess it from the extension.
+TEST_F(TextureFileComesBack, ATextureWithoutASlotIsNotLoadedAgain)
+{
+    const fs::path path = NewTexturePath();
+    const GUID texture = WritePngAt(path);
+    ASSERT_FALSE(texture.IsNull());
+    ASSERT_TRUE(Registry().TryUnregisterAssetByPath(path));
+    EXPECT_FALSE(m_Textures.GetOrUpload(texture).IsValid());
+    ASSERT_FALSE(m_Textures.IsUploadPending(texture)) << "the failure is kept";
+
+    (void)Registry().RegisterAsset(path);
+    ASSERT_EQ(Registry().GetAssetGUID(path), texture);
+    m_Textures.OnFileWritten(texture);
+    EXPECT_FALSE(m_Textures.IsUploadPending(texture)) << "the failure is still kept";
+}
+
+// A file that stays missing is not loaded again in the frames after its failure, and a write of a
+// texture that loaded and that the AssetManager holds leaves its slot as it is: its AssetReloaded loads it.
+TEST_F(TextureFileComesBack, AFileThatStaysMissingStartsNoLoadAndALoadedTextureIsNotLoadedAgain)
+{
+    const GUID loaded = WritePngAt(NewTexturePath());
+    const fs::path missingPath = NewTexturePath();
+    const GUID missing = WritePngAt(missingPath);
+    ASSERT_FALSE(loaded.IsNull());
+    ASSERT_FALSE(missing.IsNull());
+    RemoveFile(missingPath);
+
+    const GUID drawnMaterial = GUID::Generate();
+    const GUID waitingMaterial = GUID::Generate();
+    Material* drawn = RegisterMaterial(drawnMaterial);
+    Material* waiting = RegisterMaterial(waitingMaterial);
+    ASSERT_NE(drawn, nullptr);
+    ASSERT_NE(waiting, nullptr);
+    m_Textures.BindMaterialTextureRef(drawn, drawnMaterial, kEmissive, loaded, std::nullopt);
+    m_Textures.BindMaterialTextureRef(waiting, waitingMaterial, kEmissive, missing, std::nullopt);
+    PumpUntilSettled(drawnMaterial);
+    PumpUntilSettled(waitingMaterial);
+    const uint32_t drawnIndex = drawn->GetBindlessTextureIndex(kEmissive);
+    ASSERT_NE(drawnIndex, m_Textures.DefaultBlackBindlessIndex()) << "drawn";
+    ASSERT_EQ(waiting->GetBindlessTextureIndex(kEmissive), m_Textures.DefaultBlackBindlessIndex()) << "failed";
+    ASSERT_TRUE(EngineCore::GetInstance().GetAssetManager().IsAssetLoaded(loaded)) << "held";
+
+    for (int frame = 0; frame < 50; ++frame)
+    {
+        // The loaded texture's file is written: its slot keeps the texture and waits for no load.
+        m_Textures.OnFileWritten(loaded);
+        ASSERT_EQ(drawn->GetBindlessTextureIndex(kEmissive), drawnIndex) << "frame " << frame;
+        ASSERT_EQ(m_Textures.PendingMaterialTextureBindCount(), 0u) << "frame " << frame;
+        m_Textures.FlushPendingUploads();
+        ASSERT_EQ(m_Textures.PendingMaterialTextureBindCount(), 0u) << "frame " << frame;
+        ASSERT_EQ(waiting->GetBindlessTextureIndex(kEmissive), m_Textures.DefaultBlackBindlessIndex())
+            << "frame " << frame;
+    }
+}
+
+// The creation and a write of a failed texture's file reach OnFileWritten through the
+// WrittenOnly events, as RenderServices subscribes it; a reload event does not.
+TEST_F(TextureFileComesBack, ACreatedAndAModifiedEventLoadAFailedTextureAgain)
+{
+    AssetEventDispatcher& dispatcher = EngineCore::GetInstance().GetAssetManager().GetEventDispatcher();
+    // The handler only enqueues, as a watcher thread may raise it; the test thread drains, as the frame does.
+    std::mutex mutex;
+    std::vector<GUID> written;
+    AssetReloadInvalidator invalidator(
+        dispatcher, AssetType::Texture,
+        [&mutex, &written](const GUID& guid)
+        {
+            std::lock_guard lock(mutex);
+            written.push_back(guid);
+        },
+        AssetReloadInvalidator::EventSet::WrittenOnly);
+    const auto drain = [&]
+    {
+        std::vector<GUID> pending;
+        {
+            std::lock_guard lock(mutex);
+            pending.swap(written);
+        }
+        for (const GUID& guid : pending)
+            m_Textures.OnFileWritten(guid);
+        return pending;
+    };
+
+    for (const AssetEventType event : {AssetEventType::AssetCreated, AssetEventType::AssetModified})
+    {
+        const fs::path path = NewTexturePath();
+        const GUID texture = WritePngAt(path);
+        ASSERT_TRUE(Registry().TryUnregisterAssetByPath(path));
+        const GUID material = GUID::Generate();
+        Material* mat = RegisterMaterial(material);
+        ASSERT_NE(mat, nullptr);
+        m_Textures.BindMaterialTextureRef(mat, material, kEmissive, texture, std::nullopt);
+        PumpUntilSettled(material);
+        ASSERT_FALSE(mat->GetTexture(kEmissive).IsValid()) << "no texture is registered under the GUID yet";
+
+        (void)Registry().RegisterAsset(path);
+        drain();
+        dispatcher.DispatchEvent(AssetEvent{event, texture, AssetType::Texture, path});
+        const std::vector<GUID> drained = drain();
+        ASSERT_NE(std::find(drained.begin(), drained.end(), texture), drained.end())
+            << "event " << static_cast<int>(event) << " did not reach the handler";
+        PumpUntilSettled(material);
+        EXPECT_TRUE(mat->GetTexture(kEmissive).IsValid()) << "event " << static_cast<int>(event);
+
+        dispatcher.DispatchEvent(AssetEvent{AssetEventType::AssetReloaded, texture, AssetType::Texture, path});
+        const std::vector<GUID> afterReload = drain();
+        EXPECT_EQ(std::find(afterReload.begin(), afterReload.end(), texture), afterReload.end())
+            << "a reload is no write";
+    }
+}
+
+// A normal-map slot bound while its texture has no record decodes the file as linear data once
+// it comes back: the comeback tags the texture for the slot before the load reads the tags.
+TEST_F(TextureFileComesBack, ANormalMapThatComesBackIsTaggedAsLinearData)
+{
+    const StringId normal = HashStringId("normalMap");
+    const fs::path path = NewTexturePath();
+    const GUID texture = WritePngAt(path);
+    ASSERT_TRUE(Registry().TryUnregisterAssetByPath(path));
+    const GUID material = GUID::Generate();
+    Material* mat = RegisterMaterial(material);
+    ASSERT_NE(mat, nullptr);
+    m_Textures.BindMaterialTextureRef(mat, material, normal, texture, std::nullopt);
+    PumpUntilSettled(material);
+    ASSERT_FALSE(mat->GetTexture(normal).IsValid()) << "no texture is registered under the GUID yet";
+
+    (void)Registry().RegisterAsset(path);
+    std::string colorSpace;
+    ASSERT_FALSE(Registry().TryGetSessionOrStoredMetaValue(path, kTextureColorSpaceMetaKey, colorSpace))
+        << "the bind could not tag a texture without a record";
+    m_Textures.OnFileWritten(texture);
+
+    std::string usage;
+    EXPECT_TRUE(Registry().TryGetSessionOrStoredMetaValue(path, kTextureColorSpaceMetaKey, colorSpace));
+    EXPECT_EQ(colorSpace, TextureColorSpaceMetaValue(TextureColorSpace::Linear));
+    EXPECT_TRUE(Registry().TryGetSessionOrStoredMetaValue(path, kTextureUsageMetaKey, usage));
+    EXPECT_EQ(usage, TextureCookUsageMetaValue(TextureCookUsage::Normal));
+    PumpUntilSettled(material);
+    EXPECT_TRUE(mat->GetTexture(normal).IsValid()) << "bound once registered";
+}
+
+// A Mask material's opacity slot bound while its texture has no record keeps its cutoff: once the file
+// comes back, the texture's mips keep the coverage at that cutoff, as a bind with the file present does.
+TEST_F(TextureFileComesBack, AMaskTextureThatComesBackKeepsItsCoverageAtTheMaterialCutoff)
+{
+    const StringId albedo = HashStringId("albedoMap");
+    constexpr float kCutoff = 0.37f;
+    const fs::path path = NewTexturePath();
+    const GUID texture = WritePngAt(path);
+    ASSERT_TRUE(Registry().TryUnregisterAssetByPath(path));
+    const GUID material = GUID::Generate();
+    Material* mat = RegisterMaterial(material);
+    ASSERT_NE(mat, nullptr);
+    m_Textures.BindMaterialTextureRef(mat, material, albedo, texture, kCutoff);
+    PumpUntilSettled(material);
+    ASSERT_FALSE(mat->GetTexture(albedo).IsValid()) << "no texture is registered under the GUID yet";
+
+    (void)Registry().RegisterAsset(path);
+    std::string coverage;
+    ASSERT_FALSE(Registry().TryGetSessionOrStoredMetaValue(path, kTextureAlphaCoverageMetaKey, coverage))
+        << "the bind could not tag a texture without a record";
+    m_Textures.OnFileWritten(texture);
+
+    std::string cutoff;
+    EXPECT_TRUE(Registry().TryGetSessionOrStoredMetaValue(path, kTextureAlphaCoverageMetaKey, coverage));
+    EXPECT_EQ(coverage, kTextureAlphaCoverageDefault);
+    EXPECT_TRUE(Registry().TryGetSessionOrStoredMetaValue(path, kTextureAlphaCutoffMetaKey, cutoff));
+    EXPECT_EQ(cutoff, TextureAlphaCutoffMetaValue(kCutoff));
+    PumpUntilSettled(material);
+    EXPECT_TRUE(mat->GetTexture(albedo).IsValid()) << "bound once registered";
+}
+
+namespace GameEngine::Engine::Renderer
+{
+// Runs a load's completion as a worker would, with the epoch the load was scheduled under.
+struct TextureFileComesBackTestAccess
+{
+    static uint32_t Epoch(TextureService& service, const GUID& texture)
+    {
+        std::lock_guard lock(service.m_PendingTexturesMutex);
+        return service.m_TextureEpochByGuid[texture];
+    }
+    static void FinishFailedLoad(TextureService& service, const GUID& texture, uint32_t epoch)
+    {
+        service.FinishTextureLoad(texture, epoch, /*replaces=*/false,
+                                  Result<SharedPtr<Asset>, AssetError>(AssetError::Missing));
+    }
+    // True while a load's result for `texture` waits for the next FlushPendingUploads.
+    static bool UploadWaits(TextureService& service, const GUID& texture)
+    {
+        std::lock_guard lock(service.m_PendingTexturesMutex);
+        return std::ranges::any_of(service.m_PendingGpuUploads, [&](const TextureService::PendingGpuUpload& upload)
+                                   { return upload.TextureGuid == texture; });
+    }
+};
+} // namespace GameEngine::Engine::Renderer
+
+// A load that fails after an Evict superseded it leaves the newer load's binds: the slot takes the
+// texture the newer load brings.
+TEST_F(TextureFileComesBack, AFailureThatAnEvictSupersededLeavesTheNewerLoad)
+{
+    const GUID texture = WritePngAt(NewTexturePath());
+    ASSERT_FALSE(texture.IsNull());
+    const GUID material = GUID::Generate();
+    Material* mat = RegisterMaterial(material);
+    ASSERT_NE(mat, nullptr);
+    m_Textures.BindMaterialTextureRef(mat, material, kEmissive, texture, std::nullopt);
+    PumpUntilSettled(material);
+    ASSERT_TRUE(mat->GetTexture(kEmissive).IsValid()) << "drawn";
+
+    const uint32_t supersededEpoch = TextureFileComesBackTestAccess::Epoch(m_Textures, texture);
+    m_Textures.Evict(texture);
+    TextureFileComesBackTestAccess::FinishFailedLoad(m_Textures, texture, supersededEpoch);
+    PumpUntilSettled(material);
+    EXPECT_TRUE(mat->GetTexture(kEmissive).IsValid()) << "the newer load must bind the slot";
+}
+
+// An SVG has no cooked form: assigned in a material's document, it loads through an upload job that the
+// AssetManager does not hold, so no AssetReloaded comes for it. A write of its file brings its new pixels.
+// An SVG rasters at a set longest axis, so the written file changes the aspect to change the texture's size.
+TEST_F(TextureFileComesBack, AWrittenSvgThatTheAssetManagerDoesNotHoldShowsItsNewPixels)
+{
+    const fs::path path = m_Workspace / "Assets" / (GUID::Generate().ToString() + ".svg");
+    const auto writeSvg = [&path](int svgWidth, int svgHeight, const char* fill)
+    {
+        std::ofstream(path) << "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" << svgWidth << "\" height=\"" << svgHeight
+                            << "\"><rect width=\"" << svgWidth << "\" height=\"" << svgHeight << "\" fill=\"" << fill
+                            << "\"/></svg>";
+    };
+    writeSvg(16, 16, "red");
+    (void)Registry().RegisterAsset(path);
+    ASSERT_TRUE(Registry().SetMetaValue(path, kTextureCompressionMetaKey, "none"));
+    const GUID texture = Registry().GetAssetGUID(path);
+    ASSERT_FALSE(texture.IsNull());
+    MaterialDocument doc = MaterialDocument::CreateDefaultPBR("TextureFileComesBack");
+    const GUID material = GUID::Generate();
+    Material* mat = m_Materials.Register(material, doc);
+    ASSERT_NE(mat, nullptr);
+    doc.textures["emissiveMap"] = texture.ToString();
+    m_Textures.UpdateMaterialTextures(material, doc);
+    PumpUntilSettled(material);
+    const TextureHandle before = mat->GetTexture(kEmissive);
+    ASSERT_TRUE(before.IsValid()) << "drawn";
+    ASSERT_FALSE(EngineCore::GetInstance().GetAssetManager().IsAssetLoaded(texture)) << "not held";
+    uint32_t width = 0;
+    uint32_t height = 0;
+    m_Device->GetTextureSize(before, width, height);
+    ASSERT_GT(width, 0u);
+    ASSERT_EQ(height, width) << "a square SVG rasters square";
+    const uint32_t side = width;
+
+    writeSvg(32, 16, "blue");
+    m_Textures.OnFileWritten(texture);
+    PumpUntilSettled(material);
+    const TextureHandle after = mat->GetTexture(kEmissive);
+    ASSERT_TRUE(after.IsValid()) << "drawn again";
+    EXPECT_NE(after, before) << "the slot must show the written file, not the old texture";
+    m_Device->GetTextureSize(after, width, height);
+    EXPECT_EQ(width, side) << "the written file's raster";
+    EXPECT_EQ(height, side / 2) << "the written file's raster, not the old square picture";
+}
+
+// A save in two writes: the load of the half-written file has not landed when the write that
+// completes the file comes. That write supersedes the load, and the slot shows the whole file.
+TEST_F(TextureFileComesBack, AWriteThatOvertakesALoadShowsTheWholeFile)
+{
+    const fs::path path = m_Workspace / "Assets" / (GUID::Generate().ToString() + ".svg");
+    const std::string whole = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"16\">"
+                              "<rect width=\"32\" height=\"16\" fill=\"blue\"/></svg>";
+    std::ofstream(path) << whole.substr(0, whole.size() / 2);
+    (void)Registry().RegisterAsset(path);
+    ASSERT_TRUE(Registry().SetMetaValue(path, kTextureCompressionMetaKey, "none"));
+    const GUID texture = Registry().GetAssetGUID(path);
+    ASSERT_FALSE(texture.IsNull());
+    MaterialDocument doc = MaterialDocument::CreateDefaultPBR("TextureFileComesBack");
+    const GUID material = GUID::Generate();
+    Material* mat = m_Materials.Register(material, doc);
+    ASSERT_NE(mat, nullptr);
+    doc.textures["emissiveMap"] = texture.ToString();
+    m_Textures.UpdateMaterialTextures(material, doc);
+    // The upload job reads the half file. Nothing flushes, so its result waits.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!TextureFileComesBackTestAccess::UploadWaits(m_Textures, texture) &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_TRUE(TextureFileComesBackTestAccess::UploadWaits(m_Textures, texture)) << "the upload job never ended";
+
+    std::ofstream(path) << whole;
+    m_Textures.OnFileWritten(texture);
+    PumpUntilSettled(material);
+    const TextureHandle shown = mat->GetTexture(kEmissive);
+    ASSERT_TRUE(shown.IsValid()) << "the slot must show the whole file, not the result of the half file";
+    uint32_t width = 0;
+    uint32_t height = 0;
+    m_Device->GetTextureSize(shown, width, height);
+    EXPECT_GT(width, 0u);
+    EXPECT_EQ(height * 2, width) << "the whole file's raster";
+}
+
+// A write that comes while a load is kicked, before its result: the load fails after the write and
+// the write supersedes it, so the failure is no verdict and the slot shows the whole file.
+TEST_F(TextureFileComesBack, AWriteDuringAKickedLoadSupersedesItsFailure)
+{
+    const fs::path path = m_Workspace / "Assets" / (GUID::Generate().ToString() + ".svg");
+    const std::string whole = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"16\">"
+                              "<rect width=\"32\" height=\"16\" fill=\"blue\"/></svg>";
+    std::ofstream(path) << whole.substr(0, whole.size() / 2);
+    (void)Registry().RegisterAsset(path);
+    ASSERT_TRUE(Registry().SetMetaValue(path, kTextureCompressionMetaKey, "none"));
+    const GUID texture = Registry().GetAssetGUID(path);
+    ASSERT_FALSE(texture.IsNull());
+    const GUID material = GUID::Generate();
+    Material* mat = RegisterMaterial(material);
+    ASSERT_NE(mat, nullptr);
+    {
+        // No worker runs the load, so it stays kicked with no result. The bind kicks it through
+        // ScheduleMaterialTextureLoad and records the slot.
+        Tests::HeldWorkers held(EngineCore::GetInstance().GetJobSystem());
+        m_Textures.BindMaterialTextureRef(mat, material, kEmissive, texture, std::nullopt);
+        const uint32_t kickedEpoch = TextureFileComesBackTestAccess::Epoch(m_Textures, texture);
+        std::ofstream(path) << whole;
+        m_Textures.OnFileWritten(texture);
+        TextureFileComesBackTestAccess::FinishFailedLoad(m_Textures, texture, kickedEpoch);
+    }
+    PumpUntilSettled(material);
+    const TextureHandle shown = mat->GetTexture(kEmissive);
+    ASSERT_TRUE(shown.IsValid()) << "the slot must show the whole file, not the failure of the kicked load";
+    uint32_t width = 0;
+    uint32_t height = 0;
+    m_Device->GetTextureSize(shown, width, height);
+    EXPECT_GT(width, 0u);
+    EXPECT_EQ(height * 2, width) << "the whole file's raster";
+}
+
+// A write of a texture the AssetManager holds is followed by its AssetReloaded: the texture loads
+// again once, on the reload, and the write leaves its slot as it is.
+TEST_F(TextureFileComesBack, AWrittenTextureThatTheAssetManagerHoldsLoadsAgainOnce)
+{
+    const GUID texture = WritePngAt(NewTexturePath());
+    ASSERT_FALSE(texture.IsNull());
+    const GUID material = GUID::Generate();
+    Material* mat = RegisterMaterial(material);
+    ASSERT_NE(mat, nullptr);
+    m_Textures.BindMaterialTextureRef(mat, material, kEmissive, texture, std::nullopt);
+    PumpUntilSettled(material);
+    const uint32_t shownIndex = mat->GetBindlessTextureIndex(kEmissive);
+    ASSERT_NE(shownIndex, m_Textures.DefaultBlackBindlessIndex()) << "drawn";
+    ASSERT_TRUE(EngineCore::GetInstance().GetAssetManager().IsAssetLoaded(texture)) << "held";
+
+    const uint32_t epoch = TextureFileComesBackTestAccess::Epoch(m_Textures, texture);
+    m_Textures.OnFileWritten(texture);
+    EXPECT_EQ(TextureFileComesBackTestAccess::Epoch(m_Textures, texture), epoch) << "the write loads nothing";
+    EXPECT_EQ(mat->GetBindlessTextureIndex(kEmissive), shownIndex) << "the write keeps the slot";
+    EXPECT_EQ(m_Textures.PendingMaterialTextureBindCount(), 0u) << "the write keeps the slot";
+    m_Textures.OnAssetChanged(texture);
+    EXPECT_EQ(TextureFileComesBackTestAccess::Epoch(m_Textures, texture), epoch + 1) << "the reload loads it once";
 }

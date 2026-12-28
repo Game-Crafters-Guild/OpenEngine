@@ -7,6 +7,7 @@
 #include "Logger/Logger.h"
 #include "UndoRedo/IEditorCommand.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -22,10 +23,9 @@ namespace GameEngine::Editor
 // Undo and Redo need; run it through UndoRedoService::Execute.
 //
 // When the drop creates a fresh .material file (because the entity had no
-// resolvable material), Undo deletes that file and unregisters it from the
-// asset registry; Redo recreates the file at the same path (the project-store
-// path→GUID mapping preserves its original GUID), re-registers it, and
-// re-registers the runtime Material with RenderServices.
+// resolvable material), Undo also undoes that create, and Redo redoes it
+// (CreateAssetFileCommand), so the user's later edits of the file come back
+// too. The renderer keeps the runtime Material of a deleted file.
 //
 // A failed assignment logs an error and leaves the command inert.
 class TextureDropOnMeshCommand final : public IEditorCommand
@@ -55,6 +55,7 @@ class TextureDropOnMeshCommand final : public IEditorCommand
     }
 
     const char* GetName() const override { return m_Name.c_str(); }
+    bool HoldsFileContent() const override { return true; } // the texture that the material file had before
 
     void Do() override
     {
@@ -77,49 +78,58 @@ class TextureDropOnMeshCommand final : public IEditorCommand
         m_OnSceneDirty();
     }
 
-    void Undo() override
+    void Undo() override { (void)TryUndo(); }
+    void Redo() override { (void)TryRedo(); }
+    std::string GetSkipReason() const override
     {
-        if (!m_World || !m_Applied)
-            return;
-
-        // Point the MeshRenderer back first so the now-deleted (or about-to-be-
-        // reverted) material is no longer referenced when rendering resumes.
-        SetEntityMaterialPointer(*m_World, m_State.entity,
-                                 m_State.prevMaterialGuid);
-
-        if (m_State.createdNewMaterial)
-        {
-            RemoveCreatedMaterialFile(m_State.newMaterialGuid, m_State.newMaterialPath);
-        }
-        else
-        {
-            (void)RewriteMaterialTextureSlot(m_State.prevMaterialGuid,
-                                             m_State.slotKey,
-                                             m_State.prevSlotValue);
-        }
-
-        NotifyMeshRendererChanged(EditorChangeNotifications::ChangeKind::UndoRedo);
-        m_OnSceneDirty();
+        return m_State.createdMaterial ? m_State.createdMaterial->GetSkipReason() : std::string();
     }
 
-    void Redo() override { (void)TryRedo(); }
+    // Refused when the material that the drop made cannot be deleted, or when it changed since and the user did not
+    // agree yet: the mesh keeps it then.
+    ReplayResult TryUndo() override
+    {
+        if (!m_World || !m_Applied)
+            return ReplayResult::Written;
+        if (m_State.createdMaterial && m_State.createdMaterial->TryUndo() == ReplayResult::Refused)
+            return ReplayResult::Refused;
 
-    // Refused when the drop made the material and the replay cannot make it again: the mesh and the
-    // slot stay as the undo left them, so the history keeps the drop undone.
+        SetEntityMaterialPointer(*m_World, m_State.entity, m_State.prevMaterialGuid);
+        if (!m_State.createdMaterial)
+            (void)RestoreMaterialTextureSlot(m_State);
+        NotifyReplayed();
+        return ReplayResult::Written;
+    }
+
+    // Refused or PassedOver when the material that the drop made does not come back: the mesh stays as
+    // the undo left it.
     ReplayResult TryRedo() override
     {
         if (!m_World || !m_Applied)
             return ReplayResult::Written;
+        if (m_State.createdMaterial)
+        {
+            const ReplayResult result = m_State.createdMaterial->TryRedo();
+            if (result != ReplayResult::Written)
+                return result;
+        }
 
-        if (!ReplayTextureOnMeshAssign(*m_World, m_State))
-            return ReplayResult::Refused;
-
-        NotifyMeshRendererChanged(EditorChangeNotifications::ChangeKind::UndoRedo);
-        m_OnSceneDirty();
+        SetEntityMaterialPointer(*m_World, m_State.entity, m_State.newMaterialGuid);
+        if (!m_State.createdMaterial)
+            (void)ReplayMaterialTextureSlot(m_State);
+        NotifyReplayed();
         return ReplayResult::Written;
     }
 
+    std::size_t EstimateMemoryBytes() const override { return m_State.fileChange.MemoryBytes(); }
+
   private:
+    void NotifyReplayed()
+    {
+        NotifyMeshRendererChanged(EditorChangeNotifications::ChangeKind::UndoRedo);
+        m_OnSceneDirty();
+    }
+
     void NotifyMeshRendererChanged(EditorChangeNotifications::ChangeKind kind)
     {
         if (!m_ChangeNotifications || !m_World || !m_State.entity.IsValid())

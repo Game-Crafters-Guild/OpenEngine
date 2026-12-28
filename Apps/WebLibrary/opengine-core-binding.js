@@ -15,7 +15,7 @@ const kSignedExports = [
     'ge_entity_bounds', 'ge_entity_destroy', 'ge_entity_parent', 'ge_entity_children', 'ge_entity_set_mesh',
     'ge_component_add', 'ge_component_remove', 'ge_component_has',
     'ge_field_get', 'ge_field_set', 'ge_query_begin', 'ge_query_next_chunk', 'ge_query_end',
-    'ge_animation_play', 'ge_animation_pause',
+    'ge_animation_play', 'ge_animation_pause', 'ge_animation_time',
 ];
 // The position of each entity id argument, by export. A wasm i64 argument takes any bigint modulo
 // 2^64 and refuses a number with a text that names no export, so the binding checks these first.
@@ -25,7 +25,7 @@ const kEntityArguments = {
     ge_entity_parent: [0, 1],
     ge_component_add: [0], ge_component_remove: [0], ge_component_has: [0],
     ge_field_get: [0], ge_field_set: [0],
-    ge_animation_clips: [0], ge_animation_play: [0], ge_animation_pause: [0],
+    ge_animation_clips: [0], ge_animation_play: [0], ge_animation_pause: [0], ge_animation_time: [0],
 };
 
 /** `call` with every entity id argument of the export `name` checked first: a bigint from 0 to 2^64 - 1. */

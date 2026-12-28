@@ -12,6 +12,7 @@
 #include "UI/Controls/TextField.h"
 #include "UI/Controls/Vector3Field.h"
 #include "UI/Controls/GridView.h"
+#include "UI/Controls/Mount.h"
 #include "UI/Controls/ScrollView.h"
 #include "UI/Controls/Scrollbar.h"
 #include "UI/Interaction/TooltipOverlay.h"
@@ -99,6 +100,17 @@ void ReplaceWithCountingTwin(UIElement& parent, UIElement& element, int& twinEve
     twin->RegisterEventHandler(kEventMouseUp, [&twinEvents](UIEvent&) { ++twinEvents; });
     parent.RemoveChild(&element);
     parent.AddChild(std::move(twin));
+}
+
+UIElement* AddFocusableCapturer(UIElement& root, UIManager& ui)
+{
+    auto el = std::make_unique<UIElement>();
+    el->SetFocusable(true);
+    UIElement* ptr = el.get();
+    el->RegisterEventHandler(kEventMouseDown, [ptr](UIEvent& e) { e.Capture(ptr); });
+    root.AddChild(std::move(el));
+    ui.Update(0.0f, /*interactive=*/false);
+    return ptr;
 }
 
 } // namespace
@@ -482,6 +494,272 @@ uielement { width: 100px; height: 100px; }
     ui.OnMouseButton(0, false);
 
     EXPECT_EQ(twinEvents, 0);
+}
+
+// Releasing after the capture holder left the tree before the next Update clears capture without
+// focusing the detached holder or leaking the release or focus to a bystander under the pointer.
+TEST(UIRegressions, DetachedCaptureHolderTakesNoFocusOrReleaseBeforeUpdate)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+
+    UIRegistration::RegisterBuiltInControls();
+
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    UIElement* rootPtr = root.get();
+
+    auto captured = std::make_unique<UIElement>();
+    captured->SetId("captured");
+    captured->SetFocusable(true);
+    UIElement* capturedPtr = captured.get();
+
+    auto bystander = std::make_unique<UIElement>();
+    bystander->SetId("bystander");
+    bystander->SetFocusable(true);
+
+    int capturedUps = 0;
+    int bystanderUps = 0;
+    captured->RegisterEventHandler(kEventMouseDown, [capturedPtr](UIEvent& e) { e.Capture(capturedPtr); });
+    captured->RegisterEventHandler(kEventMouseUp, [&capturedUps](UIEvent&) { ++capturedUps; });
+    bystander->RegisterEventHandler(kEventMouseUp, [&bystanderUps](UIEvent&) { ++bystanderUps; });
+
+    root->AddChild(std::move(captured));
+    root->AddChild(std::move(bystander));
+
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
+#root { display: flex; width: 200px; height: 200px; }
+uielement { width: 100px; height: 100px; }
+)"));
+    ui.Update(0.0f, /*interactive=*/false);
+
+    ui.OnMouseMove(10.0f, 10.0f);
+    ui.OnMouseButton(0, true);
+    ASSERT_TRUE(ui.IsMouseCaptured());
+    ASSERT_TRUE(ui.GetFocusedElementId().empty());
+
+    // Keep the detached holder alive so this check has no undefined behavior on unpatched code.
+    ui.OnMouseMove(150.0f, 10.0f);
+    std::unique_ptr<UIElement> detached = rootPtr->TakeChild(capturedPtr);
+    ASSERT_NE(detached, nullptr);
+
+    const bool consumed = ui.OnMouseButton(0, false);
+    EXPECT_FALSE(consumed);
+    EXPECT_EQ(capturedUps, 0);
+    EXPECT_EQ(bystanderUps, 0);
+    EXPECT_FALSE(ui.IsMouseCaptured());
+    EXPECT_TRUE(ui.GetFocusedElementId().empty());
+}
+
+// Disabling or detaching the capture holder before Update must not cancel on a detached holder,
+// leak CancelPress to a bystander, or mark the detached holder dirty through ActiveTarget.
+TEST(UIRegressions, DetachedCaptureHolderCancelAndActiveStateBeforeUpdate)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+
+    UIRegistration::RegisterBuiltInControls();
+
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    UIElement* rootPtr = root.get();
+
+    auto captured = std::make_unique<UIElement>();
+    captured->SetId("captured");
+    UIElement* capturedPtr = captured.get();
+
+    auto bystander = std::make_unique<UIElement>();
+    bystander->SetId("bystander");
+
+    int capturedCancels = 0;
+    int bystanderCancels = 0;
+    captured->RegisterEventHandler(kEventMouseDown, [capturedPtr](UIEvent& e) { e.Capture(capturedPtr); });
+    captured->RegisterEventHandler(kEventMouseCancel, [&capturedCancels](UIEvent&) { ++capturedCancels; });
+    bystander->RegisterEventHandler(kEventMouseCancel, [&bystanderCancels](UIEvent&) { ++bystanderCancels; });
+
+    root->AddChild(std::move(captured));
+    root->AddChild(std::move(bystander));
+
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
+#root { display: flex; width: 200px; height: 200px; }
+uielement { width: 100px; height: 100px; }
+uielement:active { background-color: #ff0000; }
+)"));
+    ui.Update(0.0f, /*interactive=*/false);
+
+    // 1. CancelPress after detach clears capture and reaches neither detached holder nor bystander.
+    ui.OnMouseMove(10.0f, 10.0f);
+    ui.OnMouseButton(0, true);
+    ASSERT_TRUE(ui.IsMouseCaptured());
+
+    ui.OnMouseMove(150.0f, 10.0f);
+    std::unique_ptr<UIElement> detached = rootPtr->TakeChild(capturedPtr);
+    ASSERT_NE(detached, nullptr);
+
+    ui.CancelPress(PointerCancelCause::PointerStreamEnded);
+    EXPECT_EQ(capturedCancels, 0);
+    EXPECT_EQ(bystanderCancels, 0);
+    EXPECT_FALSE(ui.IsMouseCaptured());
+
+    // 2. A disabled detached holder does not trigger CapturerDisabled cancel on release.
+    rootPtr->AddChild(std::move(detached));
+    ui.Update(0.0f, /*interactive=*/true);
+    ui.OnMouseMove(150.0f, 10.0f);
+    ui.OnMouseButton(0, true);
+    ASSERT_TRUE(ui.IsMouseCaptured());
+
+    capturedPtr->SetEnabled(false);
+    detached = rootPtr->TakeChild(capturedPtr);
+    ASSERT_NE(detached, nullptr);
+    EXPECT_FALSE(ui.OnMouseButton(0, false));
+    EXPECT_FALSE(ui.IsMouseCaptured());
+
+    // 3. ActiveTarget does not mark a detached capture holder dirty on a subsequent press.
+    capturedPtr->SetEnabled(true);
+    rootPtr->AddChild(std::move(detached));
+    ui.Update(0.0f, /*interactive=*/true);
+    ui.CaptureMouse(capturedPtr);
+    ui.Update(0.0f, /*interactive=*/true);
+
+    detached = rootPtr->TakeChild(capturedPtr);
+    ASSERT_NE(detached, nullptr);
+    detached->ClearDirty(UIElement::StyleDirty | UIElement::VisualDirty | UIElement::LayoutDirty);
+
+    ui.OnMouseMove(10.0f, 10.0f);
+    ui.OnMouseButton(0, true);
+    EXPECT_FALSE(detached->IsDirty(UIElement::StyleDirty));
+    ui.OnMouseButton(0, false);
+}
+
+// Unmounting a capture holder via Mount::SwapTargetForActivation does not bump the tree
+// structure generation. Pointer moves and Update must still drop capture and stop targeting it.
+TEST(UIRegressions, UnmountedCaptureHolderStopsReceivingMovesBeforeStructureBump)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+
+    UIRegistration::RegisterBuiltInControls();
+
+    auto panelA = std::make_unique<UIElement>();
+    panelA->SetId("panel-a");
+    auto captured = std::make_unique<UIElement>();
+    captured->SetId("captured");
+    UIElement* capturedPtr = captured.get();
+
+    int capturedMoves = 0;
+    captured->RegisterEventHandler(kEventMouseDown, [capturedPtr](UIEvent& e) { e.Capture(capturedPtr); });
+    captured->RegisterEventHandler(kEventMouseMove, [&capturedMoves](UIEvent&) { ++capturedMoves; });
+    panelA->AddChild(std::move(captured));
+
+    auto panelB = std::make_unique<UIElement>();
+    panelB->SetId("panel-b");
+
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    auto mount = std::make_unique<Mount>();
+    mount->SetId("tab-mount");
+    Mount* mountPtr = mount.get();
+    root->AddChild(std::move(mount));
+
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
+#root { display: flex; width: 200px; height: 200px; }
+#tab-mount { width: 100px; height: 100px; }
+#panel-a { width: 100px; height: 100px; }
+#panel-b { width: 100px; height: 100px; }
+#captured { width: 100px; height: 100px; }
+)"));
+    mountPtr->SetTarget(panelA.get());
+    ui.Update(0.0f, /*interactive=*/false);
+
+    ui.OnMouseMove(10.0f, 10.0f);
+    ui.OnMouseButton(0, true);
+    ui.Update(0.0f, /*interactive=*/true);
+    ASSERT_TRUE(ui.IsMouseCaptured());
+    const int movesBeforeSwap = capturedMoves;
+
+    mountPtr->SwapTargetForActivation(panelB.get());
+    ui.OnMouseMove(20.0f, 10.0f);
+    ui.Update(0.0f, /*interactive=*/true);
+
+    EXPECT_EQ(capturedMoves, movesBeforeSwap);
+    EXPECT_FALSE(ui.IsMouseCaptured());
+    EXPECT_EQ(ui.GetHoveredElement(), panelB.get());
+
+    mountPtr->SetTarget(nullptr);
+}
+
+// Destroying the capture holder via RemoveChild before Update must not read freed memory on
+// mouse release, CancelPress, or mouse move, and must leave bystanders untouched.
+TEST(UIRegressions, DestroyedCaptureHolderBeforeUpdateDoesNotCrashOrLeakToBystander)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+
+    UIRegistration::RegisterBuiltInControls();
+
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    UIElement* rootPtr = root.get();
+
+    auto bystander = std::make_unique<UIElement>();
+    bystander->SetId("bystander");
+    bystander->SetFocusable(true);
+    int bystanderUps = 0;
+    int bystanderCancels = 0;
+    bystander->RegisterEventHandler(kEventMouseUp, [&bystanderUps](UIEvent&) { ++bystanderUps; });
+    bystander->RegisterEventHandler(kEventMouseCancel, [&bystanderCancels](UIEvent&) { ++bystanderCancels; });
+    root->AddChild(std::move(bystander));
+
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
+#root { display: flex; width: 200px; height: 200px; }
+uielement { width: 100px; height: 100px; }
+)"));
+
+    // 1. Destroyed holder followed by release over bystander before Update.
+    UIElement* cap1 = AddFocusableCapturer(*rootPtr, ui);
+    ui.OnMouseMove(150.0f, 10.0f);
+    ui.OnMouseButton(0, true);
+    ASSERT_TRUE(ui.IsMouseCaptured());
+    rootPtr->RemoveChild(cap1);
+    ui.OnMouseMove(10.0f, 10.0f);
+    EXPECT_FALSE(ui.OnMouseButton(0, false));
+    EXPECT_FALSE(ui.IsMouseCaptured());
+    EXPECT_EQ(bystanderUps, 0);
+    EXPECT_TRUE(ui.GetFocusedElementId().empty());
+
+    // 2. Destroyed holder followed by CancelPress before Update.
+    UIElement* cap2 = AddFocusableCapturer(*rootPtr, ui);
+    ui.OnMouseMove(150.0f, 10.0f);
+    ui.OnMouseButton(0, true);
+    ASSERT_TRUE(ui.IsMouseCaptured());
+    rootPtr->RemoveChild(cap2);
+    ui.OnMouseMove(10.0f, 10.0f);
+    ui.CancelPress(PointerCancelCause::PointerStreamEnded);
+    EXPECT_FALSE(ui.IsMouseCaptured());
+    EXPECT_EQ(bystanderCancels, 0);
+
+    // 3. Destroyed holder followed by OnMouseMove and Update.
+    UIElement* cap3 = AddFocusableCapturer(*rootPtr, ui);
+    ui.OnMouseMove(150.0f, 10.0f);
+    ui.OnMouseButton(0, true);
+    ASSERT_TRUE(ui.IsMouseCaptured());
+    rootPtr->RemoveChild(cap3);
+    ui.OnMouseMove(10.0f, 10.0f);
+    ui.Update(0.0f, /*interactive=*/true);
+    EXPECT_FALSE(ui.IsMouseCaptured());
+    ui.OnMouseButton(0, false);
 }
 
 TEST(UIRegressions, SetValueSkipsLayoutForFixedTextInput)
@@ -1823,4 +2101,233 @@ TEST(UIRegressions, PostLayoutHideOnPassZeroAndUnhideOnPassOneTakesEarlyRebuildP
     EXPECT_EQ(prof.PostLayoutRetryCount, 2u)
         << "pass 0 hide and pass 1 unhide each escalate directly to rebuildYogaTreeAndResolveLayout";
     EXPECT_EQ(prof.LateRelayoutCount, 0u);
+}
+
+// A post-layout class that lets a label wrap (white-space) re-measures the label in the same Update: the label takes
+// the lines its width needs. The layout inputs do not hold white-space, so only a rebuild of the label's measure
+// context can show it.
+TEST(UIRegressions, PostLayoutClassThatLetsALabelWrapRemeasuresItInTheSameUpdate)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+
+    UIRegistration::RegisterBuiltInControls();
+
+    // Gives `target` the class "wraps" in its first post-layout pass after Arm.
+    class WrapOnPostLayoutElement final : public UIElement
+    {
+    public:
+        explicit WrapOnPostLayoutElement(UIElement* target) : m_Target(target) {}
+
+        void OnPostLayout() override
+        {
+            UIElement::OnPostLayout();
+            if (m_Target && m_Armed)
+            {
+                m_Armed = false;
+                m_Target->AddClass("wraps");
+            }
+        }
+
+        void Arm() { m_Armed = true; }
+
+    private:
+        UIElement* m_Target = nullptr;
+        bool m_Armed = false;
+    };
+
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    auto label = std::make_unique<Label>();
+    Label* labelPtr = label.get();
+    label->SetId("caption");
+    label->SetText("The quick brown fox jumps over the lazy dog");
+    auto host = std::make_unique<WrapOnPostLayoutElement>(labelPtr);
+    host->SetId("host");
+    WrapOnPostLayoutElement* hostPtr = host.get();
+    host->AddChild(std::move(label));
+    root->AddChild(std::move(host));
+
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+    ui.SetLayoutSizeOverride(300, 200);
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
+#root { display: flex; flex-direction: column; width: 300px; height: 200px; }
+#host { display: flex; flex-direction: row; width: 120px; }
+#caption { flex: 0 1 auto; min-width: 0; font-size: 16px; white-space: nowrap; overflow: hidden; }
+#caption.wraps { white-space: normal; }
+)"));
+    ui.Update(0.0f, /*interactive=*/false);
+    const float oneLine = labelPtr->GetLayoutHeight();
+    ASSERT_GT(oneLine, 0.0f);
+    ASSERT_NEAR(labelPtr->GetLayoutWidth(), 120.0f, 0.5f) << "the text fits its host; the case does not hold";
+
+    hostPtr->Arm();
+    hostPtr->Style().Set(Style::Width, StyleLength::Px(121.0f));
+    ui.Update(0.0f, /*interactive=*/false);
+
+    ASSERT_TRUE(labelPtr->HasClass("wraps"));
+    EXPECT_EQ(labelPtr->GetResolvedStyle().Visual.WhiteSpace, WhiteSpace::Normal);
+    EXPECT_GE(labelPtr->GetLayoutHeight(), 2.0f * oneLine - 0.5f)
+        << "the label kept one line after the class that lets it wrap";
+}
+
+namespace
+{
+// Gives `target` a class in its first post-layout pass after Arm.
+class ClassOnPostLayoutElement final : public UIElement
+{
+public:
+    explicit ClassOnPostLayoutElement(UIElement* target) : m_Target(target) {}
+
+    void OnPostLayout() override
+    {
+        UIElement::OnPostLayout();
+        if (m_Target && !m_PendingClass.empty())
+        {
+            m_Target->AddClass(m_PendingClass);
+            m_PendingClass.clear();
+        }
+    }
+
+    void Arm(std::string className) { m_PendingClass = std::move(className); }
+
+private:
+    UIElement* m_Target = nullptr;
+    std::string m_PendingClass;
+};
+
+// Adds the class "wraps" to `target` in one post-layout pass and removes it in the next, on every pass.
+class AlternatingWrapElement final : public UIElement
+{
+public:
+    explicit AlternatingWrapElement(UIElement* target) : m_Target(target) {}
+
+    void OnPostLayout() override
+    {
+        UIElement::OnPostLayout();
+        if (!m_Target)
+            return;
+        if (m_Target->HasClass("wraps"))
+            m_Target->RemoveClass("wraps");
+        else
+            m_Target->AddClass("wraps");
+    }
+
+private:
+    UIElement* m_Target = nullptr;
+};
+} // namespace
+
+// A post-layout class that changes only how a label paints restyles it in place: the Update rebuilds no layout tree.
+// A class that changes the label's font size re-measures it in the same Update: one rebuild, and the label takes the
+// height of its new font.
+TEST(UIRegressions, PostLayoutRestyleRebuildsTheLayoutOnlyWhenTheLabelMeasuresDifferently)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+
+    UIRegistration::RegisterBuiltInControls();
+
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    auto label = std::make_unique<Label>();
+    Label* labelPtr = label.get();
+    label->SetId("caption");
+    label->SetText("Shadow Distance");
+    auto host = std::make_unique<ClassOnPostLayoutElement>(labelPtr);
+    host->SetId("host");
+    ClassOnPostLayoutElement* hostPtr = host.get();
+    host->AddChild(std::move(label));
+    root->AddChild(std::move(host));
+
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+    ui.SetLayoutSizeOverride(300, 200);
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
+#root { display: flex; flex-direction: column; width: 300px; height: 200px; }
+#host { display: flex; flex-direction: row; width: 200px; }
+#caption { flex: 0 1 auto; font-size: 16px; white-space: nowrap; color: #000000; }
+#caption.tinted { color: #ff0000; }
+#caption.large { font-size: 32px; }
+)"));
+    ui.Update(0.0f, /*interactive=*/false);
+    const float smallHeight = labelPtr->GetLayoutHeight();
+    const uint32_t colorBefore = labelPtr->GetResolvedStyle().Visual.Color;
+    ASSERT_GT(smallHeight, 0.0f);
+    ui.SetUpdateProfilingEnabled(true);
+
+    // A resize of the host solves the layout, so the post-layout pass runs and adds the class.
+    hostPtr->Arm("tinted");
+    hostPtr->Style().Set(Style::Width, StyleLength::Px(201.0f));
+    ui.Update(0.0f, /*interactive=*/false);
+    UIManager::UpdateProfileFrame paint{};
+    ASSERT_TRUE(ui.GetLastUpdateProfileFrame(paint));
+    ASSERT_TRUE(labelPtr->HasClass("tinted"));
+    EXPECT_NE(labelPtr->GetResolvedStyle().Visual.Color, colorBefore) << "the paint class did not restyle the label";
+    EXPECT_EQ(paint.PostLayoutRetryCount, 0u) << "a restyle that changes only paint rebuilt the layout tree";
+    EXPECT_NEAR(labelPtr->GetLayoutHeight(), smallHeight, 0.5f);
+
+    hostPtr->Arm("large");
+    hostPtr->Style().Set(Style::Width, StyleLength::Px(202.0f));
+    ui.Update(0.0f, /*interactive=*/false);
+    UIManager::UpdateProfileFrame font{};
+    ASSERT_TRUE(ui.GetLastUpdateProfileFrame(font));
+    ASSERT_TRUE(labelPtr->HasClass("large"));
+    EXPECT_EQ(font.PostLayoutRetryCount, 1u) << "a font size change did not rebuild the layout tree once";
+    EXPECT_GE(labelPtr->GetLayoutHeight(), 1.5f * smallHeight)
+        << "the label kept the height of its old font in the Update that changed it";
+}
+
+// An element that changes how a label measures in every post-layout pass rebuilds the layout tree at most three
+// times in one Update (UIManager::ConvergePostLayout). The next Update, with nothing changed, solves nothing.
+TEST(UIRegressions, AnAlternatingPostLayoutRestyleStopsAfterThreeRebuildsInOneUpdate)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+
+    UIRegistration::RegisterBuiltInControls();
+
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    auto label = std::make_unique<Label>();
+    Label* labelPtr = label.get();
+    label->SetId("caption");
+    label->SetText("The quick brown fox jumps over the lazy dog");
+    auto host = std::make_unique<AlternatingWrapElement>(labelPtr);
+    host->SetId("host");
+    UIElement* hostPtr = host.get();
+    host->AddChild(std::move(label));
+    root->AddChild(std::move(host));
+
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+    ui.SetLayoutSizeOverride(300, 200);
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
+#root { display: flex; flex-direction: column; width: 300px; height: 200px; }
+#host { display: flex; flex-direction: row; width: 120px; }
+#caption { flex: 0 1 auto; min-width: 0; font-size: 16px; white-space: nowrap; overflow: hidden; }
+#caption.wraps { white-space: normal; }
+)"));
+    ui.SetUpdateProfilingEnabled(true);
+    ui.Update(0.0f, /*interactive=*/false);
+    ui.Update(0.0f, /*interactive=*/false);
+    UIManager::UpdateProfileFrame settled{};
+    ASSERT_TRUE(ui.GetLastUpdateProfileFrame(settled));
+    ASSERT_EQ(settled.SolveReasons, 0u) << "the tree did not settle before the case";
+
+    hostPtr->Style().Set(Style::Width, StyleLength::Px(121.0f));
+    ui.Update(0.0f, /*interactive=*/false);
+    UIManager::UpdateProfileFrame alternating{};
+    ASSERT_TRUE(ui.GetLastUpdateProfileFrame(alternating));
+    EXPECT_EQ(alternating.PostLayoutRetryCount, 3u) << "the post-layout passes of one Update are not bounded at three";
+
+    ui.Update(0.0f, /*interactive=*/false);
+    UIManager::UpdateProfileFrame next{};
+    ASSERT_TRUE(ui.GetLastUpdateProfileFrame(next));
+    EXPECT_EQ(next.SolveReasons, 0u) << "the next Update solved the layout with nothing changed";
+    EXPECT_EQ(next.PostLayoutRetryCount, 0u) << "the next Update rebuilt the layout tree with nothing changed";
 }

@@ -65,7 +65,7 @@ std::string ModelFileName(const AssetManager& assets, const GUID& model)
 {
     AssetMetadata metadata{};
     if (assets.GetRegistry().TryGetAssetMetadata(model, metadata) && !metadata.Path.empty())
-        return metadata.Path.filename().string();
+        return metadata.Path.OnDisk().filename().string();
     return model.ToString();
 }
 

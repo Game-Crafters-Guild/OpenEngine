@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -50,6 +51,10 @@ struct ColorPickerState
     std::uint32_t Argb = 0xFFFFFFFFu;
     float Intensity = 1.0f;
 };
+
+/// The maximum intensity of a color whose component renders any brightness. A smaller maximum is for a component
+/// that renders no more than that: a row lowers a brighter value to its maximum at the next pick.
+inline constexpr float kNoMaxIntensity = std::numeric_limits<float>::max();
 
 /// The picker state of an HDR linear color: the color divided by an intensity, encoded to sRGB bytes with its
 /// alpha, and that intensity. The intensity is the brightest RGB channel, clamped to [1, maxIntensity]; a
@@ -112,6 +117,7 @@ inline ColorSwatchRow AddColorSwatchRow(UIElement* parent, const std::string& la
     auto value = std::make_unique<Label>();
     row.Value = value.get();
     row.Value->AddClass("inspector-text");
+    row.Value->AddClass("inspector-color-swatch-value");
     row.Value->SetText(valueText);
     row.Value->Style().Set(Style::Cursor, CursorStyle::Pointer);
     field->AddChild(std::move(value));

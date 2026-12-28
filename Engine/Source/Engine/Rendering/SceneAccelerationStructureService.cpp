@@ -9,6 +9,7 @@
 #include "Logger/Logger.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/GPUScene.h"
+#include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Geometry/VertexAttributeFlags.h"
 
 namespace GameEngine::Engine::Renderer
@@ -21,7 +22,9 @@ namespace
 // scratch batch (and its growth churn) during streaming scene loads; a
 // Synty-scale scene (~900 uniques) completes in a handful of frames. Carried
 // verbatim from RTShadowMaskService's original constant.
-constexpr size_t kMaxBlasBuildsPerFrame = 128;
+constexpr size_t kMaxBlasBuildsPerFrame   = 128;
+// Most static BLASes in compaction at one time; bounds query-pool slots and extra memory.
+constexpr size_t kMaxCompactionsInFlight  = 32;
 
 // Byte offset of UV0 inside the interleaved core vertex (binding 0), per
 // VertexLayoutBuilder's layout: position (vec3) then, if present, normal
@@ -77,10 +80,7 @@ SceneAccelerationStructureService::SceneAccelerationStructureService(
     m_Backend = m_Device ? m_Device->GetAccelerationStructureBackend() : nullptr;
     if (m_MeshRegistry)
     {
-        // See BlasSourceKey's doc: this is the coarse half of the safety net
-        // (drop-all on any row-freeing notification); the sweep's per-entry
-        // BlasSourceKey revalidation covers the remaining un-notified case
-        // (in-place content swap into the same handle/row).
+        // The notification does not name the freed rows: the next sweep finds them (see BlasSourceKey).
         m_ReloadSubscription = m_MeshRegistry->SubscribeReload(
             [this](const GameEngine::GUID& /*assetGuid*/)
             { m_ReloadPending.store(true, std::memory_order_relaxed); });
@@ -105,6 +105,21 @@ uint32_t SceneAccelerationStructureService::GetBlasCount() const
 uint64_t SceneAccelerationStructureService::GetLiveBlasMemoryBytes() const
 {
     return m_Backend ? m_Backend->GetTotalBlasMemoryBytes() : 0u;
+}
+
+SceneAccelerationStructureService::RaySceneMemoryStats
+SceneAccelerationStructureService::GetMemoryStats() const
+{
+    RaySceneMemoryStats stats{};
+    if (m_Backend)
+    {
+        stats.BlasPoolBytes     = m_Backend->GetTotalBlasMemoryBytes();
+        stats.LiveBlasCount     = m_Backend->GetLiveBlasCount();
+        stats.TlasBytes         = m_Backend->GetTotalTlasMemoryBytes();
+        stats.BuildScratchBytes = m_Backend->GetBuildScratchMemoryBytes();
+    }
+    stats.MeshGeometryTableBytes = GetMeshGeometryCapacityBytes();
+    return stats;
 }
 
 SceneAccelerationStructureService::BlasSourceKey SceneAccelerationStructureService::MakeSourceKey(
@@ -147,8 +162,70 @@ uint32_t SceneAccelerationStructureService::BlasIndexOf(uint32_t gpuMeshIndex) c
     return source != nullptr ? *source : gpuMeshIndex;
 }
 
+SceneAccelerationStructureService::BlasMap::iterator SceneAccelerationStructureService::DropBlas(BlasMap::iterator it)
+{
+    const MeshBlas& blas = it->second;
+    if (blas.CompactionState == BlasCompactionState::InFlight)
+        std::erase(m_InFlightCompactions, it->first);
+    else if (blas.Ready && blas.CompactionState == BlasCompactionState::NotStarted)
+        --m_UnstartedCompactionCount;
+    if (blas.Ready)
+        ++m_BlasAddressEpoch;
+    // The published row names the dropped content's vertex and index ranges: the row's next BLAS publishes again.
+    m_MeshGeometryPublished.erase(it->first);
+    m_Backend->DestroyBlas(blas.Handle);
+    return m_BlasByMeshIndex.erase(it);
+}
+
+void SceneAccelerationStructureService::DropBlasOfFreedRows()
+{
+    for (auto it = m_BlasByMeshIndex.begin(); it != m_BlasByMeshIndex.end();)
+    {
+        if (it->second.SeenSweep == m_ClaimFrame)
+        {
+            ++it;
+            continue;
+        }
+        it = DropBlas(it);
+    }
+    m_SettlingRows.EraseIf([this](uint32_t, const SettlingRow& row) { return row.SeenSweep != m_ClaimFrame; });
+}
+
+void SceneAccelerationStructureService::DropEveryBlas()
+{
+    for (auto it = m_BlasByMeshIndex.begin(); it != m_BlasByMeshIndex.end();)
+        it = DropBlas(it);
+    m_MeshGeometryPublished.clear();
+    m_AttributeRows.clear();
+    m_SettlingRows.Clear();
+}
+
+bool SceneAccelerationStructureService::ContentHeldSinceItChanged(uint32_t gpuMeshIndex, const BlasSourceKey& source)
+{
+    SettlingRow* settling = m_SettlingRows.Find(gpuMeshIndex);
+    if (settling == nullptr)
+        return true;
+    if (settling->Source == source)
+    {
+        m_SettlingRows.Erase(gpuMeshIndex);
+        return true;
+    }
+    settling->Source    = source;
+    settling->SeenSweep = m_ClaimFrame;
+    return false;
+}
+
 void SceneAccelerationStructureService::SweepRegistryForNewBlas()
 {
+    // A notification does not name the freed rows. This sweep stamps each BLAS whose row it visits and then
+    // drops the others. The attribute rows are derived again below; their old rows may name freed rows.
+    const bool dropFreedRows = m_ReloadPending.exchange(false, std::memory_order_relaxed);
+    if (dropFreedRows)
+    {
+        for (const auto& [meshIndex, row] : m_AttributeRows)
+            m_MeshGeometryPublished.erase(meshIndex);
+        m_AttributeRows.clear();
+    }
     std::swap(m_LastSweepSourceOfDerivedRow, m_SourceOfDerivedRow);
     m_SourceOfDerivedRow.Clear();
     m_MeshRegistry->ForEachDerivedRowSource([this](uint32_t derived, uint32_t source)
@@ -177,7 +254,7 @@ void SceneAccelerationStructureService::SweepRegistryForNewBlas()
     }
     size_t created = 0;
     m_MeshRegistry->ForEachEntry(
-        [&](const Rendering::MeshGPUEntry& entry)
+        [this, &created, dropFreedRows](const Rendering::MeshGPUEntry& entry)
         {
             if (entry.gpuMeshIndex == ~0u || m_SourceOfDerivedRow.Find(entry.gpuMeshIndex) != nullptr)
                 return;
@@ -185,19 +262,20 @@ void SceneAccelerationStructureService::SweepRegistryForNewBlas()
             const auto existing        = m_BlasByMeshIndex.find(entry.gpuMeshIndex);
             if (existing != m_BlasByMeshIndex.end())
             {
+                if (dropFreedRows)
+                    existing->second.SeenSweep = m_ClaimFrame;
                 if (existing->second.Source == source)
                     return;
-                // In-place content swap under the same handle/row (no
-                // row-freeing notification fires for this — see the header
-                // doc): drop the stale BLAS; the fall-through below rebuilds
-                // from the current entry. Every consumer's TLAS gate must
-                // close until the rebuilt content confirms, never reference
-                // stale triangles — consumers see this via IsBlasReady
-                // flipping back to false for this meshIndex.
-                m_Backend->DestroyBlas(existing->second.Handle);
-                m_BlasByMeshIndex.erase(existing);
+                // The row holds other content: an in-place swap, or a freed row that another mesh took.
+                // Drop the stale BLAS. The row builds again when its content holds for one sweep (see
+                // SettlingRow). IsBlasReady is false until the rebuild confirms.
+                DropBlas(existing);
                 ++m_RebuiltStaleBlas;
+                m_SettlingRows.InsertOrAssign(entry.gpuMeshIndex, SettlingRow{source, m_ClaimFrame});
+                return;
             }
+            if (!m_SettlingRows.Empty() && !ContentHeldSinceItChanged(entry.gpuMeshIndex, source))
+                return;
             if (created >= kMaxBlasBuildsPerFrame)
                 return;
             // Prototype exclusion (carried from the original shadow-mask
@@ -276,7 +354,8 @@ void SceneAccelerationStructureService::SweepRegistryForNewBlas()
                 return;
             }
 
-            const Rendering::AccelerationStructureHandle handle = m_Backend->CreateBlas(g);
+            const Rendering::AccelerationStructureHandle handle = m_Backend->CreateBlas(
+                Rendering::BlasDesc{g, Rendering::BlasBuildFlags::AllowCompaction, "SceneAS.StaticBlas"});
             if (!handle.IsValid())
             {
                 Logger::Log::Warning("SceneAS: BLAS creation failed for gpuMeshIndex {} ({} indices)",
@@ -290,9 +369,12 @@ void SceneAccelerationStructureService::SweepRegistryForNewBlas()
             blas.Ready    = false;
             blas.Geometry = g;
             blas.Source   = source;
+            blas.SeenSweep = m_ClaimFrame;
             m_BlasByMeshIndex.emplace(entry.gpuMeshIndex, std::move(blas));
             ++created;
         });
+    if (dropFreedRows)
+        DropBlasOfFreedRows();
 }
 
 bool SceneAccelerationStructureService::ConfirmExecutedBuilds()
@@ -305,30 +387,94 @@ bool SceneAccelerationStructureService::ConfirmExecutedBuilds()
     std::erase_if(m_PendingConfirmTokens,
                   [&](const std::shared_ptr<BuildConfirmToken>& token)
                   {
+                      // A token that only this list holds belongs to a pass that never ran: it can never execute.
+                      // Its builds are offered again (see MeshBlas::ClaimedFrame).
                       if (!token->m_Executed.load(std::memory_order_acquire))
-                          return false;
-                      for (uint32_t meshIndex : token->m_MeshIndexes)
+                          return token.use_count() == 1;
+                      for (const BuildConfirmToken::ClaimedBuild& build : token->m_Builds)
                       {
-                          auto it = m_BlasByMeshIndex.find(meshIndex);
-                          if (it != m_BlasByMeshIndex.end())
+                          auto it = m_BlasByMeshIndex.find(build.MeshIndex);
+                          if (it != m_BlasByMeshIndex.end() && it->second.Handle == build.Handle)
                           {
+                              if (!it->second.Ready && it->second.CompactionState == BlasCompactionState::NotStarted)
+                                  ++m_UnstartedCompactionCount;
                               it->second.Ready = true;
                               anyBecameReady   = true;
                           }
                       }
                       return true;
                   });
-
-    if (m_ReloadPending.exchange(false, std::memory_order_relaxed))
-    {
-        for (auto& [meshIndex, blas] : m_BlasByMeshIndex)
-            m_Backend->DestroyBlas(blas.Handle);
-        m_BlasByMeshIndex.clear();
-        m_PendingConfirmTokens.clear();  // confirmations for dropped BLASes are moot
-        m_MeshGeometryPublished.clear(); // republish once the rebuilt BLASes go Ready
-        m_AttributeRows.clear();  // stale pool addresses — the next sweep re-derives
-    }
     return anyBecameReady;
+}
+
+void SceneAccelerationStructureService::AdvanceCompactions()
+{
+    if (m_InFlightCompactions.empty() && m_UnstartedCompactionCount == 0u)
+        return;
+
+    // Poll every in-flight compaction first so active queries and copies always drain.
+    size_t writeIndex = 0u;
+    for (size_t readIndex = 0u; readIndex < m_InFlightCompactions.size(); ++readIndex)
+    {
+        const uint32_t meshIndex = m_InFlightCompactions[readIndex];
+        const auto it            = m_BlasByMeshIndex.find(meshIndex);
+        if (it == m_BlasByMeshIndex.end() || !it->second.Ready
+            || it->second.CompactionState != BlasCompactionState::InFlight)
+        {
+            continue;
+        }
+        MeshBlas& blas                               = it->second;
+        const Rendering::BlasCompactionResult result = m_Backend->TryCompactBlas(blas.Handle);
+        if (result.Status == Rendering::BlasCompactionStatus::Pending)
+        {
+            m_InFlightCompactions[writeIndex++] = meshIndex;
+            continue;
+        }
+        if (result.Status == Rendering::BlasCompactionStatus::Ready)
+        {
+            const Rendering::AccelerationStructureHandle oldHandle = blas.Handle;
+            blas.Handle                = result.Handle;
+            blas.Address               = m_Backend->GetBlasDeviceAddress(result.Handle);
+            m_Backend->DestroyBlas(oldHandle);
+            m_BlasBecameReadyThisFrame = true;
+            ++m_BlasAddressEpoch;
+        }
+        blas.CompactionState = BlasCompactionState::Done;
+    }
+    m_InFlightCompactions.resize(writeIndex);
+
+    if (m_UnstartedCompactionCount == 0u || m_InFlightCompactions.size() >= kMaxCompactionsInFlight)
+        return;
+
+    // Start new compactions only while in-flight count stays within the in-flight budget.
+    for (auto& [meshIndex, blas] : m_BlasByMeshIndex)
+    {
+        if (m_InFlightCompactions.size() >= kMaxCompactionsInFlight || m_UnstartedCompactionCount == 0u)
+            break;
+        if (!blas.Ready || blas.CompactionState != BlasCompactionState::NotStarted)
+            continue;
+        --m_UnstartedCompactionCount;
+        const Rendering::BlasCompactionResult result = m_Backend->TryCompactBlas(blas.Handle);
+        if (result.Status == Rendering::BlasCompactionStatus::Pending)
+        {
+            blas.CompactionState = BlasCompactionState::InFlight;
+            m_InFlightCompactions.push_back(meshIndex);
+        }
+        else if (result.Status == Rendering::BlasCompactionStatus::Ready)
+        {
+            const Rendering::AccelerationStructureHandle oldHandle = blas.Handle;
+            blas.Handle                = result.Handle;
+            blas.Address               = m_Backend->GetBlasDeviceAddress(result.Handle);
+            blas.CompactionState       = BlasCompactionState::Done;
+            m_Backend->DestroyBlas(oldHandle);
+            m_BlasBecameReadyThisFrame = true;
+            ++m_BlasAddressEpoch;
+        }
+        else
+        {
+            blas.CompactionState = BlasCompactionState::Done;
+        }
+    }
 }
 
 void SceneAccelerationStructureService::BeginFrame()
@@ -347,12 +493,34 @@ void SceneAccelerationStructureService::BeginFrame()
     if (m_HeldChannelCount > 0)
     {
         m_UnclaimedFrames = 0;
+        AdvanceCompactions();
         SweepRegistryForNewBlas();
     }
-    else if (++m_UnclaimedFrames == UnclaimedFramesBeforePurge())
+    else
     {
-        PurgePool();
+        if (m_ReloadPending.exchange(false, std::memory_order_relaxed))
+            DropEveryBlas();
+        if (++m_UnclaimedFrames == UnclaimedFramesBeforePurge())
+            PurgePool();
     }
+}
+
+void SceneAccelerationStructureService::ScheduleCompaction(Rendering::RenderGraph::RGFrame& frame)
+{
+    if (!m_Backend || !m_Backend->HasPendingCompactionWork())
+        return;
+    Rendering::IAccelerationStructureBackend* backend = m_Backend;
+    frame.AddPass(
+        "SceneAS.BlasCompact", Rendering::PassPhase::kEarlySetup,
+        [](Rendering::RenderGraph::RGPassBuilder& builder)
+        {
+            builder.PreventCulling();
+        },
+        [backend](Rendering::RenderGraph::RGContext& ctx)
+        {
+            if (ctx.Cmd != nullptr)
+                backend->RecordBlasCompactionWork(*ctx.Cmd);
+        });
 }
 
 bool SceneAccelerationStructureService::IsBlasReady(uint32_t gpuMeshIndex) const
@@ -367,16 +535,16 @@ uint64_t SceneAccelerationStructureService::GetBlasAddress(uint32_t gpuMeshIndex
     return (it != m_BlasByMeshIndex.end() && it->second.Ready) ? it->second.Address : 0;
 }
 
-std::vector<SceneAccelerationStructureService::PendingBlasBuild>
-SceneAccelerationStructureService::CollectPendingBuilds(std::shared_ptr<BuildConfirmToken>& outToken)
+void SceneAccelerationStructureService::CollectPendingBuilds(
+    std::vector<PendingBlasBuild>& outBuilds, std::shared_ptr<BuildConfirmToken>& outToken)
 {
     outToken.reset();
-    std::vector<PendingBlasBuild> out;
+    outBuilds.clear();
     for (auto& [meshIndex, blas] : m_BlasByMeshIndex)
     {
         if (blas.Ready || blas.ClaimedFrame == m_ClaimFrame)
             continue;
-        if (!m_Backend->ReserveBlasScratch(blas.Handle))
+        if (!m_Backend->ReserveBlasScratch(blas.Handle, Rendering::BlasBuildMode::Build))
         {
             Logger::Log::Warning(
                 "SceneAS: scratch reservation failed for gpuMeshIndex {}; build deferred a frame",
@@ -384,25 +552,23 @@ SceneAccelerationStructureService::CollectPendingBuilds(std::shared_ptr<BuildCon
             continue;
         }
         blas.ClaimedFrame = m_ClaimFrame;
-        out.push_back(PendingBlasBuild{meshIndex, blas.Handle, blas.Geometry});
+        outBuilds.push_back(PendingBlasBuild{meshIndex, blas.Handle, blas.Geometry});
     }
-    if (out.empty())
-        return out;
+    if (outBuilds.empty())
+        return;
 
     auto token = std::make_shared<BuildConfirmToken>();
-    token->m_MeshIndexes.reserve(out.size());
-    for (const PendingBlasBuild& b : out)
-        token->m_MeshIndexes.push_back(b.MeshIndex);
+    token->m_Builds.reserve(outBuilds.size());
+    for (const PendingBlasBuild& b : outBuilds)
+        token->m_Builds.push_back({b.MeshIndex, b.Handle});
     m_PendingConfirmTokens.push_back(token);
     outToken = std::move(token);
-    return out;
 }
 
 void SceneAccelerationStructureService::RetireMeshGeometryBuffers()
 {
     // Retire mesh-geometry buffers older than the frames-in-flight margin
-    // (+1 for the same conservative slack the AS backend uses) — mirrors
-    // RTShadowMaskService's instance-buffer retirement exactly.
+    // (+1 for the same conservative slack the AS backend uses).
     constexpr uint64_t kRetireMargin = Rendering::IDevice::kMaxSupportedFramesInFlight + 1;
     std::erase_if(m_RetiredMeshGeometryBuffers,
                   [&](const RetiredBuffer& r)
@@ -418,17 +584,21 @@ void SceneAccelerationStructureService::RetireMeshGeometryBuffers()
 void SceneAccelerationStructureService::OnDeviceRebuilt()
 {
     m_BlasByMeshIndex.clear();
+    m_InFlightCompactions.clear();
+    m_UnstartedCompactionCount = 0;
     m_PendingConfirmTokens.clear();
     m_SkippedDegenerate        = 0;
     m_RebuiltStaleBlas         = 0;
     m_WarnedDegenerate         = false;
     m_BlasBecameReadyThisFrame = false;
+    m_BlasAddressEpoch         = 0;
     m_MeshGeometryBuffer       = {};
     m_MeshGeometryMapped       = nullptr;
     m_MeshGeometryCapacity     = 0;
     m_MeshGeometryPublished.clear();
     m_AttributeRows.clear();
     m_SourceOfDerivedRow.Clear();
+    m_SettlingRows.Clear();
     m_RetiredMeshGeometryBuffers.clear();
 }
 
@@ -438,11 +608,21 @@ void SceneAccelerationStructureService::PurgePool()
     const uint64_t releasedBytes = m_Backend->ReleaseAllStructures();
 
     m_BlasByMeshIndex.clear();
+    m_InFlightCompactions.clear();
+    m_UnstartedCompactionCount = 0;
     m_PendingConfirmTokens.clear();
     m_SkippedDegenerate = 0;
     m_RebuiltStaleBlas  = 0;
     m_WarnedDegenerate  = false;
     m_MeshGeometryPublished.clear();  // republish once the cold-rebuilt BLASes go Ready
+    if (m_MeshGeometryBuffer.IsValid())
+    {
+        m_RetiredMeshGeometryBuffers.push_back(RetiredBuffer{m_MeshGeometryBuffer, m_FrameClock});
+        m_MeshGeometryBuffer   = {};
+        m_MeshGeometryMapped   = nullptr;
+        m_MeshGeometryCapacity = 0;
+    }
+    m_SettlingRows.Clear();
 
     if (releasedBytes > 0)
         Logger::Log::Info("SceneAS: no consumer claimed the pool for {} frames — {} BLAS + scratch, "

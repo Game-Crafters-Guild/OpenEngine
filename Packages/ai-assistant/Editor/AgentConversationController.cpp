@@ -5,12 +5,14 @@
 #include "AssistantAttachment.h"
 #include "AssistantGate.h"
 #include "PromptFiles/PromptFiles.h"
+#include "SetupJobs.h"
 #include "Providers/CancelToken.h"
 #include "Providers/CliSessionProvider.h"
 #include "Providers/IAgentProvider.h"
 
 #include "Editor/EditorPaths.h"
 #include "Editor/Registries/DebugRequestGateRegistry.h"
+#include "JobSystem/JobChannel.h"
 #include "Logger/Logger.h"
 
 #include <algorithm>
@@ -63,7 +65,7 @@ std::filesystem::path ProjectRoot()
 {
     return Editor::GetCurrentEditorProjectPaths().projectRoot;
 }
-// Forwards a turn's events from the turn thread into the mailbox. A local session's id
+// Forwards a turn's events from the turn's job into the mailbox. A local session's id
 // is recorded at once, so the next turn continues the session even when this one fails
 // or is stopped later.
 class MailboxTurnEvents final : public AgentTurnEvents
@@ -115,24 +117,7 @@ private:
     bool m_Finished = false;
 };
 
-// Whether `provider` can attach the editor's tools through `node` to `port`, on the
-// acting check's detached thread, answered through `answer`. An exception that escapes a
-// thread function terminates the process, so a check that throws refuses instead.
-void CheckTools(std::promise<std::string> answer, std::shared_ptr<CliSessionProvider> provider, std::string node,
-                uint16_t port, std::shared_ptr<CancelToken> cancel)
-{
-    try
-    {
-        answer.set_value(AssistantAttachment::ActingRefusal(*provider, node, port, SetupSurface::Panel, *cancel));
-    }
-    catch (const std::exception& e)
-    {
-        answer.set_value(std::string("Checking the editor's tools failed: ") + e.what());
-    }
-}
-
-// Runs one turn on the turn thread. An exception that escapes a thread function
-// terminates the process, so whatever the provider throws ends the turn instead.
+// Runs one turn in its job; whatever the provider throws ends the turn instead.
 void RunProviderTurn(IAgentProvider& provider, const AgentTurnRequest& request, MailboxTurnEvents& events,
                      const CancelToken& cancel)
 {
@@ -153,9 +138,8 @@ void RunProviderTurn(IAgentProvider& provider, const AgentTurnRequest& request, 
     }
 }
 
-// Reads `provider`'s sessions on the session read thread and posts them. An exception
-// that escapes a thread function terminates the process, so a failed read posts an
-// empty list instead.
+// Reads `provider`'s sessions in a job of the setup channel and posts them; a read that throws posts
+// an empty list, so the controller never waits for a list.
 void ReadSessions(std::shared_ptr<CliSessionProvider> provider, std::shared_ptr<CancelToken> cancel,
                   std::shared_ptr<TurnMailbox> mailbox)
 {
@@ -178,19 +162,16 @@ void ReadSessions(std::shared_ptr<CliSessionProvider> provider, std::shared_ptr<
 }
 } // namespace
 
-// What the controller shares with its turn thread and its session read, alive as long as
-// any of them is: the destructor lets the threads end on their own.
-struct AgentConversationController::ThreadShared
+// Written by the tools check job, read by TakeActingCheck() on the UI thread.
+struct AgentConversationController::ActingCheck
 {
-    std::shared_ptr<TurnMailbox> Mailbox = std::make_shared<TurnMailbox>();
-    std::mutex HandoffMutex;
-    std::condition_variable HandoffReady;
-    /// Written by the UI thread, taken by the turn thread; both under HandoffMutex.
-    std::shared_ptr<TurnInFlight> Handoff;
-    bool ShuttingDown = false;
+    CancelToken Cancel;
+    std::mutex Mutex;
+    bool Done = false;
+    std::string Refusal;
 };
 
-// Shared by the UI thread (which cancels it) and the turn thread (which runs it).
+// Shared by the UI thread (which cancels it) and the turn's job (which runs it).
 // Owns the history the request's span points into.
 struct AgentConversationController::TurnInFlight
 {
@@ -203,33 +184,28 @@ struct AgentConversationController::TurnInFlight
     CancelToken Cancel;
     /// The editor's MCP server the request attaches, when it does.
     std::optional<AgentToolAttachment> Tools;
+    /// The turn's job; written and read on the UI thread only.
+    JobSystem::TaskHandle Job;
 };
 
-AgentConversationController::AgentConversationController(ProviderLookup lookup)
+AgentConversationController::AgentConversationController(ProviderLookup lookup,
+                                                         JobSystem::WorkStealingThreadPool& jobs)
     : m_Lookup(std::move(lookup))
-    , m_Shared(std::make_shared<ThreadShared>())
+    , m_JobSystem(jobs)
     , m_Mode(AiAssistantSettings::LastMode())
 {
 }
 
 AgentConversationController::~AgentConversationController()
 {
-    {
-        std::lock_guard lock(m_Shared->HandoffMutex);
-        m_Shared->ShuttingDown = true;
-    }
+    // No wait: the jobs hold what they touch and end on their own.
     if (m_InFlight)
         m_InFlight->Cancel.Cancel();
-    m_Shared->HandoffReady.notify_one();
+    EndWaitingTurn();
     if (m_SessionReadCancel)
         m_SessionReadCancel->Cancel();
-    if (m_ActingCheckCancel)
-        m_ActingCheckCancel->Cancel();
-    // Never joined: see the class comment. The threads hold what they touch.
-    if (m_Thread.joinable())
-        m_Thread.detach();
-    if (m_SessionReadThread.joinable())
-        m_SessionReadThread.detach();
+    if (m_ActingCheck)
+        m_ActingCheck->Cancel.Cancel();
     CloseActing();
 }
 
@@ -241,7 +217,7 @@ void AgentConversationController::SetProvider(std::string providerId)
         NewConversation();
     m_ProviderId = std::move(providerId);
     m_SessionList.reset();
-    // The connection's own session, if it continues one, keeps the mode it ran in.
+    // The provider's own session, if it continues one, keeps the mode it ran in.
     m_Mode = ModeOfSession(AgentSessionState::Get().SessionId(m_ProviderId));
     FollowActing();
 }
@@ -306,33 +282,85 @@ AssistantMode AgentConversationController::ModeOfSession(std::string_view sessio
     return AgentSessionState::Get().SessionMode(m_ProviderId, sessionId).value_or(AiAssistantSettings::LastMode());
 }
 
+// Drops the last tools answer and cancels a check in flight; starts nothing.
 void AgentConversationController::FollowActing()
 {
-    if (m_ActingCheckCancel)
-        m_ActingCheckCancel->Cancel();
-    m_ActingCheckCancel.reset();
-    m_ActingCheck = {};
+    if (m_ActingCheck)
+        m_ActingCheck->Cancel.Cancel();
+    m_ActingCheck.reset();
+    m_ActingAnswered = false;
     m_ActingGeneration = AiAssistantSettings::SetupGeneration();
     m_ActingRefusal = AssistantAttachment::Unavailable();
-    if (!m_ActingRefusal.empty())
-        return;
-    std::shared_ptr<CliSessionProvider> provider = std::dynamic_pointer_cast<CliSessionProvider>(m_Lookup(m_ProviderId));
+}
+
+void AgentConversationController::CheckActing()
+{
+    FollowActing();
+    std::shared_ptr<CliSessionProvider> provider =
+        m_ActingRefusal.empty() ? std::dynamic_pointer_cast<CliSessionProvider>(m_Lookup(m_ProviderId)) : nullptr;
     if (!provider)
+    {
+        m_ActingAnswered = true;
         return;
-    m_ActingCheckCancel = std::make_shared<CancelToken>();
-    std::promise<std::string> answer;
-    m_ActingCheck = answer.get_future();
-    std::thread(CheckTools, std::move(answer), std::move(provider), AiAssistantSettings::NodeExecutable(),
-                Editor::EditorDebugPort(), m_ActingCheckCancel)
-        .detach();
+    }
+    if (!m_Jobs)
+        m_Jobs = SetupJobs::Channel(m_JobSystem);
+    auto check = std::make_shared<ActingCheck>();
+    // The job holds the check and the provider, never this controller.
+    const JobSystem::TaskHandle job =
+        m_Jobs->Submit([check, provider = std::move(provider), node = AiAssistantSettings::NodeExecutable(),
+                        port = Editor::EditorDebugPort()] { RunActingCheck(*check, *provider, node, port); });
+    // A pool that shuts down runs no job: nothing would answer.
+    if (!job.IsValid())
+    {
+        m_ActingAnswered = true;
+        return;
+    }
+    m_ActingCheck = std::move(check);
+}
+
+// Runs on a job of the setup channel. A check that throws refuses, so the panel never waits on it.
+void AgentConversationController::RunActingCheck(ActingCheck& check, CliSessionProvider& provider,
+                                                 const std::string& node, uint16_t port)
+{
+    std::string refusal;
+    try
+    {
+        refusal = AssistantAttachment::ActingRefusal(provider, node, port, SetupSurface::Panel, check.Cancel);
+    }
+    catch (const std::exception& e)
+    {
+        refusal = std::string("Checking the editor's tools failed: ") + e.what();
+    }
+    catch (...)
+    {
+        refusal = "Checking the editor's tools failed with an unknown error.";
+    }
+    std::lock_guard lock(check.Mutex);
+    check.Refusal = std::move(refusal);
+    check.Done = true;
 }
 
 void AgentConversationController::TakeActingCheck()
 {
-    if (!m_ActingCheck.valid() || m_ActingCheck.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+    if (!m_ActingCheck)
         return;
-    m_ActingRefusal = m_ActingCheck.get();
-    m_ActingCheckCancel.reset();
+    {
+        std::lock_guard lock(m_ActingCheck->Mutex);
+        if (!m_ActingCheck->Done)
+            return;
+        m_ActingRefusal = std::move(m_ActingCheck->Refusal);
+    }
+    m_ActingCheck.reset();
+    m_ActingAnswered = true;
+}
+
+bool AgentConversationController::WaitsForActing() const
+{
+    if (m_ActingAnswered || !m_ActingRefusal.empty())
+        return false;
+    const std::shared_ptr<IAgentProvider> provider = m_Lookup(m_ProviderId);
+    return provider && provider->Capabilities().CanActWithTools;
 }
 
 void AgentConversationController::CloseActing()
@@ -403,6 +431,7 @@ void AgentConversationController::Stop()
     if (!m_InFlight)
         return;
     m_InFlight->Cancel.Cancel();
+    EndWaitingTurn();
     // The turn's calls waiting on their rows are cancelled now, not when its CLI exits.
     if (m_InFlight->Tools && m_GateSession != 0)
         AssistantGate::Get().EndTurn(m_GateSession);
@@ -446,23 +475,27 @@ void AgentConversationController::StartSessionRead()
         m_SessionList = CliSessionList{};
         return;
     }
-    // The previous read has ended (TakeSessionList saw its list); reap its thread.
-    if (m_SessionReadThread.joinable())
-        m_SessionReadThread.join();
     m_SessionReadCancel = std::make_shared<CancelToken>();
     m_SessionReadRunning = true;
     m_SessionReadAgain = false;
-    m_SessionReadThread = std::thread(ReadSessions, std::move(provider), m_SessionReadCancel, m_Shared->Mailbox);
+    if (!m_Jobs)
+        m_Jobs = SetupJobs::Channel(m_JobSystem);
+    const std::string providerId(provider->Id());
+    // The job holds the provider, the token and the mailbox, never this controller.
+    const JobSystem::TaskHandle job =
+        m_Jobs->Submit([provider = std::move(provider), cancel = m_SessionReadCancel, mailbox = m_Mailbox]
+                       { ReadSessions(provider, cancel, mailbox); });
+    // A pool that shuts down runs no job: an empty list ends the read.
+    if (!job.IsValid())
+        m_Mailbox->PostSessionList({.ProviderId = providerId});
 }
 
 void AgentConversationController::TakeSessionList()
 {
-    std::optional<SessionListUpdate> update = m_Shared->Mailbox->TakeSessionList();
+    std::optional<SessionListUpdate> update = m_Mailbox->TakeSessionList();
     if (!update)
         return;
     m_SessionReadRunning = false;
-    if (m_SessionReadThread.joinable())
-        m_SessionReadThread.join();
     // A list read for a connection the user has since left is dropped.
     if (update->ProviderId == m_ProviderId)
         m_SessionList = std::move(update->List);
@@ -480,7 +513,7 @@ void AgentConversationController::ForgetLostSession(const IAgentProvider& provid
 bool AgentConversationController::Update()
 {
     const uint64_t revision = m_Conversation.Revision();
-    for (TurnUpdate& update : m_Shared->Mailbox->Take())
+    for (TurnUpdate& update : m_Mailbox->Take())
     {
         m_Conversation.AppendReply(update.Turn, update.Text, update.ToolActivities, update.FailedToolCalls);
         if (!update.Result)
@@ -502,12 +535,23 @@ bool AgentConversationController::Update()
         m_InFlight.reset();
     }
     TakeSessionList();
-    // A changed executable or connection makes the last tools answer stale.
+    // A changed executable or provider makes the last tools answer stale.
     if (AiAssistantSettings::SetupGeneration() != m_ActingGeneration)
         FollowActing();
     TakeActingCheck();
     while (!m_InFlight && !m_Queue.empty())
+    {
+        // The turn runs with the editor's tools, or says why not, only once the check answered.
+        if (WaitsForActing())
+        {
+            if (!m_ActingCheck)
+                CheckActing();
+            if (m_ActingCheck)
+                break;
+            continue;
+        }
         StartNextTurn();
+    }
     return m_Conversation.Revision() != revision;
 }
 
@@ -526,7 +570,7 @@ void AgentConversationController::StartNextTurn()
     if (!inFlight->Provider)
     {
         TurnResult refused;
-        refused.Error = "Unknown connection '" + reply->ProviderId + "': choose one in Settings > AI Assistant.";
+        refused.Error = "Unknown provider '" + reply->ProviderId + "': choose one in the provider menu.";
         m_Conversation.Finish(turn, refused);
         return;
     }
@@ -564,29 +608,41 @@ void AgentConversationController::StartNextTurn()
     // settings replace mid-turn cannot record its session into the new connection
     // (AgentSessionState::SetSessionId matches by instance).
     m_InFlight = inFlight;
+    if (!m_TurnJobs)
+        m_TurnJobs = SetupJobs::TurnChannel(m_JobSystem);
+    // The job holds the turn and the mailbox, never this controller.
+    inFlight->Job = m_TurnJobs->Submit([inFlight, mailbox = m_Mailbox] { RunTurnJob(*inFlight, *mailbox); });
+    // A pool that shuts down runs no job: the turn ends Failed, so the queue never waits for it.
+    if (!inFlight->Job.IsValid())
     {
-        std::lock_guard lock(m_Shared->HandoffMutex);
-        m_Shared->Handoff = std::move(inFlight);
+        TurnResult result;
+        result.Outcome = TurnOutcome::Failed;
+        result.Error = "The editor is shutting down, so the prompt was not sent.";
+        m_Mailbox->PostFinished(turn, std::move(result));
     }
-    if (!m_Thread.joinable())
-        m_Thread = std::thread(RunTurnThread, m_Shared);
-    m_Shared->HandoffReady.notify_one();
 }
 
-void AgentConversationController::RunTurnThread(std::shared_ptr<ThreadShared> shared)
+// A turn that still waits for a slot of the turn channel never starts: it ends Stopped at once.
+void AgentConversationController::EndWaitingTurn()
 {
-    for (;;)
+    if (!m_InFlight || !m_InFlight->Job.Cancel())
+        return;
+    TurnResult stopped;
+    stopped.Outcome = TurnOutcome::Stopped;
+    m_Mailbox->PostFinished(m_InFlight->Turn, std::move(stopped));
+}
+
+void AgentConversationController::RunTurnJob(TurnInFlight& turn, TurnMailbox& mailbox)
+{
+    MailboxTurnEvents events(mailbox, turn.Turn, *turn.Provider);
+    // A turn stopped while it waited for its slot starts no program and sends no request.
+    if (turn.Cancel.IsCancelled())
     {
-        std::shared_ptr<TurnInFlight> turn;
-        {
-            std::unique_lock lock(shared->HandoffMutex);
-            shared->HandoffReady.wait(lock, [&shared] { return shared->ShuttingDown || shared->Handoff; });
-            if (shared->ShuttingDown)
-                return;
-            turn = std::move(shared->Handoff);
-        }
-        MailboxTurnEvents events(*shared->Mailbox, turn->Turn, *turn->Provider);
-        RunProviderTurn(*turn->Provider, turn->Request, events, turn->Cancel);
+        TurnResult stopped;
+        stopped.Outcome = TurnOutcome::Stopped;
+        events.OnFinished(stopped);
+        return;
     }
+    RunProviderTurn(*turn.Provider, turn.Request, events, turn.Cancel);
 }
 } // namespace GameEngine

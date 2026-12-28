@@ -1,6 +1,5 @@
 #include "Engine/Rendering/PointShadowAtlasPlanner.h"
 
-#include "Engine/Rendering/MaterialDeformationMargins.h"
 #include "Engine/Rendering/ShadowFrameInfo.h"
 #include "Mathematics/Vector3Int.h"
 #include "Rendering/Core/GPUScene.h"
@@ -136,7 +135,7 @@ uint32_t FindSlotsReachedByDeformingCasters(std::span<const uint32_t> deformingC
         if (index >= instances.size())
             continue;
         const Rendering::GPUInstance& caster = instances[index];
-        const float radius = DeformedCullRadius(caster, deformationMargins);
+        const float radius = CasterReachRadius(caster, deformationMargins);
         for (size_t lightIndex = 0; lightIndex < lights.size(); ++lightIndex)
         {
             // The caster center is composed against the light's sector, the frame of its sphere.
@@ -290,7 +289,8 @@ PointShadowAtlasPlanner::PlanResult PointShadowAtlasPlanner::Plan(
         for (const Candidate& c : candidates)
         {
             LightState& s = StateOf(c.SortId);
-            if (!attributed || AnyCasterIntersects(cache.ChangedCasters, c.Influence) ||
+            // A light with no slot takes every change untested: at the most it draws once more when it gets a slot.
+            if (!attributed || s.Slot < 0 || AnyCasterIntersects(cache.ChangedCasters, c.Influence) ||
                 (cache.VertexDeformation && SlotHoldsDeformingCaster(s, c.SortId)))
                 s.RelevantCasterEpoch = cache.CasterEpoch;
         }

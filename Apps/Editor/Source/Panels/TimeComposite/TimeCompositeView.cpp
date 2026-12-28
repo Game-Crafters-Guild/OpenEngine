@@ -4,6 +4,7 @@
 #include "Input/InputSystem.h"
 #include "Mathematics/Interpolation.h"
 #include "Platform/SystemMetrics.h"
+#include "Types/PathUtils.h"
 #include "UI/Interaction/Payload.h"
 #include "UI/Registration/ElementRegistration.h"
 #include "UI/ResolvedStyle.h"
@@ -2345,8 +2346,7 @@ static bool HasTimelineClipFile(const std::vector<std::filesystem::path>& paths)
 {
     for (const auto& p : paths)
     {
-        const std::string ext = p.extension().string();
-        const AssetType type = GetAssetTypeFromExtension(ext);
+        const AssetType type = GetAssetTypeFromExtension(PathToUtf8(p.extension()));
         if (type == AssetType::Audio || type == AssetType::Video || type == AssetType::Animation)
             return true;
     }
@@ -2376,7 +2376,7 @@ UI::Interaction::DropFeedback TimeCompositeView::CanDrop(const UI::Interaction::
         const CompositeTrackType trackType = m_Model->tracks[static_cast<size_t>(request.hit.TargetId)].type;
         for (const auto& p : payload->paths)
         {
-            const AssetType type = GetAssetTypeFromExtension(p.extension().string());
+            const AssetType type = GetAssetTypeFromExtension(PathToUtf8(p.extension()));
             if (!TrackTypeAcceptsAsset(trackType, type))
                 return {false, "Asset type does not match this track"};
         }
@@ -2393,7 +2393,7 @@ void TimeCompositeView::PerformDrop(const UI::Interaction::DropRequest& request)
     std::vector<std::filesystem::path> mediaPaths;
     for (const auto& p : payload->paths)
     {
-        const AssetType type = GetAssetTypeFromExtension(p.extension().string());
+        const AssetType type = GetAssetTypeFromExtension(PathToUtf8(p.extension()));
         if (type == AssetType::Audio || type == AssetType::Video || type == AssetType::Animation)
             mediaPaths.push_back(p);
     }

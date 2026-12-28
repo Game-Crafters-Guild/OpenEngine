@@ -1,6 +1,9 @@
 #include "AssetCore/AssetEvents.h"
 #include "AssetCore/AssetTypes.h"
 #include "Assets/AssetManager.h"
+#include "Assets/RuntimeAssetMetadata.h"
+#include "Assets/TextureAsset.h"
+#include "Assets/TextureCook.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
 
@@ -17,7 +20,7 @@
 #include "OceanRingMesh.h"
 #include "Ocean/OceanSeaLevel.h"
 #include "Ocean/OceanSeabedDepth.h"
-#include "Ocean/OceanSeabedVisibility.h"
+#include "OceanSeabed/OceanSeabedVisibilityInternal.h"
 #include "Ocean/OceanSimulationDemand.h"
 #include "Ocean/OceanSettingsAsset.h"
 #include "Ocean/OceanLightShafts.h"
@@ -29,11 +32,15 @@
 #include "Ocean/Systems/OceanExtractionSystem.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/WindFieldPublisher.h"
+#include "Components/Rendering/WindVolume.h"
+#include "Components/Hierarchy.h"
 #include "Components/Name.h"
 #include "Components/Rendering/Light.h"
 #include "Components/Rendering/Ocean.h"
 #include "Components/Spline/SplineComponent.h"
 #include "FileSystem/SharedFileRead.h"
+#include "Image/Encode.h"
 #include "Components/Transform.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
 #include "ECS/ECS.h"
@@ -59,6 +66,7 @@
 #include <fstream>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -189,9 +197,7 @@ TEST(OceanQueryTests, AnalyticNormalIsUnitLength)
     params.Waves[0].Speed = 1.0f;
 
     const OceanSurfaceSample sample = SampleOceanSurfaceAnalytic(params, {2.0, 0.0, 3.0});
-    const float32 len = std::sqrt(sample.NormalWS[0] * sample.NormalWS[0] +
-                                  sample.NormalWS[1] * sample.NormalWS[1] +
-                                  sample.NormalWS[2] * sample.NormalWS[2]);
+    const float32 len = sample.NormalWS.Length();
 
     EXPECT_TRUE(sample.Valid);
     EXPECT_NEAR(len, 1.0f, 1e-4f);
@@ -456,7 +462,8 @@ TEST(OceanQueryTests, FlowSimReportsTextureFlowMapFootprints)
     cpuTexture.Width = 1u;
     cpuTexture.Height = 1u;
     cpuTexture.RG = {0.75f, 0.25f};
-    flow.SetFlowMapSources(&map, &texture, 1u, &cpuTexture);
+    const auto sharedCpuTexture = std::make_shared<const OceanCpuTextureRG>(cpuTexture);
+    flow.SetFlowMapSources(&map, &texture, 1u, &sharedCpuTexture);
 
     const OceanCurrentSample inside = flow.SampleFlow(0.0f, 0.0f);
     EXPECT_TRUE(inside.Valid);
@@ -498,8 +505,7 @@ TEST(OceanQueryTests, PolygonFootprintsClassifyPointsBesideANearlyHorizontalEdge
 {
     // The bottom edge rises 5e-7 over 10 units, so at x = 6 it sits at z = 3e-7: the point
     // (6, 2.5e-7) is just below it and outside, while (4, 2.5e-7) is just above it and inside.
-    const float32 xs[4] = {0.0f, 10.0f, 10.0f, 0.0f};
-    const float32 zs[4] = {0.0f, 5e-7f, 1.0f, 1.0f};
+    const std::array<Mathematics::Vector2, 4> corners = {{{0.0f, 0.0f}, {10.0f, 5e-7f}, {10.0f, 1.0f}, {0.0f, 1.0f}}};
 
     OceanRenderFeature feature;
     OceanRenderFeature::WaterBodyPolygon body{};
@@ -516,8 +522,8 @@ TEST(OceanQueryTests, PolygonFootprintsClassifyPointsBesideANearlyHorizontalEdge
     body.PointCount = volume.PointCount = wave.PointCount = 4u;
     for (uint32 i = 0; i < 4u; ++i)
     {
-        body.PointsXZ[i].x = volume.PointsXZ[i].x = wave.X[i] = flowPolygon.Points[i][0] = xs[i];
-        body.PointsXZ[i].y = volume.PointsXZ[i].y = wave.Z[i] = flowPolygon.Points[i][1] = zs[i];
+        body.PointsXZ[i].x = volume.PointsXZ[i].x = wave.X[i] = flowPolygon.Points[i][0] = corners[i].x;
+        body.PointsXZ[i].y = volume.PointsXZ[i].y = wave.Z[i] = flowPolygon.Points[i][1] = corners[i].y;
     }
     feature.SetWaterBodies({}, true);
     feature.SetWaterBodyPolygons({body});
@@ -996,9 +1002,7 @@ TEST(OceanQueryTests, TextureWaveMaskFootprintIsReportedBySurfaceQueries)
     box.WeightBias = 0.1f;
     box.ChopBias = 0.2f;
     box.Feather = 1.0f;
-    box.Texture.Width = 1u;
-    box.Texture.Height = 1u;
-    box.Texture.RG = {0.25f, 0.5f};
+    box.Texture = std::make_shared<const OceanCpuTextureRG>(OceanCpuTextureRG{1u, 1u, {0.25f, 0.5f}});
     feature.SetWaterBodyWaveOverrides({}, {}, {box});
 
     const OceanSurfaceSample inside = feature.SampleSurface({0.0, 0.0, 0.0});
@@ -2343,12 +2347,11 @@ OceanSurfaceSample HalfMeterWaveReadback(const OceanParamsGPU& params, float32 x
     const float32 angularFrequency = waveNumber * std::sqrt(kGerstnerGravity / waveNumber) * wave.Speed;
     const float32 phase = waveNumber * x + params.Time * angularFrequency;
     const float32 slope = wave.Amplitude * waveNumber * std::cos(phase);
-    const float32 normalLength = std::sqrt(slope * slope + 1.0f);
     OceanSurfaceSample sample{};
     sample.Valid = true;
     sample.Source = OceanQuerySource::BakedHeightField;
     sample.PositionWS = Mathematics::WorldPosition{x, params.SeaLevel + wave.Amplitude * std::sin(phase), z};
-    sample.NormalWS = Mathematics::Vector3(-slope / normalLength, 1.0f / normalLength, 0.0f);
+    sample.NormalWS = Mathematics::Vector3(-slope, 1.0f, 0.0f).Normalize();
     return sample;
 }
 
@@ -2357,13 +2360,11 @@ OceanSurfaceSample TiltedPlaneReadback(float32 x, float32 z)
 {
     constexpr float32 kSlopeX = 0.2f;
     constexpr float32 kSlopeZ = 0.1f;
-    const float32 normalLength = std::sqrt(kSlopeX * kSlopeX + kSlopeZ * kSlopeZ + 1.0f);
     OceanSurfaceSample sample{};
     sample.Valid = true;
     sample.Source = OceanQuerySource::GPUQuery;
     sample.PositionWS = Mathematics::WorldPosition{x, 1.0f + kSlopeX * x + kSlopeZ * z, z};
-    sample.NormalWS =
-        Mathematics::Vector3(-kSlopeX / normalLength, 1.0f / normalLength, -kSlopeZ / normalLength);
+    sample.NormalWS = Mathematics::Vector3(-kSlopeX, 1.0f, -kSlopeZ).Normalize();
     return sample;
 }
 } // namespace
@@ -2520,6 +2521,160 @@ TEST(OceanQueryTests, FlattenedSampleReportsNoVerticalWaveVelocity)
     EXPECT_LE(largestVertical, kVelocityTolerance) << "a clamped height";
 }
 
+Components::WindVolume EastWind(float32 speed)
+{
+    Components::WindVolume wind{};
+    wind.IsGlobal = true;
+    wind.DirectionX = 1.0f;
+    wind.DirectionZ = 0.0f;
+    wind.Speed = speed;
+    return wind;
+}
+
+TEST(OceanQueryTests, GeneratedWavesTravelWithTheWind)
+{
+    ECS::World world;
+    const auto sea = world.CreateEntity();
+    world.AddComponentImmediate(sea, Components::OceanSurface{});
+    Components::OceanWaveSpectrum spectrum{};
+    spectrum.DirectionalSpread = 0.0f;
+    world.AddComponentImmediate(sea, spectrum);
+    const auto air = world.CreateEntity();
+    world.AddComponentImmediate(air, EastWind(8.0f));
+    Engine::Renderer::WindFieldPublisher publisher;
+    Engine::Renderer::RenderServices services;
+    OceanExtractionSystem system(&services);
+    for (const float32 direction : {1.0f, -1.0f})
+    {
+        SCOPED_TRACE(direction);
+        world.GetComponentForWrite<Components::WindVolume>(air)->DirectionX = direction;
+        publisher.Update(world, {}, 0.0);
+        system.Update(world, kFrameSeconds);
+        auto* feature = services.GetFeature<OceanRenderFeature>();
+        ASSERT_NE(feature, nullptr);
+        OceanFFTParamsGPU fft{};
+        feature->GetFFT().FillParams(fft);
+        EXPECT_FLOAT_EQ(fft.WindDirX, direction);
+        OceanParamsGPU waves = feature->GetParams();
+        // At the common zero crossing, time and downwind distance have opposite slopes.
+        waves.Time = 0.0f;
+        const float32 downwind = SampleOceanHeight(waves, {}, direction * 0.01f, 0.0f) - waves.SeaLevel;
+        waves.Time = 0.01f;
+        const float32 later = SampleOceanHeight(waves, {}, 0.0f, 0.0f) - waves.SeaLevel;
+        EXPECT_LT(downwind * later, 0.0f);
+    }
+}
+
+TEST(OceanQueryTests, NoWindVolumeLeavesTheSeaCalm)
+{
+    ECS::World world;
+    world.AddComponentImmediate(world.CreateEntity(), Components::OceanSurface{});
+    world.AddComponentImmediate(world.CreateEntity(), Components::OceanRenderer{});
+    Engine::Renderer::RenderServices services;
+    OceanExtractionSystem system(&services);
+    system.Update(world, kFrameSeconds);
+    auto* feature = services.GetFeature<OceanRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    const OceanParamsGPU waves = feature->GetParams();
+    EXPECT_EQ(SampleOceanHeight(waves, {}, 0.0f, 0.0f), waves.SeaLevel);
+    OceanFFTParamsGPU fft{};
+    feature->GetFFT().FillParams(fft);
+    EXPECT_EQ(fft.WindSpeed, 0.0f);
+    EXPECT_EQ(waves.GerstnerWaveCount, 0u);
+}
+
+TEST(OceanQueryTests, SharedSpectrumUsesSustainedGlobalWindAtSeaLevel)
+{
+    ECS::World world;
+    Components::OceanSurface sea{};
+    sea.SeaLevel = 10.0f;
+    const auto lake = world.CreateEntity();
+    world.AddComponentImmediate(lake, sea);
+    world.AddComponentImmediate(lake, Components::OceanRenderer{});
+    world.AddComponentImmediate(lake, Components::OceanWaterBody{});
+    Components::OceanWaveSpectrum profile{};
+    profile.Multiplier = 0.3f;
+    world.AddComponentImmediate(lake, profile);
+    auto wind = EastWind(8.0f);
+    wind.LayerCount = 1u;
+    wind.Layers[0] = {10.0f, 90.0f, 6.0f};
+    wind.Turbulence = 1.0f;
+    world.AddComponentImmediate(world.CreateEntity(), wind);
+    auto addition = EastWind(8.0f);
+    addition.Weight = 0.5f;
+    addition.BlendMode = Components::WindVolumeBlendMode::Additive;
+    addition.Priority = 2;
+    world.AddComponentImmediate(world.CreateEntity(), addition);
+    Engine::Renderer::WindFieldPublisher publisher;
+    Engine::Renderer::RenderServices services;
+    OceanExtractionSystem system(&services);
+    uint64 firstHash = 0;
+    for (const auto clock : {0.0, 7.0})
+    {
+        publisher.Update(world, {}, clock);
+        system.Update(world, kFrameSeconds);
+        auto* feature = services.GetFeature<OceanRenderFeature>();
+        ASSERT_NE(feature, nullptr);
+        OceanFFTParamsGPU fft{};
+        feature->GetFFT().FillParams(fft);
+        const uint64 hash = OceanFFTCollisionAsset::ComputeSpectrumHash(fft);
+        if (clock == 0.0)
+            firstHash = hash;
+        EXPECT_EQ(hash, firstHash);
+        EXPECT_FLOAT_EQ(fft.Multiplier, profile.Multiplier);
+        EXPECT_NEAR(fft.WindDirX * fft.WindSpeed, 4.0f, 1e-5f);
+        EXPECT_NEAR(fft.WindDirZ * fft.WindSpeed, 6.0f, 1e-5f);
+    }
+}
+
+TEST(OceanQueryTests, ShelterChangesOnlyTheLocalWaterSpectrum)
+{
+    ECS::World world;
+    world.AddComponentImmediate(world.CreateEntity(), Components::OceanSurface{});
+    world.AddComponentImmediate(world.CreateEntity(), EastWind(8.0f));
+    const auto body = world.CreateEntity();
+    Components::OceanWaterBody lake{};
+    lake.UseLocalSpectrum = true;
+    world.AddComponentImmediate(body, lake);
+    world.AddComponentImmediate(body, Components::WorldTransform{});
+    Components::OceanWaveSpectrum spectrum{};
+    spectrum.DirectionalSpread = 0.0f;
+    spectrum.Multiplier = 0.25f;
+    world.AddComponentImmediate(body, spectrum);
+    const auto shelter = world.CreateEntity();
+    auto local = EastWind(0.0f);
+    local.IsGlobal = false;
+    local.BlendDistance = 0.0f;
+    world.AddComponentImmediate(shelter, local);
+    world.AddComponentImmediate(shelter, Components::WorldTransform{});
+    Engine::Renderer::WindFieldPublisher publisher;
+    Engine::Renderer::RenderServices services;
+    OceanExtractionSystem system(&services);
+    publisher.Update(world, {}, 0.0);
+    system.Update(world, kFrameSeconds);
+    auto* feature = services.GetFeature<OceanRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    OceanFFTParamsGPU fft{};
+    feature->GetFFT().FillParams(fft);
+    EXPECT_FLOAT_EQ(fft.WindSpeed, 8.0f);
+    EXPECT_FLOAT_EQ(fft.Multiplier, Components::OceanWaveSpectrum{}.Multiplier);
+    const auto sheltered = feature->SampleWaterBodyWaveOverride({}, 0.01f);
+    EXPECT_EQ(sheltered.LocalHeight, 0.0f);
+    EXPECT_EQ(sheltered.Weight, 0.0f);
+
+    auto* draft = world.GetComponentForWrite<Components::WindVolume>(shelter);
+    draft->Speed = 5.0f;
+    draft->DirectionX = -1.0f;
+    publisher.Update(world, {}, 1.0);
+    system.Update(world, kFrameSeconds);
+    const auto later = feature->SampleWaterBodyWaveOverride({}, 0.01f);
+    const auto downwind = feature->SampleWaterBodyWaveOverride({-0.01, 0.0, 0.0}, 0.0f);
+    EXPECT_LT(downwind.LocalHeight * later.LocalHeight, 0.0f);
+    feature->GetFFT().FillParams(fft);
+    EXPECT_FLOAT_EQ(fft.WindDirX, 1.0f);
+    EXPECT_FLOAT_EQ(fft.WindSpeed, 8.0f);
+}
+
 // The extraction hands the ocean clock's rate to the provider: half-speed water at a time scale
 // of 0.5, still water at a time scale of 0.
 TEST(OceanQueryTests, ExtractionScalesTheWaterVelocityByTheOceanTimeScale)
@@ -2535,6 +2690,9 @@ TEST(OceanQueryTests, ExtractionScalesTheWaterVelocityByTheOceanTimeScale)
         const ECS::EntityHandle ocean = world.CreateEntity();
         world.AddComponentImmediate(ocean, Components::OceanSurface{});
         Components::OceanRenderer renderer{};
+        world.AddComponentImmediate(world.CreateEntity(), EastWind(8.0f));
+        Engine::Renderer::WindFieldPublisher publisher;
+        publisher.Update(world, {}, 0.0);
         renderer.TimeScale = timeScale;
         renderer.CollisionProvider = kAnalyticGerstnerProvider;
         world.AddComponentImmediate(ocean, renderer);
@@ -2947,6 +3105,31 @@ TEST(OceanQueryTests, OceanSettingsAssetRoundTripsAndAssetTypesAreRegistered)
     EXPECT_TRUE(IsTextBasedAssetType(AssetType::OceanPreset));
 }
 
+// A settings save puts a new file in place of the old one and never writes into it, so a save that fails keeps the
+// old settings whole: a hard link to the old file keeps its bytes. The file takes the LF line ends of the text assets.
+TEST(OceanQueryTests, OceanSettingsSaveReplacesTheFileAndDoesNotWriteIntoIt)
+{
+    const std::filesystem::path folder =
+        std::filesystem::temp_directory_path() / ("ocean-settings-replace-" + GUID::Generate().ToString());
+    std::filesystem::create_directories(folder);
+    const std::filesystem::path path = folder / "Sea.oceansettings";
+    std::ofstream(path, std::ios::binary) << "old settings";
+    std::filesystem::create_hard_link(path, folder / "Sea.link");
+
+    ASSERT_TRUE(OceanSettingsAsset{}.SaveJson(path));
+
+    std::string linked;
+    ASSERT_TRUE(ReadFileTextShared(folder / "Sea.link", linked));
+    EXPECT_EQ(linked, "old settings");
+    std::string text;
+    ASSERT_TRUE(ReadFileTextShared(path, text));
+    EXPECT_EQ(text.find('\r'), std::string::npos);
+    OceanSettings asset(GUID::Generate(), path);
+    EXPECT_TRUE(asset.Load());
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+}
+
 TEST(OceanQueryTests, OceanPresetAppliesLiveBaseAndSparseOverrides)
 {
     auto preset = std::make_shared<OceanPresetAsset>();
@@ -2960,15 +3143,6 @@ TEST(OceanQueryTests, OceanPresetAppliesLiveBaseAndSparseOverrides)
     EXPECT_EQ(preset->Apply("Renderer", typeId, &renderer, sizeof(renderer), overrides), 1u);
     EXPECT_EQ(renderer.LodCount, 9u);
     EXPECT_FLOAT_EQ(renderer.GravityMultiplier, 0.75f);
-
-    OceanPresetInstance instance(preset);
-    ASSERT_NE(instance.Resolve("Renderer.LodCount"), nullptr);
-    instance.SetOverride("Renderer.LodCount", uint64{12u});
-    EXPECT_TRUE(instance.IsOverridden("Renderer.LodCount"));
-    ASSERT_NE(std::get_if<uint64>(instance.Resolve("Renderer.LodCount")), nullptr);
-    EXPECT_EQ(*std::get_if<uint64>(instance.Resolve("Renderer.LodCount")), 12u);
-    EXPECT_TRUE(instance.ResetField("Renderer.LodCount"));
-    EXPECT_EQ(*std::get_if<uint64>(instance.Resolve("Renderer.LodCount")), 3u);
 
     const std::filesystem::path path =
         std::filesystem::temp_directory_path() / "GameEngine_OceanPreset_Test.oceanpreset";
@@ -3137,6 +3311,22 @@ TEST(OceanQueryTests, RibbonDepthFeatherAndUnderwaterHierarchy)
     EXPECT_FLOAT_EQ(depth, 2);
 }
 
+TEST(OceanQueryTests, ARefusedWaterTextureKeepsItsFallbackAndTheOtherTexture)
+{
+    const Components::OceanSurface surface{};
+    const auto foam = BuildOceanWaterMaterial(surface, 3u, 0u);
+    EXPECT_EQ(foam.FoamTexture, 3u);
+    EXPECT_EQ(foam.NormalTexture, ~0u);
+
+    const auto normal = BuildOceanWaterMaterial(surface, 0u, 7u);
+    EXPECT_EQ(normal.FoamTexture, ~0u);
+    EXPECT_EQ(normal.NormalTexture, 7u);
+
+    const auto neither = BuildOceanWaterMaterial(surface, 0u, 0u);
+    EXPECT_EQ(neither.FoamTexture, ~0u);
+    EXPECT_EQ(neither.NormalTexture, ~0u);
+}
+
 // A water-body preset overrides surface values for its material only, and its
 // texture references validate: a bad reference keeps the last good one, an empty
 // one clears it.
@@ -3266,80 +3456,226 @@ TEST(OceanQueryTests, SurfaceAndRendererFieldsCarryTheirHeaderTooltips)
 
 namespace
 {
-// CPU mirror of the surface's depth fog over a seabed `path` meters of view ray below the surface,
-// seen from above, at the default exponential falloff (start 0, power 1): the fraction of the
-// seabed's colour left in `channel`, 1 - alpha * WaterShallowFogScale.
-float32 SeabedVisibleFraction(const OceanParamsGPU& params, uint32 channel, float32 path)
+// CPU mirror of the surface's depth fog over `path` meters of view ray below the surface, seen from above, with every
+// falloff (WaterDepthFogShapedDistance, WaterDepthFogAlpha in Water/water_shading.glsl, WaterShallowFogScale in
+// Water/water_optics.glsl): the largest fraction of the seabed's color that a channel keeps.
+float32 SeabedShownFraction(const OceanParamsGPU& params, float32 path)
 {
-    const float32 t = Math::Clamp01(path / params.ShallowClarityDistance);
-    const float32 ramp = t * t * (3.0f - 2.0f * t);
-    const float32 scale = params.ShallowClarityFloor + (1.0f - params.ShallowClarityFloor) * ramp;
-    const float32 alpha = 1.0f - std::exp(-params.DepthFogDensity[channel] * path);
-    return 1.0f - alpha * scale;
+    const float32 start = std::max(params.DepthFogStartDistance, 0.0f);
+    const float32 clear = std::max(path - start, 0.0f);
+    const float32 power = std::max(params.DepthFogFalloffPower, 0.01f);
+    float32 shaped = std::pow(clear, power);
+    if (params.DepthFogFalloffMode >= 0.5f)
+    {
+        const float32 densest = std::max({params.DepthFogDensity[0], params.DepthFogDensity[1],
+                                          params.DepthFogDensity[2], 1.0e-3f});
+        const float32 end = params.DepthFogEndDistance > start ? params.DepthFogEndDistance : start + 8.0f / densest;
+        const float32 range = std::max(end - start, 1.0e-3f);
+        float32 t = Math::Clamp01(clear / range);
+        if (params.DepthFogFalloffMode > 1.5f)
+            t = t * t * (3.0f - 2.0f * t);
+        shaped = std::pow(t, power) * range;
+    }
+    const float32 window = Math::Clamp01(path / params.ShallowClarityDistance);
+    const float32 scale = params.ShallowClarityFloor +
+                          (1.0f - params.ShallowClarityFloor) * window * window * (3.0f - 2.0f * window);
+    float32 shown = 0.0f;
+    for (uint32 channel = 0; channel < 3; ++channel)
+        shown = std::max(shown, 1.0f - (1.0f - std::exp(-params.DepthFogDensity[channel] * shaped)) * scale);
+    return shown;
+}
+
+// A camera at `eyeY` that looks along +Z, pitched down by `pitchDegrees`, with the given vertical field of view and
+// aspect ratio.
+::GameEngine::Rendering::CameraData SeaCamera(float32 eyeY, float32 fovYDegrees, float32 aspect,
+                                              float32 pitchDegrees = 0.0f)
+{
+    ::GameEngine::Rendering::CameraData camera{};
+    camera.proj = Mathematics::MakePerspectiveLH_ZO_ReverseZ(Mathematics::ToRadians(fovYDegrees), aspect, 0.1f,
+                                                             1000.0f);
+    const float32 pitch = Mathematics::ToRadians(pitchDegrees);
+    const Mathematics::Vector3 eye(0.0f, eyeY, 0.0f);
+    camera.view = Mathematics::MakeLookAtLH(eye, eye + Mathematics::Vector3(0.0f, -std::sin(pitch), std::cos(pitch)),
+                                            Mathematics::Vector3(0.0f, 1.0f, 0.0f));
+    Engine::Renderer::SetCameraEye(camera, Mathematics::WorldPosition{0.0, eyeY, 0.0});
+    return camera;
+}
+
+OceanParamsGPU SeaParams()
+{
+    OceanParamsGPU params{};
+    params.SeaLevel = -15.0f;
+    params.DepthFogDensity = {0.42f, 0.1f, 0.1f};
+    params.ShallowClarityDistance = 8.0f;
+    params.ShallowClarityFloor = 0.22f;
+    return params;
 }
 } // namespace
 
-// The CBT terrain classifier refines seabed deeper than OceanSeabedVisibleDepthM 8 times coarser,
-// as hidden ground. With the shallow clarity window authorable, a seabed at that depth must still
-// read as deep water: at most kOceanSeabedVisibleTransmittance of its colour in every channel, on a
-// vertical view ray (the shortest path to it) and on longer ones.
-TEST(OceanQueryTests, SeabedVisibleDepthHonoursTheShallowClarityWindow)
+// The hidden path of each share is the shortest path that lets through at most that share of the seabed's color in
+// every channel: a path 1% shorter lets through more, for each falloff and window. The terrain coarsens the seabed
+// past the faint share's path and draws none past the hidden share's.
+TEST(OceanQueryTests, SeabedHiddenPathIsTheShortestPathThatHidesTheSeabed)
 {
     struct Case
     {
         const char* Name;
-        float32 Density[3];
-        float32 Distance;
-        float32 Floor;
+        ColorLinear Density;
+        float32 Mode, Start, End, Power, Distance, Floor;
     };
     const Case cases[] = {
-        {"tuned density, default window", {1.6f, 0.9f, 0.6f}, 8.0f, 0.22f},
-        {"tuned density, 20 m / 0", {1.6f, 0.9f, 0.6f}, 20.0f, 0.0f},
-        {"tuned density, 50 m / 0", {1.6f, 0.9f, 0.6f}, 50.0f, 0.0f},
-        {"tuned density, 50 m / 0.22", {1.6f, 0.9f, 0.6f}, 50.0f, 0.22f},
-        {"tuned density, 2 m / 0", {1.6f, 0.9f, 0.6f}, 2.0f, 0.0f},
-        {"component density, default window", {0.9f, 0.3f, 0.35f}, 8.0f, 0.22f},
-        {"component density, 50 m / 0", {0.9f, 0.3f, 0.35f}, 50.0f, 0.0f},
+        {"component defaults", {0.9f, 0.3f, 0.35f}, 0.0f, 0.0f, 0.0f, 1.0f, 8.0f, 0.22f},
+        {"clear water", {0.42f, 0.1f, 0.1f}, 0.0f, 0.0f, 0.0f, 1.0f, 8.0f, 0.22f},
+        {"exponential, start and power", {0.42f, 0.1f, 0.1f}, 0.0f, 3.0f, 0.0f, 1.5f, 8.0f, 0.22f},
+        {"linear, end 40 m", {0.9f, 0.3f, 0.35f}, 1.0f, 0.0f, 40.0f, 1.0f, 8.0f, 0.22f},
+        {"smooth, end 80 m", {1.6f, 0.9f, 0.6f}, 2.0f, 0.0f, 80.0f, 1.0f, 8.0f, 0.22f},
+        {"long clarity window", {1.6f, 0.9f, 0.6f}, 0.0f, 0.0f, 0.0f, 1.0f, 50.0f, 0.0f},
+        {"clarity window off", {1.6f, 0.9f, 0.6f}, 0.0f, 0.0f, 0.0f, 1.0f, 50.0f, 1.0f},
     };
     for (const Case& c : cases)
+        for (const float32 share : {kOceanSeabedFaintTransmittance, OceanSeabedHiddenTransmittance(OceanParamsGPU{})})
+        {
+            SCOPED_TRACE(std::string(c.Name) + ", share " + std::to_string(share));
+            OceanParamsGPU params{};
+            params.DepthFogDensity = {c.Density.r, c.Density.g, c.Density.b};
+            params.DepthFogFalloffMode = c.Mode;
+            params.DepthFogStartDistance = c.Start;
+            params.DepthFogEndDistance = c.End;
+            params.DepthFogFalloffPower = c.Power;
+            params.ShallowClarityDistance = c.Distance;
+            params.ShallowClarityFloor = c.Floor;
+            const float32 path = OceanSeabedHiddenPathM(params, share);
+            ASSERT_TRUE(std::isfinite(path));
+            EXPECT_LE(SeabedShownFraction(params, path), share + 1e-6f) << path << " m";
+            EXPECT_GT(SeabedShownFraction(params, path * 0.99f), share) << path << " m";
+        }
+}
+
+// A fog that never gets to the share (a linear falloff that ends first, a channel with no density) gives no path, so
+// the terrain keeps the whole seabed.
+TEST(OceanQueryTests, SeabedHiddenPathIsInfiniteWhereTheFogNeverHidesTheSeabed)
+{
+    OceanParamsGPU params{};
+    params.DepthFogDensity = {0.9f, 0.3f, 0.35f};
+    params.DepthFogFalloffMode = 1.0f;
+    params.DepthFogEndDistance = 10.0f; // 0.3 x 10 m: a fog of at most 95%
+    EXPECT_TRUE(std::isinf(OceanSeabedHiddenPathM(params, OceanSeabedHiddenTransmittance(params))));
+    EXPECT_TRUE(std::isinf(OceanSeabedHiddenPathM(params, kOceanSeabedFaintTransmittance)));
+
+    params.DepthFogFalloffMode = 0.0f;
+    params.DepthFogDensity = {0.9f, 0.0f, 0.35f};
+    EXPECT_TRUE(std::isinf(OceanSeabedHiddenPathM(params, OceanSeabedHiddenTransmittance(params))));
+}
+
+// Past the cut-off share, the brightest bed under the brightest caustics moves the darkest water body's display
+// code by less than one step of the steepest tone curve, and by no less than half of one (no needless cut-off).
+TEST(OceanQueryTests, SeabedHiddenShareKeepsTheBrightestCausticBedUnderOneDisplayCode)
+{
+    for (const float32 strength : {0.0f, 3.2f, 8.0f, -2.0f})
     {
-        SCOPED_TRACE(c.Name);
+        SCOPED_TRACE(strength);
         OceanParamsGPU params{};
-        for (uint32 channel = 0; channel < 3; ++channel)
-            params.DepthFogDensity[channel] = c.Density[channel];
-        params.ShallowClarityDistance = c.Distance;
-        params.ShallowClarityFloor = c.Floor;
-        const float32 depth = OceanSeabedVisibleDepthM(params);
-        ASSERT_LT(depth, kOceanSeabedVisibleDepthMaxM);
-        for (const float32 pathOverDepth : {1.0f, 1.3f, 2.0f, 4.0f})
-            for (uint32 channel = 0; channel < 3; ++channel)
-                EXPECT_LE(SeabedVisibleFraction(params, channel, depth * pathOverDepth),
-                          kOceanSeabedVisibleTransmittance + 1e-5f)
-                    << "depth " << depth << " m, path " << depth * pathOverDepth << " m, channel " << channel;
+        params.CausticsStrength = strength;
+        // OceanCaustics in Ocean/ocean_common.glsl at its brightest (a x b at 1, or at 0 for a negative strength).
+        const float32 caustics = std::max({1.0f, 1.0f + (1.0f - params.CausticsAverage) * strength,
+                                           1.0f - params.CausticsAverage * strength});
+        const float32 codes = OceanSeabedHiddenTransmittance(params) * kOceanSeabedExposedLuminanceBound * caustics *
+                              kOceanSteepestDisplayCodesPerLuminance;
+        EXPECT_LE(codes, 1.0f);
+        EXPECT_GE(codes, 0.5f);
     }
 }
 
-// The window adds no margin when it is off (floor 1) or ends before the density alone has hidden
-// the seabed, so the classifier keeps coarsening exactly as much hidden seabed as before; an
-// authored fog end distance still bounds it.
-TEST(OceanQueryTests, SeabedVisibleDepthGainsNothingFromAWindowThatIsOffOrShort)
+// A floor that moves restarts the terrain update. A measured wave bound that crosses a whole meter every 2 s moves
+// the held floor once over a minute at 100 Hz: it falls at once and rises only one to two holds after the high bound.
+TEST(OceanQueryTests, SeabedFloorFallsAtOnceAndRisesOnlyAfterTheHold)
 {
-    OceanParamsGPU params{};
-    params.DepthFogDensity[0] = 1.6f;
-    params.DepthFogDensity[1] = 0.9f;
-    params.DepthFogDensity[2] = 0.6f;
-    const float32 byDensity = -std::log(kOceanSeabedVisibleTransmittance) / 0.6f;
+    using namespace std::chrono_literals;
+    const OceanRecentMaximum::Clock::time_point t0{};
+    OceanRecentMaximum hold(kOceanSeabedFloorHold);
+    float32 held = OceanSeabedHeldWaveBound(hold, 4.8f, t0);
+    EXPECT_EQ(held, 5.0f);
+    uint32 moves = 0;
+    for (auto t = 10ms; t < 60s; t += 10ms)
+    {
+        const float32 waveBound = (t / 2s) % 2 == 1 ? 5.2f : 4.8f;
+        const float32 next = OceanSeabedHeldWaveBound(hold, waveBound, t0 + t);
+        if (t == 2s)
+            EXPECT_EQ(next, 6.0f) << "the floor falls with the first high bound";
+        moves += next != held ? 1u : 0u;
+        held = next;
+    }
+    EXPECT_EQ(moves, 1u);
+    const auto lastHigh = t0 + 60s - 10ms;
+    EXPECT_EQ(OceanSeabedHeldWaveBound(hold, 4.8f, lastHigh + kOceanSeabedFloorHold - 10ms), 6.0f);
+    EXPECT_EQ(OceanSeabedHeldWaveBound(hold, 4.8f, lastHigh + 2 * kOceanSeabedFloorHold + 10ms), 5.0f);
+}
 
-    params.ShallowClarityDistance = 50.0f;
-    params.ShallowClarityFloor = 1.0f;
-    EXPECT_NEAR(OceanSeabedVisibleDepthM(params), byDensity, 1e-4f);
+// The cover of a camera over the sea by numbers. The floor is the sea level less the wave bound rounded up to whole
+// meters, and the paths are the hidden paths. The refraction read moves up to 0.05 x RefractionStrength in each screen
+// UV axis: 2 NDC units of it turn a ray by up.y x tan(fovY / 2) of drop a meter of eye depth, and right.y = 0.
+TEST(OceanQueryTests, SeabedCoverOfACameraAboveTheWavesHoldsTheHiddenPathsAndTheRefractionReach)
+{
+    OceanParamsGPU params = SeaParams();
+    params.RefractionStrength = 0.8f;
+    constexpr float32 kTanY = 0.57735027f; // 60 degrees vertical
+    constexpr float32 kAspect = 3.0f;
 
-    params.ShallowClarityDistance = 2.0f;
-    params.ShallowClarityFloor = 0.0f;
-    EXPECT_NEAR(OceanSeabedVisibleDepthM(params), byDensity, 1e-4f);
+    const OceanSeabedCover level = OceanSeabedCoverOfCamera(params, 1.4f, 1.4f, 0.1f, SeaCamera(1.9f, 60.0f, kAspect));
+    EXPECT_EQ(level.SurfaceFloorY, -17.0f);
+    EXPECT_FLOAT_EQ(level.HiddenPathM, OceanSeabedHiddenPathM(params, OceanSeabedHiddenTransmittance(params)));
+    EXPECT_FLOAT_EQ(level.FaintPathM, OceanSeabedHiddenPathM(params, kOceanSeabedFaintTransmittance));
+    EXPECT_LT(level.FaintPathM, level.HiddenPathM);
+    EXPECT_NEAR(level.RefractionReach, 2.0f * 0.05f * 0.8f * kTanY, 1e-5f);
 
-    params.DepthFogEndDistance = 30.0f;
-    EXPECT_NEAR(OceanSeabedVisibleDepthM(params), 30.0f, 1e-4f);
+    const OceanSeabedCover pitched =
+        OceanSeabedCoverOfCamera(params, 1.4f, 1.4f, 0.1f, SeaCamera(1.9f, 60.0f, kAspect, 30.0f));
+    EXPECT_NEAR(pitched.RefractionReach, 2.0f * 0.05f * 0.8f * kTanY * 0.8660254f, 1e-5f);
+}
+
+// High waves lower the floor that the rule measures from, so the same seabed lies nearer the surface; a camera whose
+// near plane a crest under it can reach, under the water or in a trough gets no cover; an orthographic camera gets
+// none.
+TEST(OceanQueryTests, SeabedCoverFollowsTheWavesAndTheSideOfTheSurfaceTheCameraIsOn)
+{
+    const OceanParamsGPU params = SeaParams();
+    const OceanSeabedCover calm = OceanSeabedCoverOfCamera(params, 0.25f, 0.25f, 0.1f, SeaCamera(30.0f, 60.0f, 1.0f));
+    const OceanSeabedCover high = OceanSeabedCoverOfCamera(params, 9.5f, 9.5f, 0.1f, SeaCamera(30.0f, 60.0f, 1.0f));
+    EXPECT_EQ(calm.SurfaceFloorY, -16.0f);
+    EXPECT_EQ(high.SurfaceFloorY, -25.0f);
+    EXPECT_EQ(high.HiddenPathM, calm.HiddenPathM);
+
+    // The lowest eye that keeps the cover: the crest under the eye and the surface cull clearance. A calm sea under
+    // the eye lets a lower eye keep it under the same wave bound.
+    for (const float32 eyeCrest : {9.5f, 0.5f})
+    {
+        SCOPED_TRACE(eyeCrest);
+        const float32 lowestEye = params.SeaLevel + eyeCrest + OceanRenderFeature::kSurfaceCullClearance;
+        const OceanSeabedCover lowest = OceanSeabedCoverOfCamera(params, 9.5f, eyeCrest, 0.0f,
+                                                                 SeaCamera(lowestEye, 60.0f, 1.0f));
+        EXPECT_GT(lowest.HiddenPathM, 0.0f);
+        EXPECT_EQ(lowest.SurfaceFloorY, -25.0f);
+        for (const float32 eyeY : {lowestEye - 0.5f, params.SeaLevel, params.SeaLevel - 5.0f})
+        {
+            SCOPED_TRACE(eyeY);
+            const OceanSeabedCover none =
+                OceanSeabedCoverOfCamera(params, 9.5f, eyeCrest, 0.0f, SeaCamera(eyeY, 60.0f, 1.0f));
+            EXPECT_EQ(none.HiddenPathM, 0.0f);
+            EXPECT_EQ(none.FaintPathM, 0.0f);
+        }
+    }
+
+    // The lowest ray starts at the near plane's lower corners: 10 m ahead of a level eye they lie 10 x tan 30 deg
+    // = 5.8 m under it, so that eye needs as much more height over the crest.
+    const float32 eyeY = params.SeaLevel + 0.5f + OceanRenderFeature::kSurfaceCullClearance + 1.0f;
+    EXPECT_GT(OceanSeabedCoverOfCamera(params, 9.5f, 0.5f, 0.1f, SeaCamera(eyeY, 60.0f, 1.0f)).HiddenPathM, 0.0f);
+    EXPECT_EQ(OceanSeabedCoverOfCamera(params, 9.5f, 0.5f, 10.0f, SeaCamera(eyeY, 60.0f, 1.0f)).HiddenPathM, 0.0f);
+    EXPECT_GT(OceanSeabedCoverOfCamera(params, 9.5f, 0.5f, 10.0f, SeaCamera(eyeY + 5.0f, 60.0f, 1.0f)).HiddenPathM,
+              0.0f);
+
+    ::GameEngine::Rendering::CameraData orthographic = SeaCamera(30.0f, 60.0f, 1.0f);
+    orthographic.proj = Mathematics::MakeOrthographicLH_ZO_ReverseZ(-50.0f, 50.0f, -50.0f, 50.0f, 0.1f, 1000.0f);
+    EXPECT_EQ(OceanSeabedCoverOfCamera(params, 0.25f, 0.25f, 0.1f, orthographic).HiddenPathM, 0.0f);
 }
 
 // A non-finite authored value (a scene or preset edited by hand) would reach the shader's
@@ -3439,6 +3775,80 @@ TEST(OceanQueryTests, ExtractionTakesTheSunDirectionFromTheThirdBasisColumnOfThe
     EXPECT_NEAR(sunDirection.z, towardSun.z, kDirectionTolerance);
 }
 
+namespace
+{
+// A directional light that shines straight down (`turn` 0) or `turn` degrees off it.
+void AddDirectionalLight(ECS::World& world, const ColorLinear& color, float32 intensity, float32 turn, bool castsLight)
+{
+    const ECS::EntityHandle entity = world.CreateEntity();
+    Components::Light light{};
+    light.Type = Components::LightType::Directional;
+    light.Color[0] = color.r;
+    light.Color[1] = color.g;
+    light.Color[2] = color.b;
+    light.Intensity = intensity;
+    light.CastsLight = castsLight;
+    world.AddComponentImmediate(entity, light);
+    const Mathematics::Quaternion rotation = Mathematics::Quaternion::FromAxisAngle(
+        Mathematics::Vector3(1.0f, 0.0f, 0.0f), Mathematics::ToRadians(90.0f + turn));
+    Components::WorldTransform pose{};
+    pose.Basis = Components::Transform::FromTRS(Mathematics::WorldPosition{}, rotation, Mathematics::Vector3(1.0f, 1.0f, 1.0f)).Basis;
+    world.AddComponentImmediate(entity, pose);
+}
+} // namespace
+
+// The sea's sun is a light of the scene: a scene with no directional light, or with one that casts no light, has none.
+TEST(OceanQueryTests, ASeaWithNoLightThatCastsHasNoSunColor)
+{
+    for (const bool dark : {false, true})
+    {
+        SCOPED_TRACE(dark ? "a light that casts none" : "no light");
+        ECS::World world;
+        world.AddComponentImmediate(world.CreateEntity(), Components::OceanSurface{});
+        if (dark)
+            AddDirectionalLight(world, {1.0f, 1.0f, 1.0f, 1.0f}, 50.0f, 0.0f, false);
+        Engine::Renderer::RenderServices rs;
+        OceanExtractionSystem system(&rs);
+        system.Update(world, 1.0f / 60.0f);
+        const auto* feature = rs.GetFeature<OceanRenderFeature>();
+        ASSERT_NE(feature, nullptr);
+        ASSERT_TRUE(feature->HasOcean());
+        const ColorLinear& sun = feature->GetParams().SunColor;
+        EXPECT_EQ(sun.r, 0.0f);
+        EXPECT_EQ(sun.g, 0.0f);
+        EXPECT_EQ(sun.b, 0.0f);
+    }
+}
+
+// The sea takes its sun from the directional light that delivers the most, the one that the shadows belong to, in
+// whatever order the lights stand in the world. The color decides with the intensity: a black light delivers nothing.
+TEST(OceanQueryTests, TheStrongestDirectionalLightIsTheSeasSun)
+{
+    for (const bool strongFirst : {false, true})
+    {
+        SCOPED_TRACE(strongFirst ? "the strong light first" : "the strong light last");
+        ECS::World world;
+        world.AddComponentImmediate(world.CreateEntity(), Components::OceanSurface{});
+        if (strongFirst)
+            AddDirectionalLight(world, {1.0f, 0.5f, 0.25f, 1.0f}, 50.0f, 30.0f, true);
+        AddDirectionalLight(world, {1.0f, 1.0f, 1.0f, 1.0f}, 0.01f, 0.0f, true);
+        AddDirectionalLight(world, {0.0f, 0.0f, 0.0f, 1.0f}, 90.0f, -30.0f, true);
+        if (!strongFirst)
+            AddDirectionalLight(world, {1.0f, 0.5f, 0.25f, 1.0f}, 50.0f, 30.0f, true);
+        Engine::Renderer::RenderServices rs;
+        OceanExtractionSystem system(&rs);
+        system.Update(world, 1.0f / 60.0f);
+        const auto* feature = rs.GetFeature<OceanRenderFeature>();
+        ASSERT_NE(feature, nullptr);
+        ASSERT_TRUE(feature->HasOcean());
+        const auto& params = feature->GetParams();
+        EXPECT_NEAR(params.SunColor.r, 50.0f, 1.0e-3f);
+        EXPECT_NEAR(params.SunColor.g, 25.0f, 1.0e-3f);
+        EXPECT_NEAR(params.SunColor.b, 12.5f, 1.0e-3f);
+        EXPECT_NEAR(params.SunDirection.y, std::cos(Mathematics::ToRadians(30.0f)), 1.0e-5f);
+    }
+}
+
 // An interaction body that moves puts one impulse on its path for each path step: at the step's part of the travel
 // from the position of the frame before, moved ahead by the velocity times VelocityLead.
 TEST(OceanQueryTests, InteractionImpulsesLieOnThePathOfTheBodyAheadByTheVelocityLead)
@@ -3473,6 +3883,214 @@ TEST(OceanQueryTests, InteractionImpulsesLieOnThePathOfTheBodyAheadByTheVelocity
     EXPECT_NEAR(impulses[0].CenterRadiusAmp[1], -1.375f, kPositionTolerance) << "half of the travel: z -2.875";
     EXPECT_NEAR(impulses[1].CenterRadiusAmp[0], 5.5f, kPositionTolerance) << "all of the travel: x 2.5";
     EXPECT_NEAR(impulses[1].CenterRadiusAmp[1], -1.25f, kPositionTolerance) << "all of the travel: z -2.75";
+}
+
+namespace
+{
+// Moves an interaction body along X at a constant speed for a number of seconds and returns the sum of its impulses.
+float32 SumOfPushesOverAPath(float32 framesPerSecond, float32 speed, float32 seconds, float32 radius, float32 strength)
+{
+    ECS::World world;
+    world.AddComponentImmediate(world.CreateEntity(), Components::OceanSurface{});
+    const ECS::EntityHandle body = world.CreateEntity();
+    Components::OceanWaterInteraction interaction{};
+    interaction.Radius = radius;
+    interaction.Strength = strength;
+    interaction.NestedSphereCount = 1u;
+    interaction.LargeWaveBoost = 0.0f;
+    interaction.FlowRelativeVelocity = false;
+    interaction.WaveMotionCompensation = 0.0f;
+    world.AddComponentImmediate(body, interaction);
+    world.AddComponentImmediate(body, Components::WorldTransform{});
+
+    Engine::Renderer::RenderServices renderServices;
+    OceanExtractionSystem system(&renderServices);
+    system.Update(world, 1.0f / framesPerSecond);
+    float32 sum = 0.0f;
+    const int frames = static_cast<int>(std::lround(seconds * framesPerSecond));
+    for (int frame = 1; frame <= frames; ++frame)
+    {
+        world.GetComponentForWrite<Components::WorldTransform>(body)->Position.X =
+            static_cast<float64>(speed) * frame / framesPerSecond;
+        system.Update(world, 1.0f / framesPerSecond);
+        for (const OceanWaveImpulseGPU& impulse : OceanExtractionSystemTestAccess::Inputs(system).DynamicWaveImpulses)
+            sum += impulse.CenterRadiusAmp[3];
+    }
+    return sum;
+}
+} // namespace
+
+// A body pushes the water by its speed times Strength in one pass over its footprint, so a path of three footprints
+// holds three such pushes at each frame rate.
+TEST(OceanQueryTests, TheInteractionPushOverAPathDoesNotDependOnTheFrameRate)
+{
+    constexpr float32 kSpeed = 3.0f;
+    constexpr float32 kSeconds = 4.0f;
+    constexpr float32 kRadius = 2.0f;
+    constexpr float32 kStrength = 0.2f;
+    constexpr float32 kPasses = kSpeed * kSeconds / (2.0f * kRadius);
+    for (const float32 framesPerSecond : {30.0f, 60.0f, 240.0f})
+        EXPECT_NEAR(SumOfPushesOverAPath(framesPerSecond, kSpeed, kSeconds, kRadius, kStrength),
+                    -kSpeed * kStrength * kPasses, 0.02f)
+            << framesPerSecond << " frames per second";
+}
+
+// A body that crosses several footprints in one frame gives the push of one pass, for the frame has one impulse center.
+TEST(OceanQueryTests, AnInteractionFrameGivesAtMostThePushOfOnePass)
+{
+    EXPECT_NEAR(SumOfPushesOverAPath(1.0f, 12.0f, 1.0f, 2.0f, 0.1f), -1.2f, 1e-4f) << "three footprints in one frame";
+}
+
+// The part of a pass that a large, slow body crosses in one short frame is a small push, and it counts.
+TEST(OceanQueryTests, ALargeSlowBodyPushesTheWaterAtAHighFrameRate)
+{
+    constexpr float32 kExpected = -0.6f * 0.15f * (0.6f * 4.0f / 40.0f);
+    for (const float32 framesPerSecond : {30.0f, 240.0f})
+        EXPECT_NEAR(SumOfPushesOverAPath(framesPerSecond, 0.6f, 4.0f, 20.0f, 0.15f), kExpected, 1e-4f)
+            << framesPerSecond << " frames per second";
+}
+
+namespace
+{
+OceanWaveImpulseGPU ImpulseOf(float32 amplitude, float32 x = 0.0f)
+{
+    OceanWaveImpulseGPU impulse{};
+    impulse.CenterRadiusAmp[0] = x;
+    impulse.CenterRadiusAmp[2] = 1.0f;
+    impulse.CenterRadiusAmp[3] = amplitude;
+    return impulse;
+}
+
+// Gives the simulation a frame with `others`, then `pushes` of bodies.
+void GiveFrame(OceanDynWaves& waves, const std::vector<float32>& others, const std::vector<float32>& pushes,
+               float32 deltaTime)
+{
+    std::vector<OceanWaveImpulseGPU> impulses;
+    for (const float32 amplitude : others)
+        impulses.push_back(ImpulseOf(amplitude));
+    for (const float32 amplitude : pushes)
+        impulses.push_back(ImpulseOf(amplitude));
+    waves.SetFrameInputs(impulses.data(), static_cast<uint32>(impulses.size()), 4.0f, 0.2f, deltaTime,
+                         static_cast<uint32>(pushes.size()));
+}
+
+// The amplitudes that the first step of the frame reads, in their order.
+std::vector<float32> AmplitudesOfTheStep(const OceanDynWaves& waves)
+{
+    OceanDynWavesParamsGPU params{};
+    waves.FillParams(params, 0u, 0u);
+    std::vector<float32> amplitudes;
+    for (uint32 i = 0u; i < params.ImpulseCount; ++i)
+        amplitudes.push_back(params.Impulses[i].CenterRadiusAmp[3]);
+    return amplitudes;
+}
+
+void SetFixedStep(OceanDynWaves& waves, float32 frequency)
+{
+    waves.ConfigureSimulation(frequency, 3u, 0.1f, 0.6f, 9.81f, 0.75f, 0.4f, 2.0f, 0u, 3u);
+}
+} // namespace
+
+// Frames that are too short for a fixed step hand the pushes of bodies to the step that comes, in their order. The
+// frame after a step starts a new list, also when nothing ran that step.
+TEST(OceanQueryTests, ThePushesOfBodiesWaitForTheNextFixedStep)
+{
+    OceanDynWaves waves;
+    SetFixedStep(waves, 20.0f);
+    GiveFrame(waves, {}, {0.25f}, 0.01f);
+    ASSERT_EQ(waves.GetPendingSubstepCount(), 0u);
+    GiveFrame(waves, {}, {0.5f}, 0.04f);
+    ASSERT_EQ(waves.GetPendingSubstepCount(), 1u);
+    EXPECT_EQ(AmplitudesOfTheStep(waves), (std::vector<float32>{0.25f, 0.5f}));
+
+    waves.FinishSubsteps();
+    GiveFrame(waves, {}, {0.75f}, 0.05f);
+    ASSERT_EQ(waves.GetPendingSubstepCount(), 1u);
+    EXPECT_EQ(AmplitudesOfTheStep(waves), (std::vector<float32>{0.75f}));
+    GiveFrame(waves, {}, {1.0f}, 0.05f);
+    EXPECT_EQ(AmplitudesOfTheStep(waves), (std::vector<float32>{1.0f})) << "the step before was due and did not run";
+}
+
+// An impulse that comes in every frame pushes once in each fixed step, at each frame rate.
+TEST(OceanQueryTests, AnImpulseOfEveryFramePushesOnceInEachFixedStep)
+{
+    for (const int framesPerSecond : {60, 120, 240})
+    {
+        OceanDynWaves waves;
+        SetFixedStep(waves, 60.0f);
+        uint32 steps = 0u;
+        float32 sum = 0.0f;
+        for (int frame = 0; frame < framesPerSecond; ++frame)
+        {
+            GiveFrame(waves, {-0.5f}, {}, 1.0f / static_cast<float32>(framesPerSecond));
+            if (waves.GetPendingSubstepCount() == 0u)
+                continue;
+            steps += waves.GetPendingSubstepCount();
+            for (const float32 amplitude : AmplitudesOfTheStep(waves))
+                sum += amplitude;
+            waves.FinishSubsteps();
+        }
+        EXPECT_NEAR(static_cast<float32>(steps), 60.0f, 1.0f) << framesPerSecond << " frames per second";
+        EXPECT_FLOAT_EQ(sum, -0.5f * static_cast<float32>(steps)) << framesPerSecond << " frames per second";
+    }
+}
+
+// A splash of one frame stays in the list while the frames after it bring only pushes of bodies, also when those fill
+// the list: then the oldest pushes go.
+TEST(OceanQueryTests, ASplashOfOneFrameReachesTheFixedStepAfterFramesOfPushes)
+{
+    OceanDynWaves waves;
+    SetFixedStep(waves, 20.0f);
+    GiveFrame(waves, {-2.0f}, {1.0f}, 0.01f);
+    GiveFrame(waves, {}, {2.0f, 3.0f}, 0.01f);
+    EXPECT_EQ(AmplitudesOfTheStep(waves), (std::vector<float32>{-2.0f, 1.0f, 2.0f, 3.0f}));
+    GiveFrame(waves, {-4.0f, -5.0f}, {4.0f}, 0.01f);
+    EXPECT_EQ(AmplitudesOfTheStep(waves), (std::vector<float32>{-4.0f, -5.0f, 1.0f, 2.0f, 3.0f, 4.0f}))
+        << "newer splashes replace the older one and move the pushes";
+
+    std::vector<float32> pushes;
+    for (int i = 5; i < 16; ++i)
+        pushes.push_back(static_cast<float32>(i));
+    GiveFrame(waves, {}, pushes, 0.01f);
+    std::vector<float32> expected{-4.0f, -5.0f};
+    for (int i = 2; i < 16; ++i)
+        expected.push_back(static_cast<float32>(i));
+    ASSERT_EQ(expected.size(), kMaxOceanWaveImpulses);
+    EXPECT_EQ(AmplitudesOfTheStep(waves), expected) << "of 17 impulses the oldest push goes";
+
+    pushes.assign(kMaxOceanWaveImpulses, 7.0f);
+    pushes.front() = pushes[1] = 6.0f;
+    GiveFrame(waves, {}, pushes, 0.02f);
+    ASSERT_EQ(waves.GetPendingSubstepCount(), 1u);
+    expected.assign(kMaxOceanWaveImpulses, 7.0f);
+    expected[0] = -4.0f;
+    expected[1] = -5.0f;
+    EXPECT_EQ(AmplitudesOfTheStep(waves), expected) << "a frame that fills the list alone";
+}
+
+// The centers of waiting impulses go with the anchor when the camera enters the next sector before the step.
+TEST(OceanQueryTests, WaitingImpulsesKeepTheirPlaceInTheWorldWhenTheAnchorMoves)
+{
+    OceanDynWaves waves;
+    SetFixedStep(waves, 20.0f);
+    const OceanAnchor before{293, 0};
+    const OceanAnchor after{294, -1};
+    const OceanWaveImpulseGPU first = ImpulseOf(0.25f, 511.5f);
+    const OceanWaveImpulseGPU second = ImpulseOf(0.5f, -500.0f);
+    waves.SetFrameInputs(&first, 1u, 4.0f, 0.2f, 0.01f, 1u, before);
+    waves.SetFrameInputs(&second, 1u, 4.0f, 0.2f, 0.01f, 1u, after);
+    OceanDynWavesParamsGPU params{};
+    waves.FillParams(params, 0u, 0u);
+    ASSERT_EQ(params.ImpulseCount, 2u);
+    const Mathematics::Vector3 moved = OceanPointInAnchor(Mathematics::Vector3(511.5f, 0.0f, 0.0f), before, after);
+    EXPECT_EQ(params.Impulses[0].CenterRadiusAmp[0], moved.x);
+    EXPECT_EQ(params.Impulses[0].CenterRadiusAmp[1], moved.z);
+    EXPECT_EQ(params.Impulses[1].CenterRadiusAmp[0], -500.0f);
+
+    waves.SetFrameInputs(nullptr, 0u, 4.0f, 0.2f, 0.03f, 0u, before);
+    waves.FillParams(params, 0u, 0u);
+    ASSERT_EQ(params.ImpulseCount, 2u);
+    EXPECT_EQ(params.Impulses[0].CenterRadiusAmp[0], 511.5f) << "a frame with no impulse moves them too";
 }
 
 // A seabed record holds the X and Z of its entity origin and the half extents of its footprint.
@@ -3554,6 +4172,35 @@ TEST(OceanQueryTests, InteractionImpulsesFollowThePositionDeltaToThePreviousFram
     EXPECT_EQ(MoveBodyAndCountImpulses(world, system, body, *feature, 0.25f), 0u);
     EXPECT_EQ(MoveBodyAndCountImpulses(world, system, body, *feature, 100.0f), 0u);
     EXPECT_GT(MoveBodyAndCountImpulses(world, system, body, *feature, 100.25f), 0u);
+}
+
+// The end of Play restores the world: a body jumps back to its place under the same handle, and that jump is no wake.
+TEST(OceanQueryTests, AWorldRestoreThatPutsABodyBackMakesNoWake)
+{
+    for (const bool headless : {false, true})
+    {
+        SCOPED_TRACE(headless ? "a headless world" : "a world that is drawn");
+        ECS::World world;
+        world.SetHeadless(headless);
+        world.AddComponentImmediate(world.CreateEntity(), Components::OceanSurface{});
+        const ECS::EntityHandle body = world.CreateEntity();
+        world.AddComponentImmediate(body, Components::OceanWaterInteraction{});
+        world.AddComponentImmediate(body, Components::WorldTransform{});
+        const std::vector<uint8_t> atTheStartOfPlay = world.SerializeWorld();
+
+        Engine::Renderer::RenderServices rs;
+        OceanRenderFeature headlessFeature;
+        OceanExtractionSystem system(headless ? nullptr : &rs, headless ? &headlessFeature : nullptr);
+        system.Update(world, 1.0f / 60.0f);
+        const OceanRenderFeature* feature = headless ? &headlessFeature : rs.GetFeature<OceanRenderFeature>();
+        ASSERT_NE(feature, nullptr);
+        ASSERT_GT(MoveBodyAndCountImpulses(world, system, body, *feature, 0.25f), 0u);
+
+        world.DeserializeWorld(atTheStartOfPlay);
+        ASSERT_TRUE(world.IsValid(body));
+        EXPECT_EQ(MoveBodyAndCountImpulses(world, system, body, *feature, 0.0f), 0u);
+        EXPECT_GT(MoveBodyAndCountImpulses(world, system, body, *feature, 0.25f), 0u) << "the next run makes no wake";
+    }
 }
 
 namespace
@@ -3642,18 +4289,19 @@ struct ExtractedWaterBody
     Engine::Renderer::RenderServices Services;
     OceanExtractionSystem System{&Services};
     OceanRenderFeature* Feature = nullptr;
+    ECS::EntityHandle Body{};
 
     ExtractedWaterBody(WaterBodyShape shape, bool drawn)
     {
         World.AddComponentImmediate(World.CreateEntity(), Components::OceanSurface{});
-        const ECS::EntityHandle entity = World.CreateEntity();
+        Body = World.CreateEntity();
         if (shape == WaterBodyShape::Box)
         {
             Components::OceanWaterBody body{};
             body.ExtentX = 5.0f;
             body.ExtentZ = 5.0f;
             body.Drawn = drawn;
-            World.AddComponentImmediate(entity, body);
+            World.AddComponentImmediate(Body, body);
         }
         else
         {
@@ -3666,14 +4314,44 @@ struct ExtractedWaterBody
                 body.PointZ[i] = corners[i].y;
             }
             body.Drawn = drawn;
-            World.AddComponentImmediate(entity, body);
+            World.AddComponentImmediate(Body, body);
         }
-        World.AddComponentImmediate(entity, Components::WorldTransform{});
-        World.GetComponentForWrite<Components::WorldTransform>(entity)->Position.Z = 50.0;
+        World.AddComponentImmediate(Body, Components::WorldTransform{});
+        World.GetComponentForWrite<Components::WorldTransform>(Body)->Position.Z = 50.0;
         Feature = &Services.EnsureFeature<OceanRenderFeature>();
         System.Update(World, 1.0f / 60.0f);
     }
 };
+
+TEST(OceanQueryTests, WarmMovingWaterBodiesUpdateTheirVolumesWithoutHeapRequests)
+{
+    for (WaterBodyShape shape : {WaterBodyShape::Box, WaterBodyShape::Polygon})
+    {
+        ExtractedWaterBody water(shape, true);
+        if (shape == WaterBodyShape::Box)
+            water.World.GetComponentForWrite<Components::OceanWaterBody>(water.Body)->WaveOverride = true;
+        else
+            water.World.GetComponentForWrite<Components::OceanPolygonWaterBody>(water.Body)->WaveOverride = true;
+        const std::vector<ECS::EntityHandle> bodies = {water.Body};
+        float depth = 0.0f;
+        EXPECT_FALSE(water.Feature->TestUnderwaterVolume(7.0f, -1.0f, 50.0f, depth));
+        for (int update = 0; update < 4; ++update)
+            MoveBodiesAndCountUpdateRequests(water.World, water.System, bodies);
+        uint64_t requests = 0;
+        for (int update = 0; update < 8; ++update)
+            requests += MoveBodiesAndCountUpdateRequests(water.World, water.System, bodies);
+
+        // After 12 moves the center is at X = 3 m. The old left edge has moved too.
+        EXPECT_TRUE(water.Feature->TestUnderwaterVolume(7.0f, -1.0f, 50.0f, depth));
+        EXPECT_FALSE(water.Feature->TestUnderwaterVolume(-4.0f, -1.0f, 50.0f, depth));
+        RecordProperty(shape == WaterBodyShape::Box ? "BoxHeapRequests" : "PolygonHeapRequests",
+                       static_cast<int>(requests));
+        if (Memory::Testing::kEngineAllocationsCounted)
+            EXPECT_EQ(requests, 0u);
+    }
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+}
 
 // A hidden water body is in no view, under no camera and restores no water in the clip, and its
 // surface queries and its confinement of the ocean answer as those of a drawn body.
@@ -3815,9 +4493,9 @@ TEST(OceanQueryTests, AnAbsentOceanRendererDrawsTheSeaWithTheDefaults)
     EXPECT_TRUE(feature->HasOcean());
 }
 
-// With two renderers the first switched-on one configures the sea; a switched-off one is skipped.
-// The switched-on renderer's entity also has a WorldTransform, so the query visits it second.
-TEST(OceanQueryTests, TheFirstSwitchedOnOceanRendererConfiguresTheSea)
+// With two renderers a switched-off one is skipped, and the switched-on one configures the sea.
+// The switched-off renderer has the lower handle, so only the switched-on renderer qualifies.
+TEST(OceanQueryTests, ASwitchedOffRendererWithTheLowerHandleDoesNotConfigureTheSea)
 {
     ECS::World world;
     world.AddComponentImmediate(world.CreateEntity(), Components::OceanSurface{});
@@ -3840,6 +4518,159 @@ TEST(OceanQueryTests, TheFirstSwitchedOnOceanRendererConfiguresTheSea)
     ASSERT_NE(feature, nullptr);
     EXPECT_TRUE(feature->HasOcean());
     EXPECT_EQ(feature->GetInputStats().SavedDepthCacheBudget, 5u);
+}
+
+// Of two seas, each with its surface, waves and renderer on one entity, the first one in the Hierarchy gives all three,
+// whichever comes first in the storage.
+TEST(OceanQueryTests, TheSeaTakesTheFirstSurfaceWavesAndRendererInTheHierarchy)
+{
+    constexpr float kFirstWaves = 0.25f;
+    constexpr float kSecondWaves = 0.75f;
+    constexpr uint32 kFirstDepthBudget = 3u;
+    constexpr uint32 kSecondDepthBudget = 7u;
+    const auto addSea =
+        [](ECS::World& world, bool named, std::int32_t place, float seaLevel, uint32 depthBudget, float waves)
+    {
+        const ECS::EntityHandle entity = world.CreateEntity();
+        if (named)
+            world.AddComponentImmediate(entity, Components::MakeName("Listed first"));
+        world.AddComponentImmediate(entity, Components::HierarchyOrder{place});
+        Components::OceanSurface surface{};
+        surface.SeaLevel = seaLevel;
+        world.AddComponentImmediate(entity, surface);
+        Components::OceanRenderer renderer{};
+        renderer.MaxActiveDepthCaches = depthBudget;
+        world.AddComponentImmediate(entity, renderer);
+        Components::OceanWaveSpectrum spectrum{};
+        spectrum.Multiplier = waves;
+        world.AddComponentImmediate(entity, spectrum);
+    };
+
+    for (const bool secondIsStoredFirst : {false, true})
+    {
+        SCOPED_TRACE(secondIsStoredFirst);
+        ECS::World world;
+        if (secondIsStoredFirst)
+            addSea(world, false, 10, 9.0f, kSecondDepthBudget, kSecondWaves);
+        addSea(world, true, 0, 4.0f, kFirstDepthBudget, kFirstWaves);
+        if (!secondIsStoredFirst)
+            addSea(world, false, 10, 9.0f, kSecondDepthBudget, kSecondWaves);
+
+        Engine::Renderer::RenderServices renderServices;
+        OceanExtractionSystem system(&renderServices);
+        system.Update(world, kFrameSeconds);
+        OceanRenderFeature* feature = renderServices.GetFeature<OceanRenderFeature>();
+        ASSERT_NE(feature, nullptr);
+        ASSERT_TRUE(feature->HasOcean());
+        EXPECT_FLOAT_EQ(feature->GetParams().SeaLevel, 4.0f);
+        EXPECT_EQ(feature->GetInputStats().SavedDepthCacheBudget, kFirstDepthBudget);
+        OceanFFTParamsGPU waves{};
+        feature->GetFFT().FillParams(waves);
+        EXPECT_FLOAT_EQ(waves.Multiplier, kFirstWaves);
+    }
+}
+
+// Of two switched-on renderers with no place in the Hierarchy, the lower entity handle configures the sea across
+// component toggles, entity toggles, remove/add cycles and reverse archetype insertion order.
+TEST(OceanQueryTests, LowestHandleSwitchedOnOceanRendererWinsAcrossToggles)
+{
+    constexpr uint32 kHighQualityTier = 2u;
+    constexpr uint32 kMediumQualityTier = 1u;
+    constexpr uint32 kLowerDepthBudget = 3u;
+    constexpr uint32 kHigherDepthBudget = 7u;
+    constexpr uint32 kLowerLodCount = 3u;
+    constexpr uint32 kHigherLodCount = 2u;
+
+    Components::OceanRenderer lowerRenderer{};
+    lowerRenderer.QualityOverride = kHighQualityTier;
+    lowerRenderer.MaxActiveDepthCaches = kLowerDepthBudget;
+    lowerRenderer.LodCount = kLowerLodCount;
+
+    Components::OceanRenderer higherRenderer{};
+    higherRenderer.QualityOverride = kMediumQualityTier;
+    higherRenderer.MaxActiveDepthCaches = kHigherDepthBudget;
+    higherRenderer.LodCount = kHigherLodCount;
+
+    const ECS::ComponentTypeId rendererType = ECS::GetComponentTypeId<Components::OceanRenderer>();
+
+    {
+        ECS::World world;
+        world.AddComponentImmediate(world.CreateEntity(), Components::OceanSurface{});
+        const ECS::EntityHandle lowerEntity = world.CreateEntity();
+        const ECS::EntityHandle higherEntity = world.CreateEntity();
+        ASSERT_LT(lowerEntity, higherEntity);
+        world.AddComponentImmediate(lowerEntity, lowerRenderer);
+        world.AddComponentImmediate(higherEntity, higherRenderer);
+
+        Engine::Renderer::RenderServices renderServices;
+        OceanExtractionSystem system(&renderServices);
+        system.Update(world, kFrameSeconds);
+        const OceanRenderFeature* feature = renderServices.GetFeature<OceanRenderFeature>();
+        ASSERT_NE(feature, nullptr);
+        ASSERT_TRUE(feature->HasOcean());
+        EXPECT_EQ(feature->GetInputStats().SavedDepthCacheBudget, kLowerDepthBudget);
+        EXPECT_EQ(feature->GetLodCountLimit(), kLowerLodCount);
+        EXPECT_TRUE(feature->IsFlowEnabled());
+        EXPECT_TRUE(feature->IsDynWavesEnabled());
+
+        // Switching the lower-handle renderer off hands configuration to the remaining renderer.
+        ASSERT_TRUE(world.SetComponentEnabledImmediate(lowerEntity, rendererType, false));
+        system.Update(world, kFrameSeconds);
+        EXPECT_EQ(feature->GetInputStats().SavedDepthCacheBudget, kHigherDepthBudget);
+        EXPECT_EQ(feature->GetLodCountLimit(), kHigherLodCount);
+        EXPECT_FALSE(feature->IsFlowEnabled());
+        EXPECT_FALSE(feature->IsDynWavesEnabled());
+
+        // Switching the lower-handle renderer back on moves it after the other row in storage;
+        // the lower handle still configures the sea.
+        ASSERT_TRUE(world.SetComponentEnabledImmediate(lowerEntity, rendererType, true));
+        system.Update(world, kFrameSeconds);
+        EXPECT_EQ(feature->GetInputStats().SavedDepthCacheBudget, kLowerDepthBudget);
+        EXPECT_EQ(feature->GetLodCountLimit(), kLowerLodCount);
+        EXPECT_TRUE(feature->IsFlowEnabled());
+        EXPECT_TRUE(feature->IsDynWavesEnabled());
+
+        // Deactivating and reactivating the lower-handle entity preserves the same choice.
+        ASSERT_TRUE(world.SetEntityEnabledImmediate(lowerEntity, false));
+        system.Update(world, kFrameSeconds);
+        EXPECT_EQ(feature->GetInputStats().SavedDepthCacheBudget, kHigherDepthBudget);
+        EXPECT_EQ(feature->GetLodCountLimit(), kHigherLodCount);
+        ASSERT_TRUE(world.SetEntityEnabledImmediate(lowerEntity, true));
+        system.Update(world, kFrameSeconds);
+        EXPECT_EQ(feature->GetInputStats().SavedDepthCacheBudget, kLowerDepthBudget);
+        EXPECT_EQ(feature->GetLodCountLimit(), kLowerLodCount);
+
+        // Removing and re-adding OceanRenderer on the lower-handle entity preserves the same choice.
+        world.RemoveComponentImmediate<Components::OceanRenderer>(lowerEntity);
+        system.Update(world, kFrameSeconds);
+        EXPECT_EQ(feature->GetInputStats().SavedDepthCacheBudget, kHigherDepthBudget);
+        EXPECT_EQ(feature->GetLodCountLimit(), kHigherLodCount);
+        world.AddComponentImmediate(lowerEntity, lowerRenderer);
+        system.Update(world, kFrameSeconds);
+        EXPECT_EQ(feature->GetInputStats().SavedDepthCacheBudget, kLowerDepthBudget);
+        EXPECT_EQ(feature->GetLodCountLimit(), kLowerLodCount);
+    }
+
+    {
+        // Adding OceanRenderer to the higher handle first places it ahead in archetype storage;
+        // the lower handle still wins.
+        ECS::World world;
+        world.AddComponentImmediate(world.CreateEntity(), Components::OceanSurface{});
+        const ECS::EntityHandle lowerEntity = world.CreateEntity();
+        const ECS::EntityHandle higherEntity = world.CreateEntity();
+        ASSERT_LT(lowerEntity, higherEntity);
+        world.AddComponentImmediate(higherEntity, higherRenderer);
+        world.AddComponentImmediate(lowerEntity, lowerRenderer);
+
+        Engine::Renderer::RenderServices renderServices;
+        OceanExtractionSystem system(&renderServices);
+        system.Update(world, kFrameSeconds);
+        const OceanRenderFeature* feature = renderServices.GetFeature<OceanRenderFeature>();
+        ASSERT_NE(feature, nullptr);
+        EXPECT_EQ(feature->GetInputStats().SavedDepthCacheBudget, kLowerDepthBudget);
+        EXPECT_EQ(feature->GetLodCountLimit(), kLowerLodCount);
+        EXPECT_TRUE(feature->IsFlowEnabled());
+    }
 }
 
 // An OceanRenderer on an inactive entity stops the sea, as a switched-off one does. The surface is on
@@ -4117,7 +4948,7 @@ TEST_F(OceanSettingsFileNoticeTest, AFailedPresetIsAskedForAgainOnlyAfterAChange
     // The writer's report and a second notice of the same save. The asset manager drops the file watcher's
     // echo of a reported write, so the test sends the second notice itself.
     SaveAsTheEditorDoes(path, "{ still not json");
-    assets.GetEventDispatcher().DispatchEvent(AssetEvents::AssetModified(guid, AssetType::OceanPreset, path.string()));
+    assets.GetEventDispatcher().DispatchEvent(AssetEvents::AssetModified(guid, AssetType::OceanPreset, path));
     requests = 0u;
     for (int update = 0; update < 4; ++update)
     {
@@ -4193,7 +5024,7 @@ TEST_F(OceanSettingsFileNoticeTest, APresetThatNoOceanUsesIsNotAskedForAfterACha
     system.Update(world, 1.0f / 60.0f);
 
     SaveAsTheEditorDoes(path, "{ still not json");
-    assets.GetEventDispatcher().DispatchEvent(AssetEvents::AssetModified(guid, AssetType::OceanPreset, path.string()));
+    assets.GetEventDispatcher().DispatchEvent(AssetEvents::AssetModified(guid, AssetType::OceanPreset, path));
     for (int update = 0; update < 8; ++update)
     {
         system.Update(world, 1.0f / 60.0f);
@@ -4230,7 +5061,7 @@ TEST_F(OceanSettingsFileNoticeTest, APresetUnboundWhileItLoadsLeavesNoLoadHeld)
     ASSERT_NE(feature, nullptr);
     EXPECT_EQ(feature->GetInputStats().AssetRequests, 1u);
     world.GetComponentForWrite<Components::OceanPresetBinding>(rendererEntity)->Preset.Set(GUID::Null());
-    assets.GetEventDispatcher().DispatchEvent(AssetEvents::AssetModified(guid, AssetType::OceanPreset, path.string()));
+    assets.GetEventDispatcher().DispatchEvent(AssetEvents::AssetModified(guid, AssetType::OceanPreset, path));
     ASSERT_NE(assets.LoadAssetAsync(guid).get(), nullptr);
     for (int update = 0; update < 4; ++update)
     {
@@ -4320,6 +5151,112 @@ TEST_F(OceanSettingsFileNoticeTest, ASavedPresetReachesTheOceanThroughTheReload)
     system.Update(world, 1.0f / 60.0f);
     EXPECT_EQ(feature->GetLodCountLimit(), 2u);
     EXPECT_EQ(feature->GetInputStats().AssetRequests, 0u);
+}
+
+TEST_F(OceanSettingsFileNoticeTest, WaterBodyPresetDeterminesWhetherTheInlineSpectrumIsShared)
+{
+    const auto root = s_Workspace / "WaterBodySpectrumPresets";
+    for (bool local : {true, false})
+    {
+        const auto folder = root / (local ? "Local" : "Shared");
+        std::filesystem::create_directories(folder);
+        const auto path = folder / (local ? "Local.oceanpreset" : "Shared.oceanpreset");
+        OceanPresetAsset preset;
+        preset.Set("WaterBody.UseLocalSpectrum", local);
+        ASSERT_TRUE(preset.SaveJson(path));
+        const GUID guid = RegisterOceanAsset(folder, path, local ? "localwater" : "sharedwater");
+        ASSERT_FALSE(guid.IsNull());
+
+        ECS::World world;
+        const auto water = world.CreateEntity();
+        world.AddComponentImmediate(water, Components::OceanSurface{});
+        world.AddComponentImmediate(water, Components::OceanRenderer{});
+        world.AddComponentImmediate(water, Components::WorldTransform{});
+        Components::OceanPresetBinding binding{};
+        binding.Preset.Set(guid);
+        world.AddComponentImmediate(water, binding);
+        Components::OceanWaveSpectrum spectrum{};
+        spectrum.Multiplier = 0.25f;
+        world.AddComponentImmediate(water, spectrum);
+        if (local)
+        {
+            world.AddComponentImmediate(water, Components::OceanWaterBody{});
+        }
+        else
+        {
+            Components::OceanPolygonWaterBody polygon{};
+            polygon.UseLocalSpectrum = true;
+            world.AddComponentImmediate(water, polygon);
+        }
+
+        Engine::Renderer::RenderServices services;
+        OceanExtractionSystem system(&services);
+        system.Update(world, kFrameSeconds);
+        ASSERT_NE(EngineCore::GetInstance().GetAssetManager().LoadAssetAsync(guid).get(), nullptr);
+        system.Update(world, kFrameSeconds);
+        auto* feature = services.GetFeature<OceanRenderFeature>();
+        ASSERT_NE(feature, nullptr);
+        OceanFFTParamsGPU fft{};
+        feature->GetFFT().FillParams(fft);
+        EXPECT_FLOAT_EQ(fft.Multiplier, local ? Components::OceanWaveSpectrum{}.Multiplier : spectrum.Multiplier);
+    }
+}
+
+// A higher-handle renderer visited earlier in archetype order does not leak its preset binding
+// onto a lower-handle renderer that carries no preset binding.
+TEST_F(OceanSettingsFileNoticeTest, LowerHandleRendererWithoutPresetDoesNotInheritHigherHandlePreset)
+{
+    constexpr uint32 kLowerLodCount = 3u;
+    constexpr uint64 kHigherPresetLodCount = 2u;
+
+    const std::filesystem::path folder = s_Workspace / "OceanRendererPresetNonLeak";
+    std::filesystem::create_directories(folder);
+    const std::filesystem::path path = folder / "HigherRenderer.oceanpreset";
+    OceanPresetAsset preset;
+    preset.Set("Renderer.LodCount", kHigherPresetLodCount);
+    ASSERT_TRUE(preset.SaveJson(path));
+    const GUID guid = RegisterOceanAsset(folder, path, "oceanrendererpresetnonleak");
+    ASSERT_FALSE(guid.IsNull());
+
+    ECS::World world;
+    world.AddComponentImmediate(world.CreateEntity(), Components::OceanSurface{});
+    const ECS::EntityHandle lowerEntity = world.CreateEntity();
+    const ECS::EntityHandle higherEntity = world.CreateEntity();
+    ASSERT_LT(lowerEntity, higherEntity);
+
+    Components::OceanRenderer lowerRenderer{};
+    lowerRenderer.LodCount = kLowerLodCount;
+    Components::OceanRenderer higherRenderer{};
+    higherRenderer.LodCount = 4u;
+    Components::OceanPresetBinding higherBinding{};
+    higherBinding.Preset.Set(guid);
+
+    // Create the preset-bound archetype first so storage iteration visits the higher handle first.
+    world.AddComponentImmediate(higherEntity, higherBinding);
+    world.AddComponentImmediate(higherEntity, higherRenderer);
+    world.AddComponentImmediate(lowerEntity, lowerRenderer);
+
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    ASSERT_NE(assets.LoadAssetAsync(guid).get(), nullptr);
+
+    Engine::Renderer::RenderServices renderServices;
+    OceanExtractionSystem system(&renderServices);
+    system.Update(world, kFrameSeconds);
+    const OceanRenderFeature* feature = renderServices.GetFeature<OceanRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    EXPECT_EQ(feature->GetLodCountLimit(), kLowerLodCount);
+    EXPECT_EQ(feature->GetInputStats().AssetRequests, 0u);
+
+    const ECS::ComponentTypeId rendererType = ECS::GetComponentTypeId<Components::OceanRenderer>();
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(lowerEntity, rendererType, false));
+    system.Update(world, kFrameSeconds);
+    ASSERT_NE(assets.LoadAssetAsync(guid).get(), nullptr);
+    system.Update(world, kFrameSeconds);
+    EXPECT_EQ(feature->GetLodCountLimit(), static_cast<uint32>(kHigherPresetLodCount));
+
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(lowerEntity, rendererType, true));
+    system.Update(world, kFrameSeconds);
+    EXPECT_EQ(feature->GetLodCountLimit(), kLowerLodCount);
 }
 
 namespace
@@ -4519,6 +5456,42 @@ TEST(OceanQueryTests, RingMeshAtTheDefaultDensityIsOneBoundedDrawAtEveryHeight)
     EXPECT_LE(mesh.Indices.size(), 375000u);
     EXPECT_TRUE(std::all_of(mesh.Indices.begin(), mesh.Indices.end(),
                             [vertexCount](uint32 index) { return index < vertexCount; }));
+}
+
+TEST(OceanQueryTests, RingDrawKeepsTheHorizonAndUnboundedWaves)
+{
+    using namespace Mathematics;
+    const OceanRingIndexCounts counts = BuildOceanRingMesh(kDefaultOceanRingCellsPerTile).IndexCounts;
+    const Vector3 eye(0.0f, 36.0f, 0.0f);
+    const Matrix4x4 projection = Matrix4x4::PerspectiveReverseZ(ToRadians(42.0f), 16.0f / 9.0f, 0.5f, 600.0f);
+    Rendering::CameraData camera{};
+    camera.viewProjRel = projection * Matrix4x4::LookAt(eye, eye + Vector3(0.0f, 0.0f, 1.0f), Vector3(0.0f, 1.0f, 0.0f));
+    OceanParamsGPU params{};
+    params.RingEyeY = eye.y;
+    params.FFTCascadeCount = 16u;
+    EXPECT_EQ(OceanRingIndexCount(counts, params, camera), counts.back());
+
+    camera.viewProjRel = projection * Matrix4x4::LookAt(eye, eye + Vector3(0.0f, -1.0f, 0.0f), Vector3(0.0f, 0.0f, 1.0f));
+    const uint32 shortened = OceanRingIndexCount(counts, params, camera);
+    ASSERT_LT(shortened, counts.back());
+    uint64 requests = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        EXPECT_EQ(OceanRingIndexCount(counts, params, camera), shortened);
+        requests = scope.Count();
+    }
+    EXPECT_EQ(requests, 0u);
+
+    params.FFTCascadeCount = 0u;
+    EXPECT_EQ(OceanRingIndexCount(counts, params, camera), counts.back());
+    params.FFTCascadeCount = 16u;
+    params.DynWavesHorizontalDisplacement = 1.0f;
+    params.DynamicWavesAvailable = 1u;
+    EXPECT_EQ(OceanRingIndexCount(counts, params, camera), counts.back());
+    params.DynamicWavesAvailable = 0u;
+    EXPECT_EQ(OceanRingIndexCount(counts, params, camera), shortened);
+    params.MaxHorizontalDisplacement = 5000.0f;
+    EXPECT_EQ(OceanRingIndexCount(counts, params, camera), counts.back());
 }
 
 TEST(OceanQueryTests, OceanSetupValidationReportsAndFixesUnsafeRanges)
@@ -4863,10 +5836,10 @@ bool UpdateUntilLoadsAreTaken(OceanExtractionSystem& system, ECS::World& world, 
     return false;
 }
 
-// A wave spectrum file with a 3 m/s wind, and `notes` more keys that the ocean does not read.
+// A wave spectrum file with a chop of 0.5, and `notes` more keys that the ocean does not read.
 std::string WaveSpectrumJson(int notes)
 {
-    std::string text = "{\"WindSpeed\": 3.0, \"Chop\": 0.5";
+    std::string text = "{\"Chop\": 0.5";
     for (int note = 0; note < notes; ++note)
         text += ", \"Note" + std::to_string(note) + "\": \"a key that the ocean does not read, longer than a short string\"";
     return text + "}";
@@ -4944,6 +5917,191 @@ ECS::EntityHandle AddOceanInput(ECS::World& world, const TInput& input = TInput{
     return entity;
 }
 } // namespace
+
+namespace
+{
+// Writes a picture of one color, in the way an Editor save does.
+void SaveOnePixelColor(const std::filesystem::path& path, uint8_t red, uint8_t green)
+{
+    constexpr uint32_t kExtent = 8u;
+    std::vector<uint8_t> rgba;
+    for (uint32_t texel = 0; texel < kExtent * kExtent; ++texel)
+        rgba.insert(rgba.end(), {red, green, 0u, 255u});
+    ExpectedAssetWrite write = EngineCore::GetInstance().GetAssetManager().ExpectWrite(path);
+    EXPECT_TRUE(Image::WritePngFile(path, rgba, kExtent, kExtent));
+    write.Report(path);
+}
+
+// A headless sea with one flow map and one wave mask at the origin, both from the picture `guid`. A null id gives the
+// same world, and the sea has neither.
+struct SeaWithPictures
+{
+    explicit SeaWithPictures(const GUID& guid)
+    {
+        Feature.SetDeterministicCpuOnly(true);
+        World.AddComponentImmediate(World.CreateEntity(), Components::OceanSurface{});
+        Components::OceanFlowMapSource flowMap{};
+        flowMap.FlowMap.Set(guid);
+        flowMap.Strength = 3.0f;
+        AddOceanInput(World, flowMap);
+        Components::OceanWaveMaskTextureSource waveMask{};
+        waveMask.WaveMaskMap.Set(guid);
+        AddOceanInput(World, waveMask);
+        EXPECT_TRUE(UpdateUntilLoadsAreTaken(System, World, Feature));
+        // Both inputs read one picture. A load that ends between the two reaches the first one in the next update.
+        System.Update(World, 1.0f / 60.0f);
+    }
+
+    ECS::World World;
+    OceanRenderFeature Feature;
+    OceanExtractionSystem System{nullptr, &Feature};
+};
+
+// The heap requests of `updates` steady updates.
+uint64_t HeapRequestsOf(SeaWithPictures& sea, int updates)
+{
+    sea.System.Update(sea.World, 1.0f / 60.0f);
+    Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+    for (int update = 0; update < updates; ++update)
+        sea.System.Update(sea.World, 1.0f / 60.0f);
+    return scope.Count();
+}
+} // namespace
+
+// The ocean reads a flow map and a wave mask on the CPU. It converts each picture once, when the picture lands: a steady
+// update with both makes no more heap requests than one without them.
+TEST_F(OceanSettingsFileNoticeTest, ASteadyUpdateConvertsNoFlowMapAndNoWaveMask)
+{
+    const std::filesystem::path folder = s_Workspace / "OceanPictures";
+    std::filesystem::create_directories(folder);
+    SaveOnePixelColor(folder / "Current.png", 255u, 0u);
+    const GUID guid = RegisterOceanAsset(folder, folder / "Current.png", "oceanpictures");
+    ASSERT_FALSE(guid.IsNull());
+
+    constexpr int kUpdates = 100;
+    SeaWithPictures without{GUID{}};
+    SeaWithPictures with{guid};
+    const uint64_t withoutPictures = HeapRequestsOf(without, kUpdates);
+    const uint64_t withPictures = HeapRequestsOf(with, kUpdates);
+    RecordProperty("HeapRequestsWithoutPictures", static_cast<int>(withoutPictures));
+    RecordProperty("HeapRequestsWithPictures", static_cast<int>(withPictures));
+    EXPECT_EQ(withPictures, withoutPictures);
+
+    // Red 1 and green 0 give a current of +3 and -3 m/s, full wave weight and no chop.
+    const OceanCurrentSample current = with.Feature.SampleFlow({0.0, 0.0, 0.0});
+    EXPECT_TRUE(current.TextureFlowMapContributes);
+    EXPECT_NEAR(current.FlowX, 3.0f, 1e-4f);
+    EXPECT_NEAR(current.FlowZ, -3.0f, 1e-4f);
+    const OceanSurfaceSample surface = with.Feature.SampleSurface({0.0, 0.0, 0.0});
+    EXPECT_TRUE(surface.TextureWaveMaskContributes);
+    EXPECT_NEAR(surface.WaveWeight, 1.0f, 1e-4f);
+    EXPECT_NEAR(surface.WaveChop, 0.0f, 1e-4f);
+    EXPECT_FALSE(without.Feature.SampleFlow({0.0, 0.0, 0.0}).TextureFlowMapContributes);
+}
+
+// A flow map and a wave mask that change on the disk while the ocean uses them reach it through the asset manager's
+// reload.
+TEST_F(OceanSettingsFileNoticeTest, APictureSavedWhileTheOceanUsesItReachesTheOceanThroughTheReload)
+{
+    const std::filesystem::path folder = s_Workspace / "OceanSavedPictures";
+    std::filesystem::create_directories(folder);
+    SaveOnePixelColor(folder / "Current.png", 255u, 0u);
+    const GUID guid = RegisterOceanAsset(folder, folder / "Current.png", "oceansavedpictures");
+    ASSERT_FALSE(guid.IsNull());
+    SeaWithPictures sea{guid};
+    ASSERT_NEAR(sea.Feature.SampleFlow({0.0, 0.0, 0.0}).FlowX, 3.0f, 1e-4f);
+
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    assets.SetHotReloadEnabled(true);
+    SaveOnePixelColor(folder / "Current.png", 0u, 255u);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    OceanCurrentSample current{};
+    do
+    {
+        assets.Update();
+        sea.System.Update(sea.World, 1.0f / 60.0f);
+        current = sea.Feature.SampleFlow({0.0, 0.0, 0.0});
+    } while (current.FlowX > 0.0f && std::chrono::steady_clock::now() < deadline);
+    assets.SetHotReloadEnabled(false);
+
+    EXPECT_NEAR(current.FlowX, -3.0f, 1e-4f);
+    EXPECT_NEAR(current.FlowZ, 3.0f, 1e-4f);
+    const OceanSurfaceSample surface = sea.Feature.SampleSurface({0.0, 0.0, 0.0});
+    EXPECT_NEAR(surface.WaveWeight, 0.0f, 1e-4f);
+    EXPECT_NEAR(surface.WaveChop, 1.0f, 1e-4f);
+}
+
+// A water query reads the current of a flow map in each format that its import keeps in memory. With no import setting,
+// a picture that no material uses stays uncompressed, and an HDR picture becomes BC6H.
+TEST_F(OceanSettingsFileNoticeTest, AWaterQueryReadsAFlowMapInEachFormatOfItsImport)
+{
+    if (!IsTextureCookEncoderAvailable())
+        GTEST_SKIP() << "this build has no encoder for block-compressed textures";
+    struct FlowMapImport
+    {
+        const char* File;
+        const char* Compression;
+        TextureFormat Format;
+        float32 Green;
+    };
+    // The byte 128 of a PNG is 0.216 where the import keeps sRGB colors, and 0.502 where it keeps plain numbers.
+    constexpr std::array kImports = {
+        FlowMapImport{"Default.png", nullptr, TextureFormat::RGBA8, 0.216f},
+        FlowMapImport{"Default.hdr", nullptr, TextureFormat::BC6H, 0.5f},
+        FlowMapImport{"Uncompressed.hdr", "none", TextureFormat::RGBA32F, 0.5f},
+        FlowMapImport{"Bc7.png", "bc7", TextureFormat::BC7, 0.216f},
+        FlowMapImport{"Bc5.png", "bc5", TextureFormat::BC5, 0.502f},
+        FlowMapImport{"Bc4.png", "bc4", TextureFormat::BC4, 0.0f},
+    };
+    // A Radiance picture of 8 by 8 texels with red 1 and green 0.5.
+    std::string radiance = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 8 +X 8\n";
+    for (int texel = 0; texel < 64; ++texel)
+        radiance.append("\x80\x40\x00\x81", 4);
+
+    // A source shaped as a project: only a source with a store keeps import settings and cooks its textures.
+    AssetSourceDesc project;
+    project.Alias = "oceanpictureformats";
+    project.Root = s_Workspace / "OceanPictureFormats" / "Assets";
+    project.AuthoritativeDbFile = s_Workspace / "OceanPictureFormats" / "AssetDatabase.assetdb";
+    project.CacheRoot = s_Workspace / "OceanPictureFormats" / "Derived" / "AssetDatabase";
+    std::filesystem::create_directories(project.Root);
+    for (const FlowMapImport& import : kImports)
+    {
+        const std::filesystem::path path = project.Root / import.File;
+        if (path.extension() == ".hdr")
+            std::ofstream(path, std::ios::binary) << radiance;
+        else
+            SaveOnePixelColor(path, 255u, 128u);
+    }
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    ASSERT_TRUE(assets.RegisterSource(project));
+    assets.WaitForStartupScan(project.Alias);
+
+    // A device that samples block-compressed textures sets this target; the test has no device.
+    const TextureGpuTranscodeTarget previousTarget = TextureAsset::GetGpuTranscodeTarget();
+    TextureAsset::SetGpuTranscodeTarget(TextureGpuTranscodeTarget::BC7);
+    for (const FlowMapImport& import : kImports)
+    {
+        SCOPED_TRACE(import.File);
+        const std::filesystem::path path = project.Root / import.File;
+        if (import.Compression)
+            EXPECT_TRUE(assets.GetRegistry().SetMetaValue(path, kTextureCompressionMetaKey, import.Compression));
+        const GUID guid = assets.ResolveAssetGuid(path, project.Alias);
+        const SeaWithPictures sea{guid};
+        const auto texture = std::dynamic_pointer_cast<TextureAsset>(assets.GetAsset(guid));
+        ASSERT_TRUE(texture);
+        EXPECT_EQ(static_cast<int>(texture->GetFormat()), static_cast<int>(import.Format));
+
+        // Block compression can move a value by a small step.
+        const OceanCurrentSample current = sea.Feature.SampleFlow({0.0, 0.0, 0.0});
+        EXPECT_NEAR(current.FlowX, 3.0f, 0.1f);
+        EXPECT_NEAR(current.FlowZ, (import.Green - 0.5f) * 6.0f, 0.1f);
+        const OceanSurfaceSample surface = sea.Feature.SampleSurface({0.0, 0.0, 0.0});
+        EXPECT_NEAR(surface.WaveWeight, 1.0f, 0.02f);
+        EXPECT_NEAR(surface.WaveChop, import.Green, 0.02f);
+    }
+    TextureAsset::SetGpuTranscodeTarget(previousTarget);
+}
 
 // The kept input lists start empty in each update: an update after the inputs leave the world holds none of them.
 // The test reads thirteen lists through their stats; the saved depth caches have no stat.
@@ -5118,6 +6276,19 @@ TEST_F(OceanSettingsFileNoticeTest, ADepthCacheThatLeavesTheActiveSetIsReleased)
     EXPECT_TRUE(assets.IsAssetLoaded(nearGuid));
     EXPECT_FALSE(assets.IsAssetLoaded(farGuid));
 
+    // Selecting the same active cache from two candidates should reuse the working list.
+    system.Update(world, 1.0f / 60.0f);
+    uint64_t requests = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        system.Update(world, 1.0f / 60.0f);
+        requests = scope.Count();
+    }
+    EXPECT_EQ(feature->GetInputStats().SavedDepthCacheCandidates, 2u);
+    RecordProperty("DepthSelectionHeapRequests", static_cast<int>(requests));
+    if (Memory::Testing::kEngineAllocationsCounted)
+        EXPECT_EQ(requests, 0u);
+
     world.GetComponentForWrite<Components::OceanDepthCacheSource>(nearEntity)->StreamPriority = 0u;
     ASSERT_TRUE(UpdateUntilLoadsAreTaken(system, world, *feature));
     system.Update(world, ReleaseHoldSeconds() * 1.2f);
@@ -5227,7 +6398,7 @@ void ExpectRecordType(const GUID& guid, AssetType type)
 {
     AssetMetadata metadata{};
     ASSERT_TRUE(EngineCore::GetInstance().GetAssetManager().GetRegistry().TryGetAssetMetadata(guid, metadata));
-    EXPECT_EQ(metadata.Type, type) << metadata.Path;
+    EXPECT_EQ(metadata.Type, type) << metadata.Path.Shown();
 }
 } // namespace
 
@@ -5275,6 +6446,715 @@ TEST_F(OceanSettingsFileNoticeTest, BakedOceanFilesFoundByTheRegistryAreTypedAnd
     }
 }
 
+namespace
+{
+// The data that the asset manager publishes for the loaded data asset `guid`. The load is transient, so it does not
+// pin the asset: the ocean's release can still unload it.
+template <typename TData>
+std::weak_ptr<const TData> LoadedAssetData(const GUID& guid)
+{
+    AssetLoadRequest request;
+    request.AssetGuid = guid;
+    request.Residency = AssetResidency::Transient;
+    const AssetLoadHandle load = EngineCore::GetInstance().GetAssetManager().LoadAsset(request);
+    const auto asset = std::dynamic_pointer_cast<const DataAsset<TData>>(load.GetResult());
+    return asset ? asset->GetData() : nullptr;
+}
+
+// Adds water and a saved depth cache source of `cacheGuid` to `world`, and returns the water's entity.
+ECS::EntityHandle AddWaterWithDepthCache(ECS::World& world, const GUID& cacheGuid)
+{
+    const ECS::EntityHandle water = world.CreateEntity();
+    world.AddComponentImmediate(water, Components::OceanSurface{});
+    Components::OceanDepthCacheSource source{};
+    source.CacheAsset.Set(cacheGuid);
+    world.AddComponentImmediate(world.CreateEntity(), source);
+    return water;
+}
+} // namespace
+
+// While the world has no water, the ocean releases a saved depth cache that no update asked for during the hold, and
+// holds no reference to its data after that.
+TEST_F(OceanSettingsFileNoticeTest, ASavedDepthCacheGoesAfterTheHoldWhileTheWorldHasNoWater)
+{
+    const std::filesystem::path folder = s_Workspace / "OceanDepthNoWater";
+    std::filesystem::create_directories(folder);
+    WriteBakedOceanFiles(folder / "Harbor.oceandepth", folder / "Harbor.oceanfft");
+    const GUID guid = RegisterOceanAsset(folder, folder / "Harbor.oceandepth", "oceandepthnowater");
+    ASSERT_FALSE(guid.IsNull());
+
+    ECS::World world;
+    const ECS::EntityHandle water = AddWaterWithDepthCache(world, guid);
+    Engine::Renderer::RenderServices rs;
+    OceanExtractionSystem system(&rs);
+    system.Update(world, 1.0f / 60.0f);
+    const OceanRenderFeature* feature = rs.GetFeature<OceanRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    ASSERT_TRUE(UpdateUntilLoadsAreTaken(system, world, *feature));
+    ASSERT_EQ(feature->GetInputStats().SavedDepthCaches, 1u);
+    const std::weak_ptr<const OceanDepthCacheAsset> data = LoadedAssetData<OceanDepthCacheAsset>(guid);
+    ASSERT_FALSE(data.expired());
+
+    world.DestroyEntityImmediate(water);
+    system.Update(world, 1.0f / 60.0f);
+    // The unasked time starts at the first update after the last ask.
+    system.Update(world, ReleaseHoldSeconds() * 1.2f);
+    system.Update(world, ReleaseHoldSeconds() * 1.2f);
+    EXPECT_TRUE(data.expired());
+}
+
+// Water that comes back within the hold finds its saved depth cache still held: the ocean asks for no asset and uses
+// the same data.
+TEST_F(OceanSettingsFileNoticeTest, WaterThatComesBackWithinTheHoldFindsItsDepthCacheHeld)
+{
+    const std::filesystem::path folder = s_Workspace / "OceanDepthWaterBack";
+    std::filesystem::create_directories(folder);
+    WriteBakedOceanFiles(folder / "Harbor.oceandepth", folder / "Harbor.oceanfft");
+    const GUID guid = RegisterOceanAsset(folder, folder / "Harbor.oceandepth", "oceandepthwaterback");
+    ASSERT_FALSE(guid.IsNull());
+
+    ECS::World world;
+    const ECS::EntityHandle water = AddWaterWithDepthCache(world, guid);
+    Engine::Renderer::RenderServices rs;
+    OceanExtractionSystem system(&rs);
+    system.Update(world, 1.0f / 60.0f);
+    const OceanRenderFeature* feature = rs.GetFeature<OceanRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    ASSERT_TRUE(UpdateUntilLoadsAreTaken(system, world, *feature));
+    const std::weak_ptr<const OceanDepthCacheAsset> data = LoadedAssetData<OceanDepthCacheAsset>(guid);
+    ASSERT_FALSE(data.expired());
+
+    world.DestroyEntityImmediate(water);
+    system.Update(world, 1.0f / 60.0f);
+    system.Update(world, ReleaseHoldSeconds() * 0.5f);
+    system.Update(world, ReleaseHoldSeconds() * 0.4f);
+    world.AddComponentImmediate(world.CreateEntity(), Components::OceanSurface{});
+    system.Update(world, 1.0f / 60.0f);
+    EXPECT_EQ(feature->GetInputStats().AssetRequests, 0u);
+    EXPECT_EQ(feature->GetInputStats().SavedDepthCaches, 1u);
+    EXPECT_FALSE(data.expired());
+}
+
+// While the world has no water, the renderer's preset and its FFT collision data go after the hold in the same way:
+// the ocean and its collision provider hold no reference to either.
+TEST_F(OceanSettingsFileNoticeTest, TheRenderersPresetAndCollisionDataGoAfterTheHoldWhileTheWorldHasNoWater)
+{
+    const std::filesystem::path folder = s_Workspace / "OceanRendererNoWater";
+    std::filesystem::create_directories(folder);
+    WriteBakedOceanFiles(folder / "Sea.oceandepth", folder / "Sea.oceanfft");
+    OceanPresetAsset preset;
+    preset.Set("Renderer.LodCount", uint64{3u});
+    ASSERT_TRUE(preset.SaveJson(folder / "Sea.oceanpreset"));
+    const GUID presetGuid = RegisterOceanAsset(folder, folder / "Sea.oceanpreset", "oceanrenderernowater");
+    const GUID collisionGuid = EngineCore::GetInstance().GetAssetManager().ResolveAssetGuid(
+        folder / "Sea.oceanfft", "oceanrenderernowater");
+    ASSERT_FALSE(presetGuid.IsNull());
+    ASSERT_FALSE(collisionGuid.IsNull());
+
+    ECS::World world;
+    const ECS::EntityHandle water = world.CreateEntity();
+    world.AddComponentImmediate(water, Components::OceanSurface{});
+    const ECS::EntityHandle rendererEntity = world.CreateEntity();
+    Components::OceanRenderer renderer{};
+    renderer.FFTCollisionAsset.Set(collisionGuid);
+    world.AddComponentImmediate(rendererEntity, renderer);
+    Components::OceanPresetBinding binding{};
+    binding.Preset.Set(presetGuid);
+    world.AddComponentImmediate(rendererEntity, binding);
+    Engine::Renderer::RenderServices rs;
+    OceanExtractionSystem system(&rs);
+    system.Update(world, 1.0f / 60.0f);
+    const OceanRenderFeature* feature = rs.GetFeature<OceanRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    ASSERT_TRUE(UpdateUntilLoadsAreTaken(system, world, *feature));
+    system.Update(world, 1.0f / 60.0f);
+    ASSERT_EQ(feature->GetLodCountLimit(), 3u);
+    auto& provider =
+        static_cast<OceanFeatureCollisionProvider&>(rs.GetFeature<OceanRenderFeature>()->GetCollisionProvider());
+    ASSERT_NE(provider.GetBakedFFTAsset(), nullptr);
+    const std::weak_ptr<const OceanPresetAsset> presetData = LoadedAssetData<OceanPresetAsset>(presetGuid);
+    const std::weak_ptr<const OceanFFTCollisionAsset> collisionData =
+        LoadedAssetData<OceanFFTCollisionAsset>(collisionGuid);
+    ASSERT_FALSE(presetData.expired());
+    ASSERT_FALSE(collisionData.expired());
+
+    world.DestroyEntityImmediate(water);
+    system.Update(world, 1.0f / 60.0f);
+    system.Update(world, ReleaseHoldSeconds() * 1.2f);
+    system.Update(world, ReleaseHoldSeconds() * 1.2f);
+    EXPECT_TRUE(presetData.expired());
+    EXPECT_TRUE(collisionData.expired());
+}
+
+// An update with no water and no cached asset left to release does no ocean work: it takes no file notice, so the
+// update in which the water comes back takes all of them with one lock, and it asks for no heap memory. The
+// renderer's wave spectrum stays in its cache, which keeps spectra for the life of the ocean.
+TEST_F(OceanSettingsFileNoticeTest, AnUpdateWithNoWaterAndNothingToReleaseDoesNoOceanWork)
+{
+    constexpr int kCountedUpdates = 8;
+    const std::filesystem::path folder = s_Workspace / "OceanQuietNoWater";
+    std::filesystem::create_directories(folder);
+    const std::filesystem::path spectrumPath = folder / "Calm.oceanspectrum";
+    std::ofstream(spectrumPath, std::ios::trunc) << WaveSpectrumJson(0);
+    const GUID spectrumGuid = RegisterOceanAsset(folder, spectrumPath, "oceanquietnowater");
+    ASSERT_FALSE(spectrumGuid.IsNull());
+
+    ECS::World world;
+    const ECS::EntityHandle water = world.CreateEntity();
+    world.AddComponentImmediate(water, Components::OceanSurface{});
+    Components::OceanRenderer renderer{};
+    renderer.SpectrumAsset.Set(spectrumGuid);
+    world.AddComponentImmediate(world.CreateEntity(), renderer);
+    Engine::Renderer::RenderServices rs;
+    OceanExtractionSystem system(&rs);
+    system.Update(world, 1.0f / 60.0f);
+    const OceanRenderFeature* feature = rs.GetFeature<OceanRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    ASSERT_TRUE(UpdateUntilLoadsAreTaken(system, world, *feature));
+
+    world.DestroyEntityImmediate(water);
+    system.Update(world, 1.0f / 60.0f);
+    // The first update with no water finds nothing that the hold releases.
+    system.Update(world, 1.0f / 60.0f);
+    // Two notices with updates between them: an update that took notices would take each one with a lock of its own.
+    AssetEventDispatcher& dispatcher = EngineCore::GetInstance().GetAssetManager().GetEventDispatcher();
+    uint64_t requests = 0;
+    for (int update = 0; update < kCountedUpdates; ++update)
+    {
+        if (update == 0 || update == kCountedUpdates / 2)
+            dispatcher.DispatchEvent(
+                AssetEvents::AssetModified(spectrumGuid, AssetType::OceanWaveSpectrum, spectrumPath.string()));
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        system.Update(world, 1.0f / 60.0f);
+        requests += scope.Count();
+    }
+    world.AddComponentImmediate(world.CreateEntity(), Components::OceanSurface{});
+    system.Update(world, 1.0f / 60.0f);
+    EXPECT_EQ(feature->GetInputStats().AssetChangeLocks, 1u);
+
+    RecordProperty("HeapRequestsOfTheCountedUpdates", static_cast<int>(requests));
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(requests, 0u);
+}
+
+namespace
+{
+// The files of an ocean whose renderer binds a preset with a LOD count of 3 and FFT collision data, and whose water
+// has a saved depth cache.
+struct OceanFiles
+{
+    GUID Preset;
+    GUID Collision;
+    GUID Depth;
+};
+
+// Writes the files of the ocean into `folder` and registers the folder as the asset source `alias`.
+OceanFiles WriteOceanFiles(const std::filesystem::path& folder, const char* alias)
+{
+    std::filesystem::create_directories(folder);
+    WriteBakedOceanFiles(folder / "Sea.oceandepth", folder / "Sea.oceanfft");
+    OceanPresetAsset preset;
+    preset.Set("Renderer.LodCount", uint64{3u});
+    EXPECT_TRUE(preset.SaveJson(folder / "Sea.oceanpreset"));
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    OceanFiles files;
+    files.Preset = RegisterOceanAsset(folder, folder / "Sea.oceanpreset", alias);
+    files.Collision = assets.ResolveAssetGuid(folder / "Sea.oceanfft", alias);
+    files.Depth = assets.ResolveAssetGuid(folder / "Sea.oceandepth", alias);
+    EXPECT_FALSE(files.Preset.IsNull());
+    EXPECT_FALSE(files.Collision.IsNull());
+    EXPECT_FALSE(files.Depth.IsNull());
+    return files;
+}
+
+// Adds the ocean of `files` to `world`: an entity with the water and a renderer that binds the preset and the collision
+// data, and a saved depth cache source on a second entity. Returns the entity of the water and the renderer.
+ECS::EntityHandle AddOcean(ECS::World& world, const OceanFiles& files)
+{
+    const ECS::EntityHandle ocean = AddWaterWithDepthCache(world, files.Depth);
+    Components::OceanRenderer renderer{};
+    renderer.FFTCollisionAsset.Set(files.Collision);
+    world.AddComponentImmediate(ocean, renderer);
+    Components::OceanPresetBinding binding{};
+    binding.Preset.Set(files.Preset);
+    world.AddComponentImmediate(ocean, binding);
+    return ocean;
+}
+
+// The last update used each file of AddOcean: the preset's LOD count, the saved depth cache and the collision data.
+void ExpectTheOceanUsesItsFiles(const OceanRenderFeature& feature)
+{
+    EXPECT_EQ(feature.GetLodCountLimit(), 3u);
+    EXPECT_EQ(feature.GetInputStats().SavedDepthCaches, 1u);
+    const auto& provider = static_cast<const OceanFeatureCollisionProvider&>(feature.GetCollisionProvider());
+    EXPECT_NE(provider.GetBakedFFTAsset(), nullptr);
+}
+
+// The two ways to switch off the ocean of AddOcean: its renderer, or its entity.
+enum class OceanSwitch
+{
+    Renderer,
+    Entity,
+};
+
+// Switches the ocean of AddOcean on or off in the way `oceanSwitch` names.
+void SetOceanOn(ECS::World& world, ECS::EntityHandle ocean, OceanSwitch oceanSwitch, bool on)
+{
+    if (oceanSwitch == OceanSwitch::Renderer)
+        ASSERT_TRUE(world.SetComponentEnabledImmediate(ocean, ECS::GetComponentTypeId<Components::OceanRenderer>(), on));
+    else
+        ASSERT_TRUE(world.SetEntityEnabledImmediate(ocean, on));
+}
+
+// Switches the ocean off for longer than the hold, then on. The first update after the switch-on uses every file of
+// the ocean, and no update since the switch-off asked for an asset. The updates while the ocean is off ask for no
+// heap memory.
+void ExpectTheOceanComesBackWithItsLoadedData(const std::filesystem::path& folder, const char* alias,
+                                              OceanSwitch oceanSwitch)
+{
+    const OceanFiles files = WriteOceanFiles(folder, alias);
+    ECS::World world;
+    const ECS::EntityHandle ocean = AddOcean(world, files);
+    Engine::Renderer::RenderServices rs;
+    OceanExtractionSystem system(&rs);
+    system.Update(world, 1.0f / 60.0f);
+    const OceanRenderFeature* feature = rs.GetFeature<OceanRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    ASSERT_TRUE(UpdateUntilLoadsAreTaken(system, world, *feature));
+    system.Update(world, 1.0f / 60.0f);
+    ExpectTheOceanUsesItsFiles(*feature);
+
+    SetOceanOn(world, ocean, oceanSwitch, false);
+    system.Update(world, 1.0f / 60.0f);
+    ASSERT_FALSE(feature->HasOcean());
+    const uint32 requestsAtTheSwitchOff = feature->GetInputStats().AssetRequests;
+    // The unasked time starts at the first update after the last ask. The first update with the ocean off is not
+    // counted: it is the first to run these queries.
+    system.Update(world, ReleaseHoldSeconds() * 0.6f);
+    uint64_t heapRequests = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        system.Update(world, ReleaseHoldSeconds() * 0.6f);
+        system.Update(world, ReleaseHoldSeconds() * 0.6f);
+        heapRequests = scope.Count();
+    }
+    SetOceanOn(world, ocean, oceanSwitch, true);
+    system.Update(world, 1.0f / 60.0f);
+    ExpectTheOceanUsesItsFiles(*feature);
+    EXPECT_EQ(requestsAtTheSwitchOff + feature->GetInputStats().AssetRequests, 0u);
+
+    testing::Test::RecordProperty("HeapRequestsWhileTheOceanIsOff", static_cast<int>(heapRequests));
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(heapRequests, 0u);
+}
+} // namespace
+
+// An ocean whose renderer is switched off for longer than the hold keeps its loaded data: switched on again, it uses
+// its preset, its saved depth cache and its collision data at the first update, with no load.
+TEST_F(OceanSettingsFileNoticeTest, ARendererSwitchedOffPastTheHoldComesBackWithItsLoadedData)
+{
+    ExpectTheOceanComesBackWithItsLoadedData(s_Workspace / "OceanRendererOff", "oceanrendereroff",
+                                             OceanSwitch::Renderer);
+}
+
+// An ocean on an entity that is inactive for longer than the hold keeps its loaded data, as a switched-off renderer
+// does.
+TEST_F(OceanSettingsFileNoticeTest, AnOceanEntityInactivePastTheHoldComesBackWithItsLoadedData)
+{
+    ExpectTheOceanComesBackWithItsLoadedData(s_Workspace / "OceanEntityInactive", "oceanentityinactive",
+                                             OceanSwitch::Entity);
+}
+
+// While the ocean is drawn, a depth cache source that is switched off or on an inactive entity keeps its loaded cache
+// past the hold, and asks for no load when it is on again. The cache of a removed source goes after the hold.
+TEST_F(OceanSettingsFileNoticeTest, ASwitchedOffDepthCacheSourceKeepsItsLoadedCache)
+{
+    const std::filesystem::path folder = s_Workspace / "OceanDepthSourceOff";
+    std::filesystem::create_directories(folder);
+    constexpr uint32 kSourceCount = 3u;
+    const std::string names[kSourceCount] = {"Off", "Inactive", "Removed"};
+    for (const std::string& name : names)
+        WriteBakedOceanFiles(folder / (name + ".oceandepth"), folder / (name + ".oceanfft"));
+    RegisterOceanAsset(folder, folder / "Off.oceandepth", "oceandepthsourceoff");
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+
+    ECS::World world;
+    world.AddComponentImmediate(world.CreateEntity(), Components::OceanSurface{});
+    GUID guids[kSourceCount];
+    ECS::EntityHandle sources[kSourceCount];
+    for (uint32 sourceIndex = 0; sourceIndex < kSourceCount; ++sourceIndex)
+    {
+        guids[sourceIndex] =
+            assets.ResolveAssetGuid(folder / (names[sourceIndex] + ".oceandepth"), "oceandepthsourceoff");
+        ASSERT_FALSE(guids[sourceIndex].IsNull()) << names[sourceIndex];
+        Components::OceanDepthCacheSource source{};
+        source.CacheAsset.Set(guids[sourceIndex]);
+        sources[sourceIndex] = world.CreateEntity();
+        world.AddComponentImmediate(sources[sourceIndex], source);
+    }
+    Engine::Renderer::RenderServices rs;
+    OceanExtractionSystem system(&rs);
+    system.Update(world, 1.0f / 60.0f);
+    const OceanRenderFeature* feature = rs.GetFeature<OceanRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    ASSERT_TRUE(UpdateUntilLoadsAreTaken(system, world, *feature));
+    system.Update(world, 1.0f / 60.0f);
+    ASSERT_EQ(feature->GetInputStats().SavedDepthCaches, kSourceCount);
+    std::weak_ptr<const OceanDepthCacheAsset> data[kSourceCount];
+    for (uint32 i = 0; i < kSourceCount; ++i)
+        data[i] = LoadedAssetData<OceanDepthCacheAsset>(guids[i]);
+
+    const ECS::ComponentTypeId sourceType = ECS::GetComponentTypeId<Components::OceanDepthCacheSource>();
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(sources[0], sourceType, false));
+    ASSERT_TRUE(world.SetEntityEnabledImmediate(sources[1], false));
+    world.DestroyEntityImmediate(sources[2]);
+    system.Update(world, 1.0f / 60.0f);
+    system.Update(world, ReleaseHoldSeconds() * 1.2f);
+    system.Update(world, ReleaseHoldSeconds() * 1.2f);
+    EXPECT_FALSE(data[0].expired());
+    EXPECT_FALSE(data[1].expired());
+    EXPECT_TRUE(data[2].expired());
+
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(sources[0], sourceType, true));
+    ASSERT_TRUE(world.SetEntityEnabledImmediate(sources[1], true));
+    system.Update(world, 1.0f / 60.0f);
+    EXPECT_EQ(feature->GetInputStats().AssetRequests, 0u);
+    EXPECT_EQ(feature->GetInputStats().SavedDepthCaches, 2u);
+}
+
+// A preset saved while the ocean is switched off reaches the ocean at the first update after the switch-on, with no
+// asset request: the updates while it is off take the file notice, and the cache keeps the reloaded preset.
+TEST_F(OceanSettingsFileNoticeTest, APresetSavedWhileTheOceanIsSwitchedOffReachesItAtTheSwitchOn)
+{
+    const std::filesystem::path folder = s_Workspace / "OceanSavedWhileOff";
+    const OceanFiles files = WriteOceanFiles(folder, "oceansavedwhileoff");
+    ECS::World world;
+    const ECS::EntityHandle ocean = AddOcean(world, files);
+    Engine::Renderer::RenderServices rs;
+    OceanExtractionSystem system(&rs);
+    system.Update(world, 1.0f / 60.0f);
+    const OceanRenderFeature* feature = rs.GetFeature<OceanRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    ASSERT_TRUE(UpdateUntilLoadsAreTaken(system, world, *feature));
+    system.Update(world, 1.0f / 60.0f);
+    ASSERT_EQ(feature->GetLodCountLimit(), 3u);
+
+    const ECS::ComponentTypeId rendererType = ECS::GetComponentTypeId<Components::OceanRenderer>();
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(ocean, rendererType, false));
+    system.Update(world, 1.0f / 60.0f);
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    assets.SetHotReloadEnabled(true);
+    OceanPresetAsset preset;
+    preset.Set("Renderer.LodCount", uint64{2u});
+    ASSERT_TRUE(preset.SaveJson(folder / "Sea.oceanpreset"));
+    std::string text;
+    ASSERT_TRUE(ReadFileTextShared(folder / "Sea.oceanpreset", text));
+    SaveAsTheEditorDoes(folder / "Sea.oceanpreset", text);
+    assets.Update();
+    assets.SetHotReloadEnabled(false);
+    system.Update(world, ReleaseHoldSeconds() * 0.6f);
+    system.Update(world, ReleaseHoldSeconds() * 0.6f);
+    system.Update(world, ReleaseHoldSeconds() * 0.6f);
+
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(ocean, rendererType, true));
+    system.Update(world, 1.0f / 60.0f);
+    EXPECT_EQ(feature->GetLodCountLimit(), 2u);
+    EXPECT_EQ(feature->GetInputStats().AssetRequests, 0u);
+}
+
+// While the ocean is switched off, its renderer gets a different preset: the first preset goes after the hold, and the
+// collision data stays. The first update after the switch-on asks only for the second preset.
+TEST_F(OceanSettingsFileNoticeTest, APresetUnboundWhileTheOceanIsSwitchedOffGoesAfterTheHold)
+{
+    const std::filesystem::path folder = s_Workspace / "OceanRenamedWhileOff";
+    std::filesystem::create_directories(folder);
+    OceanPresetAsset calm;
+    calm.Set("Renderer.LodCount", uint64{2u});
+    ASSERT_TRUE(calm.SaveJson(folder / "Calm.oceanpreset"));
+    const OceanFiles files = WriteOceanFiles(folder, "oceanrenamedwhileoff");
+    const GUID calmGuid =
+        EngineCore::GetInstance().GetAssetManager().ResolveAssetGuid(folder / "Calm.oceanpreset", "oceanrenamedwhileoff");
+    ASSERT_FALSE(calmGuid.IsNull());
+    ECS::World world;
+    const ECS::EntityHandle ocean = AddOcean(world, files);
+    Engine::Renderer::RenderServices rs;
+    OceanExtractionSystem system(&rs);
+    system.Update(world, 1.0f / 60.0f);
+    const OceanRenderFeature* feature = rs.GetFeature<OceanRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    ASSERT_TRUE(UpdateUntilLoadsAreTaken(system, world, *feature));
+    const std::weak_ptr<const OceanPresetAsset> presetData = LoadedAssetData<OceanPresetAsset>(files.Preset);
+    const std::weak_ptr<const OceanFFTCollisionAsset> collisionData =
+        LoadedAssetData<OceanFFTCollisionAsset>(files.Collision);
+    ASSERT_FALSE(presetData.expired());
+    ASSERT_FALSE(collisionData.expired());
+
+    const ECS::ComponentTypeId rendererType = ECS::GetComponentTypeId<Components::OceanRenderer>();
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(ocean, rendererType, false));
+    system.Update(world, 1.0f / 60.0f);
+    world.GetComponentForWrite<Components::OceanPresetBinding>(ocean)->Preset.Set(calmGuid);
+    system.Update(world, ReleaseHoldSeconds() * 1.2f);
+    system.Update(world, ReleaseHoldSeconds() * 1.2f);
+    EXPECT_TRUE(presetData.expired());
+    EXPECT_FALSE(collisionData.expired());
+
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(ocean, rendererType, true));
+    system.Update(world, 1.0f / 60.0f);
+    EXPECT_EQ(feature->GetInputStats().AssetRequests, 1u);
+    const auto& provider = static_cast<const OceanFeatureCollisionProvider&>(feature->GetCollisionProvider());
+    EXPECT_NE(provider.GetBakedFFTAsset(), nullptr);
+    ASSERT_TRUE(UpdateUntilLoadsAreTaken(system, world, *feature));
+    EXPECT_EQ(feature->GetLodCountLimit(), 2u);
+}
+
+// The renderer's preset names the collision data and a settings asset. Switched off for longer than the hold, then on,
+// the ocean uses both at the first update, with no load. The updates while the ocean is off ask for no heap memory.
+TEST_F(OceanSettingsFileNoticeTest, AnAssetThatTheRenderersPresetNamesComesBackWithNoLoad)
+{
+    const std::filesystem::path folder = s_Workspace / "OceanPresetNamedAsset";
+    std::filesystem::create_directories(folder);
+    WriteBakedOceanFiles(folder / "Sea.oceandepth", folder / "Sea.oceanfft");
+    OceanSettingsAsset settings;
+    settings.Kind = OceanSettingsKind::AnimatedWavesCollision;
+    settings.AnimatedWavesCollision.MaximumQueryPoints = 100u;
+    ASSERT_TRUE(settings.SaveJson(folder / "Collision.oceansettings"));
+    OceanPresetAsset preset;
+    preset.Set("Renderer.LodCount", uint64{3u});
+    ASSERT_TRUE(preset.SaveJson(folder / "Sea.oceanpreset"));
+    const GUID presetGuid = RegisterOceanAsset(folder, folder / "Sea.oceanpreset", "oceanpresetnamedasset");
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    const GUID collisionGuid = assets.ResolveAssetGuid(folder / "Sea.oceanfft", "oceanpresetnamedasset");
+    const GUID settingsGuid = assets.ResolveAssetGuid(folder / "Collision.oceansettings", "oceanpresetnamedasset");
+    ASSERT_FALSE(presetGuid.IsNull());
+    ASSERT_FALSE(collisionGuid.IsNull());
+    ASSERT_FALSE(settingsGuid.IsNull());
+    preset.Set("Renderer.FFTCollisionAsset", collisionGuid.ToString());
+    preset.Set("Renderer.AnimatedWavesCollisionSettings", settingsGuid.ToString());
+    ASSERT_TRUE(preset.SaveJson(folder / "Sea.oceanpreset"));
+
+    ECS::World world;
+    const ECS::EntityHandle ocean = world.CreateEntity();
+    world.AddComponentImmediate(ocean, Components::OceanSurface{});
+    world.AddComponentImmediate(ocean, Components::OceanRenderer{});
+    Components::OceanPresetBinding binding{};
+    binding.Preset.Set(presetGuid);
+    world.AddComponentImmediate(ocean, binding);
+    Engine::Renderer::RenderServices rs;
+    OceanExtractionSystem system(&rs);
+    system.Update(world, 1.0f / 60.0f);
+    const OceanRenderFeature* feature = rs.GetFeature<OceanRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    ASSERT_TRUE(UpdateUntilLoadsAreTaken(system, world, *feature));
+    system.Update(world, 1.0f / 60.0f);
+    const auto& provider = static_cast<const OceanFeatureCollisionProvider&>(feature->GetCollisionProvider());
+    ASSERT_EQ(feature->GetLodCountLimit(), 3u);
+    ASSERT_NE(provider.GetBakedFFTAsset(), nullptr);
+    ASSERT_EQ(provider.GetMaxQueryPoints(), 100u);
+
+    const ECS::ComponentTypeId rendererType = ECS::GetComponentTypeId<Components::OceanRenderer>();
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(ocean, rendererType, false));
+    system.Update(world, 1.0f / 60.0f);
+    system.Update(world, ReleaseHoldSeconds() * 0.6f);
+    uint64_t heapRequests = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        system.Update(world, ReleaseHoldSeconds() * 0.6f);
+        system.Update(world, ReleaseHoldSeconds() * 0.6f);
+        heapRequests = scope.Count();
+    }
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(ocean, rendererType, true));
+    system.Update(world, 1.0f / 60.0f);
+    EXPECT_EQ(feature->GetInputStats().AssetRequests, 0u);
+    EXPECT_NE(provider.GetBakedFFTAsset(), nullptr);
+    EXPECT_EQ(provider.GetMaxQueryPoints(), 100u);
+
+    RecordProperty("HeapRequestsWhileTheOceanIsOff", static_cast<int>(heapRequests));
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(heapRequests, 0u);
+}
+
+// The renderer overrides the collision data that its preset names with its own. Switched off for longer than the hold,
+// then on, the ocean uses its own collision data at the first update, with no load.
+TEST_F(OceanSettingsFileNoticeTest, AnAssetThatTheRendererOverridesInItsPresetComesBackWithNoLoad)
+{
+    const std::filesystem::path folder = s_Workspace / "OceanPresetOverriddenAsset";
+    std::filesystem::create_directories(folder);
+    WriteBakedOceanFiles(folder / "Preset.oceandepth", folder / "Preset.oceanfft");
+    WriteBakedOceanFiles(folder / "Scene.oceandepth", folder / "Scene.oceanfft");
+    OceanPresetAsset preset;
+    preset.Set("Renderer.LodCount", uint64{3u});
+    ASSERT_TRUE(preset.SaveJson(folder / "Sea.oceanpreset"));
+    const GUID presetGuid = RegisterOceanAsset(folder, folder / "Sea.oceanpreset", "oceanpresetoverriddenasset");
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    const GUID presetCollisionGuid = assets.ResolveAssetGuid(folder / "Preset.oceanfft", "oceanpresetoverriddenasset");
+    const GUID sceneCollisionGuid = assets.ResolveAssetGuid(folder / "Scene.oceanfft", "oceanpresetoverriddenasset");
+    ASSERT_FALSE(presetGuid.IsNull());
+    ASSERT_FALSE(presetCollisionGuid.IsNull());
+    ASSERT_FALSE(sceneCollisionGuid.IsNull());
+    preset.Set("Renderer.FFTCollisionAsset", presetCollisionGuid.ToString());
+    ASSERT_TRUE(preset.SaveJson(folder / "Sea.oceanpreset"));
+
+    ECS::World world;
+    const ECS::EntityHandle ocean = world.CreateEntity();
+    world.AddComponentImmediate(ocean, Components::OceanSurface{});
+    Components::OceanRenderer renderer{};
+    renderer.FFTCollisionAsset.Set(sceneCollisionGuid);
+    world.AddComponentImmediate(ocean, renderer);
+    Components::OceanPresetBinding binding{};
+    binding.Preset.Set(presetGuid);
+    binding.Overrides[0].FieldIdentifier = HashStringId("Renderer.FFTCollisionAsset");
+    world.AddComponentImmediate(ocean, binding);
+    Engine::Renderer::RenderServices rs;
+    OceanExtractionSystem system(&rs);
+    system.Update(world, 1.0f / 60.0f);
+    const OceanRenderFeature* feature = rs.GetFeature<OceanRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    ASSERT_TRUE(UpdateUntilLoadsAreTaken(system, world, *feature));
+    system.Update(world, 1.0f / 60.0f);
+    const auto& provider = static_cast<const OceanFeatureCollisionProvider&>(feature->GetCollisionProvider());
+    ASSERT_EQ(feature->GetLodCountLimit(), 3u);
+    ASSERT_NE(provider.GetBakedFFTAsset(), nullptr);
+    const std::weak_ptr<const OceanFFTCollisionAsset> sceneData =
+        LoadedAssetData<OceanFFTCollisionAsset>(sceneCollisionGuid);
+    ASSERT_FALSE(sceneData.expired());
+
+    const ECS::ComponentTypeId rendererType = ECS::GetComponentTypeId<Components::OceanRenderer>();
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(ocean, rendererType, false));
+    system.Update(world, 1.0f / 60.0f);
+    system.Update(world, ReleaseHoldSeconds() * 1.2f);
+    system.Update(world, ReleaseHoldSeconds() * 1.2f);
+    EXPECT_FALSE(sceneData.expired());
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(ocean, rendererType, true));
+    system.Update(world, 1.0f / 60.0f);
+    EXPECT_EQ(feature->GetInputStats().AssetRequests, 0u);
+    EXPECT_NE(provider.GetBakedFFTAsset(), nullptr);
+}
+
+// While the ocean is drawn, a box water body and a polygon water body that are switched off keep their loaded material
+// presets past the hold, and ask for no load when they are on again.
+TEST_F(OceanSettingsFileNoticeTest, SwitchedOffWaterBodiesKeepTheirLoadedMaterialPresets)
+{
+    const std::filesystem::path folder = s_Workspace / "OceanWaterBodyOff";
+    std::filesystem::create_directories(folder);
+    OceanPresetAsset preset;
+    preset.Set("Surface.ShallowClarityDistance", 4.0);
+    ASSERT_TRUE(preset.SaveJson(folder / "Lake.oceanpreset"));
+    ASSERT_TRUE(preset.SaveJson(folder / "Pond.oceanpreset"));
+    const GUID lakeGuid = RegisterOceanAsset(folder, folder / "Lake.oceanpreset", "oceanwaterbodyoff");
+    const GUID pondGuid =
+        EngineCore::GetInstance().GetAssetManager().ResolveAssetGuid(folder / "Pond.oceanpreset", "oceanwaterbodyoff");
+    ASSERT_FALSE(lakeGuid.IsNull());
+    ASSERT_FALSE(pondGuid.IsNull());
+
+    ECS::World world;
+    world.AddComponentImmediate(world.CreateEntity(), Components::OceanSurface{});
+    const ECS::EntityHandle box = world.CreateEntity();
+    Components::OceanWaterBody boxBody{};
+    boxBody.MaterialOverride.Set(lakeGuid);
+    world.AddComponentImmediate(box, boxBody);
+    world.AddComponentImmediate(box, Components::WorldTransform{});
+    const ECS::EntityHandle polygon = world.CreateEntity();
+    Components::OceanPolygonWaterBody polygonBody{};
+    polygonBody.MaterialOverride.Set(pondGuid);
+    world.AddComponentImmediate(polygon, polygonBody);
+    world.AddComponentImmediate(polygon, Components::WorldTransform{});
+    Engine::Renderer::RenderServices rs;
+    OceanExtractionSystem system(&rs);
+    system.Update(world, 1.0f / 60.0f);
+    const OceanRenderFeature* feature = rs.GetFeature<OceanRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    ASSERT_TRUE(UpdateUntilLoadsAreTaken(system, world, *feature));
+    const std::weak_ptr<const OceanPresetAsset> lakeData = LoadedAssetData<OceanPresetAsset>(lakeGuid);
+    const std::weak_ptr<const OceanPresetAsset> pondData = LoadedAssetData<OceanPresetAsset>(pondGuid);
+    ASSERT_FALSE(lakeData.expired());
+    ASSERT_FALSE(pondData.expired());
+
+    const ECS::ComponentTypeId boxType = ECS::GetComponentTypeId<Components::OceanWaterBody>();
+    const ECS::ComponentTypeId polygonType = ECS::GetComponentTypeId<Components::OceanPolygonWaterBody>();
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(box, boxType, false));
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(polygon, polygonType, false));
+    system.Update(world, 1.0f / 60.0f);
+    system.Update(world, ReleaseHoldSeconds() * 1.2f);
+    system.Update(world, ReleaseHoldSeconds() * 1.2f);
+    EXPECT_FALSE(lakeData.expired());
+    EXPECT_FALSE(pondData.expired());
+
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(box, boxType, true));
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(polygon, polygonType, true));
+    system.Update(world, 1.0f / 60.0f);
+    EXPECT_EQ(feature->GetInputStats().AssetRequests, 0u);
+}
+
+// While the ocean is drawn, a switched-off water body that names a preset the ocean has not loaded asks for no load.
+TEST_F(OceanSettingsFileNoticeTest, ASwitchedOffWaterBodyThatNamesAnUnloadedPresetAsksForNoLoad)
+{
+    const std::filesystem::path folder = s_Workspace / "OceanWaterBodyOffUnloaded";
+    std::filesystem::create_directories(folder);
+    OceanPresetAsset preset;
+    preset.Set("Surface.ShallowClarityDistance", 4.0);
+    ASSERT_TRUE(preset.SaveJson(folder / "Lake.oceanpreset"));
+    const GUID lakeGuid = RegisterOceanAsset(folder, folder / "Lake.oceanpreset", "oceanwaterbodyoffunloaded");
+    ASSERT_FALSE(lakeGuid.IsNull());
+
+    ECS::World world;
+    world.AddComponentImmediate(world.CreateEntity(), Components::OceanSurface{});
+    Engine::Renderer::RenderServices rs;
+    OceanExtractionSystem system(&rs);
+    system.Update(world, 1.0f / 60.0f);
+    const OceanRenderFeature* feature = rs.GetFeature<OceanRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    ASSERT_TRUE(UpdateUntilLoadsAreTaken(system, world, *feature));
+
+    const ECS::EntityHandle box = world.CreateEntity();
+    Components::OceanWaterBody body{};
+    body.MaterialOverride.Set(lakeGuid);
+    world.AddComponentImmediate(box, body);
+    world.AddComponentImmediate(box, Components::WorldTransform{});
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(box, ECS::GetComponentTypeId<Components::OceanWaterBody>(), false));
+    system.Update(world, 1.0f / 60.0f);
+    EXPECT_EQ(feature->GetInputStats().AssetRequests, 0u);
+}
+
+// The update applies the renderer's preset on each frame. A warm update of an ocean whose renderer binds a preset asks
+// for no heap memory on its thread.
+TEST_F(OceanSettingsFileNoticeTest, AWarmUpdateWithABoundRendererPresetAsksNoHeap)
+{
+    constexpr int kWarmUpdates = 4;
+    constexpr int kCountedUpdates = 8;
+    const OceanFiles files = WriteOceanFiles(s_Workspace / "OceanWarmPreset", "oceanwarmpreset");
+    ECS::World world;
+    const ECS::EntityHandle ocean = world.CreateEntity();
+    world.AddComponentImmediate(ocean, Components::OceanSurface{});
+    world.AddComponentImmediate(ocean, Components::OceanRenderer{});
+    Components::OceanPresetBinding binding{};
+    binding.Preset.Set(files.Preset);
+    world.AddComponentImmediate(ocean, binding);
+    Engine::Renderer::RenderServices rs;
+    OceanExtractionSystem system(&rs);
+    system.Update(world, 1.0f / 60.0f);
+    const OceanRenderFeature* feature = rs.GetFeature<OceanRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    ASSERT_TRUE(UpdateUntilLoadsAreTaken(system, world, *feature));
+    for (int update = 0; update < kWarmUpdates; ++update)
+        system.Update(world, 1.0f / 60.0f);
+    uint64_t heapRequests = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        for (int update = 0; update < kCountedUpdates; ++update)
+            system.Update(world, 1.0f / 60.0f);
+        heapRequests = scope.Count();
+    }
+    EXPECT_EQ(feature->GetLodCountLimit(), 3u);
+
+    RecordProperty("HeapRequestsOfTheCountedUpdates", static_cast<int>(heapRequests));
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(heapRequests, 0u);
+}
+
 // Every ocean file type that the registry finds by a scan gets a record of its own type.
 TEST_F(OceanSettingsFileNoticeTest, OceanFilesFoundByAScanAreTypedByTheirExtension)
 {
@@ -5318,6 +7198,216 @@ TEST_F(OceanSettingsFileNoticeTest, ADepthCacheSourceWithNoAssetLogsOneErrorWith
                                                    "again in its inspector, or choose a .oceandepth file in its "
                                                    "Cache Asset field"),
               1u);
+}
+
+TEST(OceanQueryTests, CopyWaterPlaneSnapshotExtractsOceanStateAndClearsWhenAbsent)
+{
+    OceanRenderFeature feature;
+    feature.SetHasOcean(true);
+
+    OceanParamsGPU params{};
+    params.SeaLevel = 14.5f;
+    params.DeepColor = ColorLinear(0.04f, 0.09f, 0.24f, 1.0f);
+    params.SubSurfaceShallowCol = ColorLinear(0.35f, 0.72f, 0.65f, 1.0f);
+    feature.SetParams(params);
+    feature.SetAnchor(OceanAnchor{3, -2});
+
+    OceanRenderFeature::WaterBodyBox box{};
+    box.CenterXZ = Mathematics::Vector2(10.0f, -15.0f);
+    box.HalfExtentXZ = Mathematics::Vector2(25.0f, 12.0f);
+    box.Drawn = true;
+    feature.SetWaterBodies({box}, true);
+
+    OceanRenderFeature::WaterBodyPolygon poly{};
+    poly.PointCount = 4u;
+    poly.PointsXZ[0] = Mathematics::Vector2(0.0f, 0.0f);
+    poly.PointsXZ[1] = Mathematics::Vector2(8.0f, 0.0f);
+    poly.PointsXZ[2] = Mathematics::Vector2(8.0f, 6.0f);
+    poly.PointsXZ[3] = Mathematics::Vector2(0.0f, 6.0f);
+    poly.Drawn = true;
+    feature.SetWaterBodyPolygons({poly});
+
+    OceanWaterMaterialGPU mat{};
+    mat.Bounds = Mathematics::Vector4(-5.0f, -5.0f, 5.0f, 5.0f);
+    mat.Deep = ColorLinear(0.08f, 0.22f, 0.18f, 1.0f);
+    mat.Shallow = ColorLinear(0.30f, 0.60f, 0.50f, 1.0f);
+    mat.Priority = 7;
+    feature.SetWaterMaterials({mat});
+
+    OceanRenderFeature::WaterPlaneSnapshot snap{};
+    feature.CopyWaterPlaneSnapshot(snap);
+    EXPECT_TRUE(snap.HasOcean);
+    EXPECT_TRUE(snap.ConstrainSurface);
+    EXPECT_FLOAT_EQ(snap.SeaLevel, 14.5f);
+    EXPECT_FLOAT_EQ(snap.DeepColor.b, 0.24f);
+    EXPECT_FLOAT_EQ(snap.ShallowColor.g, 0.72f);
+    EXPECT_EQ(snap.Anchor.SectorX, 3);
+    EXPECT_EQ(snap.Anchor.SectorZ, -2);
+    ASSERT_EQ(snap.WaterBodies.size(), 1u);
+    EXPECT_FLOAT_EQ(snap.WaterBodies[0].CenterXZ.x, 10.0f);
+    ASSERT_EQ(snap.WaterBodyPolygons.size(), 1u);
+    EXPECT_EQ(snap.WaterBodyPolygons[0].PointCount, 4u);
+    ASSERT_EQ(snap.WaterMaterials.size(), 1u);
+    EXPECT_EQ(snap.WaterMaterials[0].Priority, 7);
+
+    // Turning ocean off clears all snapshot collections cleanly.
+    feature.SetHasOcean(false);
+    feature.CopyWaterPlaneSnapshot(snap);
+    EXPECT_FALSE(snap.HasOcean);
+    EXPECT_TRUE(snap.WaterBodies.empty());
+    EXPECT_TRUE(snap.WaterBodyPolygons.empty());
+    EXPECT_TRUE(snap.WaterMaterials.empty());
+}
+
+TEST(OceanQueryTests, CopyWaterPlaneSnapshotIsThreadSafeUnderConcurrentUpdates)
+{
+    OceanRenderFeature feature;
+    feature.SetHasOcean(true);
+
+    std::atomic<bool> done{false};
+    std::thread writer([&feature, &done]() {
+        for (int i = 0; i < 400; ++i)
+        {
+            OceanParamsGPU p{};
+            p.SeaLevel = static_cast<float>(i);
+            feature.SetParams(p);
+
+            OceanRenderFeature::WaterBodyBox b{};
+            b.CenterXZ = Mathematics::Vector2(static_cast<float>(i), 0.0f);
+            b.HalfExtentXZ = Mathematics::Vector2(4.0f, 4.0f);
+            feature.SetWaterBodies({b}, (i & 1) != 0);
+
+            OceanWaterMaterialGPU m{};
+            m.Priority = i;
+            feature.SetWaterMaterials({m});
+        }
+        done.store(true, std::memory_order_release);
+    });
+
+    OceanRenderFeature::WaterPlaneSnapshot snap{};
+    uint32 reads = 0u;
+    while (!done.load(std::memory_order_acquire) || reads < 64u)
+    {
+        feature.CopyWaterPlaneSnapshot(snap);
+        EXPECT_TRUE(snap.HasOcean);
+        EXPECT_GE(snap.SeaLevel, 0.0f);
+        ++reads;
+    }
+    writer.join();
+    EXPECT_GE(reads, 64u);
+}
+
+TEST(OceanQueryTests, WaterPlaneChangeSerialBumpsOnlyOnWaterPlaneMutations)
+{
+    OceanRenderFeature feature;
+    uint64_t serial = feature.GetWaterPlaneChangeSerial();
+    EXPECT_EQ(serial, 1u);
+
+    // Repeating unchanged state keeps the serial fixed (lock-free steady frames).
+    feature.SetHasOcean(false);
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), serial);
+
+    feature.SetHasOcean(true);
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), ++serial);
+    feature.SetHasOcean(true);
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), serial);
+
+    // Time-only SetParams ticks must not bump the water-plane serial.
+    OceanParamsGPU params = feature.GetParams();
+    params.Time = 42.0f;
+    feature.SetParams(params);
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), serial);
+
+    params.SeaLevel = 8.25f;
+    feature.SetParams(params);
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), ++serial);
+    feature.SetParams(params);
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), serial);
+
+    params.DeepColor = ColorLinear(0.02f, 0.05f, 0.15f, 1.0f);
+    feature.SetParams(params);
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), ++serial);
+
+    params.SubSurfaceShallowCol = ColorLinear(0.20f, 0.65f, 0.55f, 1.0f);
+    feature.SetParams(params);
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), ++serial);
+
+    feature.SetAnchor(OceanAnchor{0, 0});
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), serial);
+    feature.SetAnchor(OceanAnchor{2, -1});
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), ++serial);
+    feature.SetAnchor(OceanAnchor{2, -1});
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), serial);
+
+    OceanRenderFeature::WaterBodyBox box{};
+    box.CenterXZ = Mathematics::Vector2(10.0f, 12.0f);
+    box.HalfExtentXZ = Mathematics::Vector2(6.0f, 4.0f);
+    box.Drawn = true;
+    feature.SetWaterBodies({box}, true);
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), ++serial);
+    feature.SetWaterBodies({box}, true);
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), serial);
+
+    OceanRenderFeature::WaterBodyPolygon poly{};
+    poly.PointCount = 3u;
+    poly.PointsXZ[0] = Mathematics::Vector2(0.0f, 0.0f);
+    poly.PointsXZ[1] = Mathematics::Vector2(4.0f, 0.0f);
+    poly.PointsXZ[2] = Mathematics::Vector2(4.0f, 4.0f);
+    poly.Drawn = true;
+    feature.SetWaterBodyPolygons({poly});
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), ++serial);
+    feature.SetWaterBodyPolygons({poly});
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), serial);
+
+    OceanWaterMaterialGPU mat{};
+    mat.Bounds = Mathematics::Vector4(-2.0f, -2.0f, 2.0f, 2.0f);
+    mat.Deep = ColorLinear(0.05f, 0.25f, 0.20f, 1.0f);
+    mat.Shallow = ColorLinear(0.20f, 0.70f, 0.60f, 1.0f);
+    mat.Priority = 3;
+    feature.SetWaterMaterials({mat});
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), ++serial);
+    feature.SetWaterMaterials({mat});
+    EXPECT_EQ(feature.GetWaterPlaneChangeSerial(), serial);
+}
+
+// The light under water counts the first four boxes of air. A fifth is named in the log once, and again after the count
+// has fitted; a water that takes no light has no use for the boxes and says nothing.
+TEST(OceanQueryTests, AFifthBoxOfAirIsReportedOnceWhileTheWaterTakesLight)
+{
+    ECS::World world;
+    const ECS::EntityHandle sea = world.CreateEntity();
+    world.AddComponentImmediate(sea, Components::OceanSurface{});
+    std::vector<ECS::EntityHandle> rooms;
+    const auto addRoom = [&]()
+    {
+        const ECS::EntityHandle room = world.CreateEntity();
+        world.AddComponentImmediate(room, Components::OceanUnderwaterExclusionVolume{});
+        world.AddComponentImmediate(room, Components::WorldTransform{});
+        rooms.push_back(room);
+    };
+    for (int i = 0; i < 5; ++i)
+        addRoom();
+    Engine::Renderer::RenderServices rs;
+    OceanExtractionSystem system(&rs);
+    std::vector<std::string> lines;
+    const auto reports = [&](int updates)
+    {
+        lines.clear();
+        {
+            TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+            for (int update = 0; update < updates; ++update)
+                system.Update(world, 1.0f / 60.0f);
+            Logger::Log::Flush();
+        }
+        return TestLog::CountLinesContaining(lines, "underwater exclusion volumes");
+    };
+    EXPECT_EQ(reports(2), 0u) << "the water takes no light";
+    world.GetComponentForWrite<Components::OceanSurface>(sea)->UnderwaterLightAttenuation = {0.3f, 0.1f, 0.12f, 1.0f};
+    EXPECT_EQ(reports(3), 1u) << "the fifth box, once";
+    world.DestroyEntityImmediate(rooms.back());
+    EXPECT_EQ(reports(2), 0u) << "four boxes fit";
+    addRoom();
+    EXPECT_EQ(reports(2), 1u) << "a fifth box again";
 }
 
 } // namespace

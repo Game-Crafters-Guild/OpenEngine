@@ -18,9 +18,15 @@
 #include "Engine/Rendering/CascadeShadowCache.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/ShadowMapRenderFeature.h"
 #include "Engine/Rendering/WorldDrawBuilder.h"
 #include "Engine/Rendering/WorldDrawTypes.h"
 #include "Mathematics/Matrix4x4.h"
+#include "Mathematics/MatrixOps.h"
+#include "Rendering/Core/Device.h"
+#include "Rendering/Core/GPUScene.h"
+#include "ShadowMapRenderFeatureTestAccess.h"
+#include "SharedHeadlessDevice.h"
 
 #include <gtest/gtest.h>
 
@@ -184,9 +190,8 @@ CascadeShadowCache::Decision EvaluateCascade(RenderServices& rs, CascadeShadowCa
                                              Rendering::ViewId view, CascadeRenderInputs& in,
                                              uint64_t frame)
 {
-    const CascadeShadowCache::CasterEpochs epochs = cache.TrackCasterChanges(
-        view, 0u, kWorld, rs.ReadShadowCasterChanges(kWorld),
-        in.LightVP, in.Resolution);
+    const CascadeShadowCache::CasterEpochs epochs =
+        cache.TrackCasterChanges(view, 0u, in, rs.ReadShadowCasterChanges(kWorld), {});
     in.CasterEpoch = epochs.Content;
     in.DeformationEpoch = epochs.Deformation;
     const CascadeShadowCache::Decision decision =
@@ -244,7 +249,7 @@ TEST(VertexModifierContentInvalidation, DerivationListsEveryDeformingCasterOfThe
     WorldDrawBuilder builder(nullptr);
     builder.BeginFrame();
     builder.Submit(std::span<const WorldSubmissionRecord>(records));
-    builder.BuildBatchKeys(rs.GetMeshGPURegistry(), /*materialColorClass=*/{}, /*materialIndexGeneration=*/0u);
+    builder.BuildBatchKeys(rs.GetMeshGPURegistry(), /*materialColorClass=*/{}, /*drawnStateGeneration=*/0u);
 
     const std::span<const uint32_t> casters = builder.GetDeformingCasterInstances(kView);
     ASSERT_EQ(casters.size(), 2u);
@@ -256,7 +261,7 @@ TEST(VertexModifierContentInvalidation, DerivationListsEveryDeformingCasterOfThe
     const uint64_t setWithBoth = builder.GetDeformingCasterSetHash(kView);
     builder.BeginFrame();
     builder.Submit(std::span<const WorldSubmissionRecord>(records, 3u));
-    builder.BuildBatchKeys(rs.GetMeshGPURegistry(), /*materialColorClass=*/{}, /*materialIndexGeneration=*/0u);
+    builder.BuildBatchKeys(rs.GetMeshGPURegistry(), /*materialColorClass=*/{}, /*drawnStateGeneration=*/0u);
     ASSERT_EQ(builder.GetDeformingCasterInstances(kView).size(), 1u);
     EXPECT_NE(builder.GetDeformingCasterSetHash(kView), setWithBoth);
 
@@ -265,9 +270,75 @@ TEST(VertexModifierContentInvalidation, DerivationListsEveryDeformingCasterOfThe
     const WorldSubmissionRecord reordered[] = {records[3], records[2], records[1], records[0]};
     builder.BeginFrame();
     builder.Submit(std::span<const WorldSubmissionRecord>(reordered));
-    builder.BuildBatchKeys(rs.GetMeshGPURegistry(), /*materialColorClass=*/{}, /*materialIndexGeneration=*/0u);
+    builder.BuildBatchKeys(rs.GetMeshGPURegistry(), /*materialColorClass=*/{}, /*drawnStateGeneration=*/0u);
     ASSERT_EQ(builder.GetDeformingCasterInstances(kView).size(), 2u);
     EXPECT_EQ(builder.GetDeformingCasterSetHash(kView), setWithBoth);
+}
+
+// A cascade fit by an orthographic light projection that covers x and y in [center - 10, center + 10].
+GameEngine::Mathematics::Matrix4x4 OrthoLightAt(float centerX)
+{
+    constexpr float kHalfWidth = 10.0f;
+    constexpr float kHalfDepth = 50.0f;
+    return GameEngine::Mathematics::MakeOrthographicLH_ZO_ReverseZ(centerX - kHalfWidth, centerX + kHalfWidth,
+                                                                   -kHalfWidth, kHalfWidth, -kHalfDepth, kHalfDepth);
+}
+
+// The declare site hands the cache the view's deforming casters and their GPU scene rows: a sway moves only the
+// cascade that holds the swaying caster.
+TEST(VertexModifierContentInvalidation, ASwayMovesOnlyTheCascadeThatHoldsTheDeformingCasterOfTheView)
+{
+    using GameEngine::Engine::Renderer::CascadeFrameData;
+    using GameEngine::Engine::Renderer::ShadowMapRenderFeatureTestAccess;
+    Rendering::DeviceDesc deviceDesc{};
+#if defined(__APPLE__)
+    deviceDesc.preferredAPI = Rendering::GraphicsAPI::Metal;
+#else
+    deviceDesc.preferredAPI = Rendering::GraphicsAPI::Vulkan;
+#endif
+    deviceDesc.enableDebugLayer = false;
+    deviceDesc.enableDynamicRendering = true;
+    auto device = CreateTestDevice(deviceDesc);
+    if (!device)
+        GTEST_SKIP() << "No headless GPU device available";
+    {
+        RenderServices rs;
+        ASSERT_TRUE(rs.Initialize(device.get()));
+        const Rendering::ViewId view = MakeView(rs, kWorld);
+        Rendering::GPUInstance row{};
+        row.boundingRadius = 1.0f;
+        const uint32_t treeRow = rs.GetGPUScene()->AddInstance(row);
+        ASSERT_NE(treeRow, Rendering::GPUScene::kInvalidInstanceIndex);
+
+        // Cascade 0 holds the tree at the origin; cascade 1 covers x in [490, 510].
+        CascadeFrameData fd{};
+        fd.NumCascades = 2;
+        fd.LightVP[0] = fd.LightVPRel[0] = OrthoLightAt(0.0f);
+        fd.LightVP[1] = fd.LightVPRel[1] = OrthoLightAt(500.0f);
+        CascadeShadowCache cache;
+        for (uint32_t c = 0; c < fd.NumCascades; ++c)
+        {
+            const CascadeRenderInputs in =
+                ShadowMapRenderFeatureTestAccess::BuildCascadeCacheInputs(rs, view, fd, c, false, cache);
+            cache.OnRendered(view, c, in);
+        }
+
+        const Material wind = MakeMaterial(Rendering::MaterialKeyword::HasVertexMod);
+        WorldSubmissionRecord rec = MakeRecord(view, wind, /*castsShadows=*/true);
+        rec.instanceIndex = treeRow;
+        rs.SubmitWorldSubmissions(std::span<const WorldSubmissionRecord>(&rec, 1u));
+        rs.BuildWorldBatchKeys();
+        ASSERT_TRUE(rs.ReadShadowCasterChanges(kWorld).VertexDeformation);
+
+        const CascadeRenderInputs near =
+            ShadowMapRenderFeatureTestAccess::BuildCascadeCacheInputs(rs, view, fd, 0, false, cache);
+        const CascadeRenderInputs far =
+            ShadowMapRenderFeatureTestAccess::BuildCascadeCacheInputs(rs, view, fd, 1, false, cache);
+        EXPECT_EQ(near.DeformationEpoch, rs.ReadShadowCasterChanges(kWorld).Version) << "the tree sways in cascade 0";
+        EXPECT_NE(far.DeformationEpoch, near.DeformationEpoch) << "no deforming caster reaches cascade 1";
+        rs.Shutdown();
+    }
+    device->Shutdown();
 }
 
 TEST(VertexModifierContentInvalidation, DeformerIsScopedToItsWorld)

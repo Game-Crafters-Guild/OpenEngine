@@ -5,11 +5,14 @@
 #include "Components/RenderLayerMaskReflectionTraits.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/FieldAccess.h"
+#include "FileSystem/FileSystem.h"
+#include "Types/Fnv1a.h"
 #include <cctype>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
-#include <fstream>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <nlohmann/json.hpp>
@@ -124,7 +127,35 @@ bool WriteColors(const ECS::FieldInfo& field, const OceanPresetValue& value, std
     return true;
 }
 
-bool WriteFieldValue(const ECS::FieldInfo& field, const OceanPresetValue& value,
+// The asset id that `value` names when it is text: the hexadecimal digits of the id with any dashes, or empty text for
+// the null id. Nothing for other text and other values.
+std::optional<GUID> AssetIdOf(const OceanPresetValue& value)
+{
+    const auto* text = std::get_if<std::string>(&value);
+    if (!text)
+        return std::nullopt;
+    constexpr size_t kGuidHexDigits = GUID::kSize * 2u;
+    std::string digits = *text;
+    digits.erase(std::remove(digits.begin(), digits.end(), '-'), digits.end());
+    if (!digits.empty() && (digits.size() != kGuidHexDigits || !std::all_of(digits.begin(), digits.end(),
+        [](unsigned char character) { return std::isxdigit(character) != 0; })))
+        return std::nullopt;
+    return digits.empty() ? GUID::Null() : GUID(digits);
+}
+
+// A preset path is "<prefix>.<field name>".
+constexpr std::string_view kPathSeparator = ".";
+
+// HashStringId of "<prefix>.". Apply hashes each field name on from it, so it builds no path text.
+constexpr StringId PrefixIdentifier(std::string_view prefix)
+{
+    return Hashing::Fnv1a64(kPathSeparator, HashStringId(prefix));
+}
+
+static_assert(Hashing::Fnv1a64(std::string_view("Name"), PrefixIdentifier("Renderer")) == HashStringId("Renderer.Name"),
+              "Apply needs HashStringId of a path to continue from the hash of the path's first part");
+
+bool WriteFieldValue(const ECS::FieldInfo& field, const OceanPresetValue& value, const std::optional<GUID>& assetId,
                      std::byte* component, size_t componentBytes)
 {
     if (static_cast<size_t>(field.Offset) + field.Size > componentBytes)
@@ -148,17 +179,7 @@ bool WriteFieldValue(const ECS::FieldInfo& field, const OceanPresetValue& value,
     case FieldTypeId::Double: return WriteNumbers<double>(field, value, bytes);
     case FieldTypeId::Color: return WriteColors(field, value, bytes);
     case FieldTypeId::AssetGuid:
-        if (const auto* text = std::get_if<std::string>(&value); text && field.Size == sizeof(GUID))
-        {
-            constexpr size_t kGuidHexDigits = GUID::kSize * 2u;
-            std::string digits = *text;
-            digits.erase(std::remove(digits.begin(), digits.end(), '-'), digits.end());
-            if (!digits.empty() && (digits.size() != kGuidHexDigits || !std::all_of(digits.begin(), digits.end(),
-                [](unsigned char character) { return std::isxdigit(character) != 0; }))) return false;
-            const GUID guid = digits.empty() ? GUID::Null() : GUID(digits);
-            return ECS::WriteFieldElement(field, bytes, 0u, guid);
-        }
-        return false;
+        return assetId && field.Size == sizeof(GUID) && ECS::WriteFieldElement(field, bytes, 0u, *assetId);
     case FieldTypeId::String:
         if (const auto* stringValue = std::get_if<std::string>(&value))
         {
@@ -189,42 +210,47 @@ OceanPresetValue FromJson(const nlohmann::json& value)
 }
 } // namespace
 
+OceanPresetAsset::Entry::Entry(std::string fieldPath, OceanPresetValue value)
+    : FieldPath(std::move(fieldPath)), Value(std::move(value)), AssetId(AssetIdOf(Value))
+{
+}
+
 void OceanPresetAsset::Set(std::string fieldPath, OceanPresetValue value)
 {
     const StringId fieldIdentifier = HashStringId(fieldPath);
-    m_Values[std::move(fieldPath)] = Entry{std::move(value), fieldIdentifier};
+    m_Values.InsertOrAssign(fieldIdentifier, Entry(std::move(fieldPath), std::move(value)));
     ++Revision;
 }
 
 bool OceanPresetAsset::Remove(std::string_view fieldPath)
 {
-    const size_t removed = m_Values.erase(std::string(fieldPath));
+    const bool removed = m_Values.Erase(HashStringId(fieldPath));
     if (removed)
         ++Revision;
-    return removed != 0u;
+    return removed;
 }
 
 const OceanPresetValue* OceanPresetAsset::Find(std::string_view fieldPath) const
 {
-    const auto found = m_Values.find(std::string(fieldPath));
-    return found == m_Values.end() ? nullptr : &found->second.Value;
+    const Entry* entry = m_Values.Find(HashStringId(fieldPath));
+    return entry ? &entry->Value : nullptr;
 }
 
 bool OceanPresetAsset::SaveJson(const std::filesystem::path& path, std::string* error) const
 {
     nlohmann::json values = nlohmann::json::object();
-    for (const auto& [key, entry] : m_Values)
-        values[key] = ToJson(entry.Value);
+    for (const auto& [fieldIdentifier, entry] : m_Values)
+        values[entry.FieldPath] = ToJson(entry.Value);
     nlohmann::json document{{"FormatVersion", kFormatVersion},
                             {"Revision", Revision}, {"Values", std::move(values)}};
-    std::ofstream stream(path, std::ios::trunc);
-    if (!stream)
+    // The whole text is made first, and a new file takes the place of the old one, so a write that fails keeps the old
+    // file whole.
+    if (!FileSystem::ReplaceFileContents(path, document.dump(2) + "\n"))
     {
-        SetOceanPresetError(error, "failed to open ocean preset for writing");
+        SetOceanPresetError(error, "failed to write ocean preset");
         return false;
     }
-    stream << document.dump(2) << '\n';
-    return static_cast<bool>(stream);
+    return true;
 }
 
 bool OceanPresetAsset::ParseJson(std::string_view text, std::string* error)
@@ -241,12 +267,12 @@ bool OceanPresetAsset::ParseJson(std::string_view text, std::string* error)
         SetOceanPresetError(error, "unsupported or malformed ocean preset");
         return false;
     }
-    std::unordered_map<std::string, Entry> loaded;
+    FlatMap<StringId, Entry> loaded;
     for (auto it = document["Values"].begin(); it != document["Values"].end(); ++it)
     {
         if (it.value().is_object() || it.value().is_null())
             continue;
-        loaded[it.key()] = Entry{FromJson(it.value()), HashStringId(it.key())};
+        loaded.InsertOrAssign(HashStringId(it.key()), Entry(it.key(), FromJson(it.value())));
     }
     m_Values = std::move(loaded);
     Revision = document.value("Revision", Revision + 1u);
@@ -263,22 +289,15 @@ uint32 OceanPresetAsset::Apply(std::string_view prefix, ECS::ComponentTypeId typ
     const std::span<const StringId> overridden =
         CollectOverriddenFields(overrides, overriddenStorage);
     const std::span<const ECS::FieldInfo> fields = ECS::ComponentFieldRegistry::Get(typeId);
+    const StringId prefixIdentifier = PrefixIdentifier(prefix);
     uint32 applied = 0u;
-    // One path buffer for every field: it stops allocating once it holds the longest.
-    std::string fieldPath(prefix);
-    fieldPath += '.';
-    const size_t rootLength = fieldPath.size();
     for (const ECS::FieldInfo& field : fields)
     {
-        fieldPath.resize(rootLength);
-        fieldPath += field.Name;
-        const auto found = m_Values.find(fieldPath);
-        if (found == m_Values.end() ||
-            std::ranges::find(overridden, found->second.FieldIdentifier) != overridden.end())
-        {
+        const StringId fieldIdentifier = Hashing::Fnv1a64(field.Name, prefixIdentifier);
+        const Entry* entry = m_Values.Find(fieldIdentifier);
+        if (!entry || std::ranges::find(overridden, fieldIdentifier) != overridden.end())
             continue;
-        }
-        if (WriteFieldValue(field, found->second.Value,
+        if (WriteFieldValue(field, entry->Value, entry->AssetId,
                             static_cast<std::byte*>(component), componentBytes))
         {
             ++applied;
@@ -294,34 +313,6 @@ std::span<const Components::OceanPresetOverride> PresetOverridesOf(const ECS::Wo
     if (!binding)
         return {};
     return binding->Overrides;
-}
-
-void OceanPresetInstance::SetOverride(std::string fieldPath, OceanPresetValue value)
-{
-    m_Overrides[std::move(fieldPath)] = std::move(value);
-}
-
-bool OceanPresetInstance::ResetField(std::string_view fieldPath)
-{
-    return m_Overrides.erase(std::string(fieldPath)) != 0u;
-}
-
-void OceanPresetInstance::ResetAll()
-{
-    m_Overrides.clear();
-}
-
-bool OceanPresetInstance::IsOverridden(std::string_view fieldPath) const
-{
-    return m_Overrides.find(std::string(fieldPath)) != m_Overrides.end();
-}
-
-const OceanPresetValue* OceanPresetInstance::Resolve(std::string_view fieldPath) const
-{
-    const auto overrideValue = m_Overrides.find(std::string(fieldPath));
-    if (overrideValue != m_Overrides.end())
-        return &overrideValue->second;
-    return m_Base ? m_Base->Find(fieldPath) : nullptr;
 }
 
 } // namespace GameEngine::Ocean

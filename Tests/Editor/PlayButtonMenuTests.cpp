@@ -186,4 +186,21 @@ TEST_F(PlayButtonMenuTest, AudioEnabledItemWorksWithoutAnAudioSystem)
     EXPECT_TRUE(mutedMenu[0].State().Enabled);
 }
 
+TEST_F(PlayButtonMenuTest, ScriptMuteDoesNotChangeAudioEnabledMenuOrPreference)
+{
+    Audio::AudioSystem audio(m_Assets);
+    EXPECT_TRUE(Editor::AudioEnabledSettings::ApplySaved(&audio));
+    audio.SetScriptMuted(true);
+
+    EXPECT_TRUE(audio.IsScriptMuted());
+    EXPECT_FALSE(audio.IsMasterMuted());
+    EXPECT_TRUE(Editor::AudioEnabledSettings::IsEnabled(&audio));
+    EXPECT_FALSE(SavedAudioEnabledPreference().has_value());
+
+    const std::vector<ContextMenuManipulator::Item> items = Editor::PlayButtonMenuItems(&audio, {});
+    ASSERT_EQ(items.size(), 1u);
+    EXPECT_EQ(items[0].IconPath, EditorIcons::kAudioEnabled);
+    EXPECT_TRUE(items[0].State().Checked);
+}
+
 } // namespace

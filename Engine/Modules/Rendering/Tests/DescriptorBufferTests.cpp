@@ -10,6 +10,7 @@
 #include <memory>
 #include <set>
 #include <span>
+#include <utility>
 #include <vector>
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/DescriptorWriter.h"
@@ -331,6 +332,412 @@ TEST_F(DescriptorBufferFixture, Pool_SpillWarningNamesTheExhaustedRegion)
     sinkPtr->UnregisterCallback(callbackId);
 }
 
+#if RENDERING_HAS_SHADERC
+namespace
+{
+constexpr uint32_t kTrackedBindPoints = 2; // VK_PIPELINE_BIND_POINT_GRAPHICS (0) and _COMPUTE (1)
+constexpr uint32_t kTrackedSets = 8;
+
+// The descriptor-buffer state that the validation layer keeps for one command buffer. A buffer bind
+// makes every offset set before it invalid. A set reads valid descriptors only when an offset call
+// after the last buffer bind sets it.
+struct DescriptorBufferBindModel
+{
+    struct SetOffset
+    {
+        bool Valid = false;
+        uint32_t BufferIndex = 0;
+        VkDeviceSize Offset = 0;
+    };
+    std::vector<VkDeviceAddress> BufferAddresses;
+    std::array<std::array<SetOffset, kTrackedSets>, kTrackedBindPoints> Offsets{};
+    // The bind point and set number of each offset call since the last buffer bind, in call order.
+    std::vector<std::pair<VkPipelineBindPoint, uint32_t>> SetsSinceBufferBind;
+    uint32_t BufferBindCalls = 0;
+    uint32_t OffsetCalls = 0;
+
+    // The descriptor address that `set` reads at `bindPoint`, or 0 when its offset is not valid.
+    VkDeviceAddress SetAddress(VkPipelineBindPoint bindPoint, uint32_t set) const
+    {
+        const SetOffset& entry = Offsets[bindPoint][set];
+        if (!entry.Valid || entry.BufferIndex >= BufferAddresses.size())
+            return 0;
+        return BufferAddresses[entry.BufferIndex] + entry.Offset;
+    }
+};
+
+DescriptorBufferBindModel* s_BindModel = nullptr;
+PFN_vkCmdBindDescriptorBuffersEXT s_DeviceBindDescriptorBuffers = nullptr;
+PFN_vkCmdSetDescriptorBufferOffsetsEXT s_DeviceSetDescriptorBufferOffsets = nullptr;
+
+VKAPI_ATTR void VKAPI_CALL ModelBindDescriptorBuffers(VkCommandBuffer commandBuffer, uint32_t bufferCount,
+                                                      const VkDescriptorBufferBindingInfoEXT* bindingInfos)
+{
+    ++s_BindModel->BufferBindCalls;
+    s_BindModel->BufferAddresses.clear();
+    for (uint32_t i = 0; i < bufferCount; ++i)
+        s_BindModel->BufferAddresses.push_back(bindingInfos[i].address);
+    for (auto& bindPoint : s_BindModel->Offsets)
+        bindPoint.fill({});
+    s_BindModel->SetsSinceBufferBind.clear();
+    s_DeviceBindDescriptorBuffers(commandBuffer, bufferCount, bindingInfos);
+}
+
+VKAPI_ATTR void VKAPI_CALL ModelSetDescriptorBufferOffsets(VkCommandBuffer commandBuffer, VkPipelineBindPoint bindPoint,
+                                                           VkPipelineLayout layout, uint32_t firstSet, uint32_t setCount,
+                                                           const uint32_t* bufferIndices, const VkDeviceSize* offsets)
+{
+    ++s_BindModel->OffsetCalls;
+    for (uint32_t i = 0; i < setCount; ++i)
+    {
+        s_BindModel->Offsets[bindPoint][firstSet + i] = {true, bufferIndices[i], offsets[i]};
+        s_BindModel->SetsSinceBufferBind.emplace_back(bindPoint, firstSet + i);
+    }
+    s_DeviceSetDescriptorBufferOffsets(commandBuffer, bindPoint, layout, firstSet, setCount, bufferIndices, offsets);
+}
+
+// Routes the device's descriptor-buffer bind commands through `model` and on to the driver while it lives.
+class ScopedDescriptorBufferBindModel
+{
+  public:
+    ScopedDescriptorBufferBindModel(VulkanDevice& device, DescriptorBufferBindModel& model) : m_Device(device)
+    {
+        s_BindModel = &model;
+        s_DeviceBindDescriptorBuffers = device.m_FpCmdBindDescriptorBuffersEXT;
+        s_DeviceSetDescriptorBufferOffsets = device.m_FpCmdSetDescriptorBufferOffsetsEXT;
+        device.m_FpCmdBindDescriptorBuffersEXT = &ModelBindDescriptorBuffers;
+        device.m_FpCmdSetDescriptorBufferOffsetsEXT = &ModelSetDescriptorBufferOffsets;
+    }
+    ~ScopedDescriptorBufferBindModel()
+    {
+        m_Device.m_FpCmdBindDescriptorBuffersEXT = s_DeviceBindDescriptorBuffers;
+        m_Device.m_FpCmdSetDescriptorBufferOffsetsEXT = s_DeviceSetDescriptorBufferOffsets;
+        s_BindModel = nullptr;
+    }
+    ScopedDescriptorBufferBindModel(const ScopedDescriptorBufferBindModel&) = delete;
+    ScopedDescriptorBufferBindModel& operator=(const ScopedDescriptorBufferBindModel&) = delete;
+
+  private:
+    VulkanDevice& m_Device;
+};
+
+constexpr const char* kTwoSetComputeShader = R"(
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) readonly buffer Source { uint source[]; };
+layout(set = 1, binding = 0) writeonly buffer Target { uint target[]; };
+void main()
+{
+    target[0] = source[0];
+}
+)";
+
+constexpr const char* kFullscreenVertexShader = R"(
+#version 450
+void main()
+{
+    const vec2 corner = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+    gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+
+constexpr const char* kSetZeroColorFragmentShader = R"(
+#version 450
+layout(set = 0, binding = 0) readonly buffer Color { vec4 color; };
+layout(location = 0) out vec4 outColor;
+void main()
+{
+    outColor = color;
+}
+)";
+
+DescriptorSetLayoutDesc OneStorageBufferLayout(uint32_t stages)
+{
+    DescriptorBinding binding{};
+    binding.binding = 0;
+    binding.type = DescriptorType::StorageBuffer;
+    binding.count = 1;
+    binding.shaderStages = stages;
+    DescriptorSetLayoutDesc layout{};
+    layout.bindings.push_back(binding);
+    return layout;
+}
+
+DescriptorSetHandle CreatePerFrameSet(IDevice& device, const DescriptorSetLayoutDesc& layout, const char* debugName)
+{
+    DescriptorSetDesc desc{};
+    desc.layout = layout;
+    desc.transient = true;
+    desc.debugName = debugName;
+    return device.CreateDescriptorSet(desc);
+}
+
+// Creates per-frame sets of `layout` until one lands outside `primaryBuffer`, and returns that set.
+DescriptorSetHandle CreatePerFrameSetPastTheRegion(IDevice& device, VulkanDevice& vk, const DescriptorSetLayoutDesc& layout,
+                                                   VkBuffer primaryBuffer)
+{
+    constexpr uint32_t kMaxSets = 1u << 16; // 256 KiB region over the 4-byte smallest descriptor
+    for (uint32_t i = 0; i < kMaxSets; ++i)
+    {
+        const DescriptorSetHandle set = CreatePerFrameSet(device, layout, "SpillFill");
+        const auto lookup = vk.LookupDescriptorBufferSet(set);
+        if (lookup.Found && lookup.alloc.Buffer != primaryBuffer)
+            return set;
+    }
+    return {};
+}
+
+PipelineHandle CreateTwoSetComputePipeline(IDevice& device, const DescriptorSetLayoutDesc& layout)
+{
+    PipelineDesc desc{};
+    desc.type = PipelineType::Compute;
+    desc.computeShader = Tests::CompileGlsl(kTwoSetComputeShader, shaderc_compute_shader, "two-set.comp");
+    desc.descriptorSetLayouts = {layout, layout};
+    desc.debugName = "SpillBind.Compute";
+    return desc.computeShader.empty() ? PipelineHandle{} : device.CreatePipeline(desc);
+}
+
+PipelineHandle CreateSetZeroGraphicsPipeline(IDevice& device, const DescriptorSetLayoutDesc& layout)
+{
+    PipelineDesc desc{};
+    desc.type = PipelineType::Graphics;
+    desc.vertexShader = Tests::CompileGlsl(kFullscreenVertexShader, shaderc_vertex_shader, "fullscreen.vert");
+    desc.pixelShader = Tests::CompileGlsl(kSetZeroColorFragmentShader, shaderc_fragment_shader, "set-zero-color.frag");
+    desc.descriptorSetLayouts = {layout};
+    desc.colorAttachmentFormats.push_back(static_cast<uint32_t>(TextureFormat::RGBA8_UNORM));
+    desc.AddDynamicState(DynamicState::Viewport);
+    desc.AddDynamicState(DynamicState::Scissor);
+    desc.debugName = "SpillBind.Graphics";
+    if (desc.vertexShader.empty() || desc.pixelShader.empty())
+        return {};
+    return device.CreatePipeline(desc);
+}
+} // namespace
+
+// A set that lands in a spill block makes the command list bind the buffer array again, and that bind
+// makes every offset set before it invalid. Gate, as the validation layer checks at the dispatch and
+// the next draw: every set still bound on either bind point reads its own descriptors.
+TEST_F(DescriptorBufferFixture, CommandList_SetsBoundBeforeASpillStayValidAfterIt)
+{
+    const DescriptorSetLayoutDesc computeLayout = OneStorageBufferLayout(kShaderStageCompute);
+    const DescriptorSetLayoutDesc fragmentLayout = OneStorageBufferLayout(kShaderStageFragment);
+    const PipelineHandle compute = CreateTwoSetComputePipeline(*device, computeLayout);
+    const PipelineHandle graphics = CreateSetZeroGraphicsPipeline(*device, fragmentLayout);
+    ASSERT_TRUE(compute.IsValid() && graphics.IsValid());
+
+    device->TickDeviceRecovery();
+    ASSERT_TRUE(device->BeginFrame());
+    const DescriptorSetHandle graphicsSet0 = CreatePerFrameSet(*device, fragmentLayout, "SpillBind.GraphicsSet0");
+    const DescriptorSetHandle computeSet0 = CreatePerFrameSet(*device, computeLayout, "SpillBind.ComputeSet0");
+    const auto graphicsSet0Alloc = vk->LookupDescriptorBufferSet(graphicsSet0).alloc;
+    const auto computeSet0Alloc = vk->LookupDescriptorBufferSet(computeSet0).alloc;
+    ASSERT_TRUE(graphicsSet0Alloc.IsValid() && computeSet0Alloc.IsValid());
+
+    DescriptorBufferBindModel model;
+    {
+        const ScopedDescriptorBufferBindModel route(*vk, model);
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        commandList->Begin();
+        commandList->SetPipeline(graphics);
+        commandList->BindDescriptorSet(0, graphicsSet0, graphics);
+        commandList->SetPipeline(compute);
+        commandList->BindDescriptorSet(0, computeSet0, compute);
+
+        const DescriptorSetHandle computeSet1 =
+            CreatePerFrameSetPastTheRegion(*device, *vk, computeLayout, computeSet0Alloc.Buffer);
+        ASSERT_TRUE(computeSet1.IsValid()) << "the per-frame region never spilled";
+        const auto computeSet1Alloc = vk->LookupDescriptorBufferSet(computeSet1).alloc;
+        commandList->BindDescriptorSet(1, computeSet1, compute);
+        commandList->Dispatch(1, 1, 1);
+        ASSERT_EQ(model.BufferBindCalls, 2u) << "the spill block must be bound beside the primary buffer";
+
+        EXPECT_EQ(model.SetAddress(VK_PIPELINE_BIND_POINT_COMPUTE, 1), computeSet1Alloc.Address);
+        EXPECT_EQ(model.SetAddress(VK_PIPELINE_BIND_POINT_COMPUTE, 0), computeSet0Alloc.Address)
+            << "compute set 0 reads an invalid offset after the spill block's bind";
+        EXPECT_EQ(model.SetAddress(VK_PIPELINE_BIND_POINT_GRAPHICS, 0), graphicsSet0Alloc.Address)
+            << "graphics set 0 reads an invalid offset after the spill block's bind";
+        commandList->End();
+    }
+    SubmitEmptyFrame(*device);
+    device->DestroyPipeline(graphics);
+    device->DestroyPipeline(compute);
+}
+
+// The replay after a spill sets the offsets again in the order of the first binds, not in table order: an
+// older set of an incompatible layout that comes after a newer one disturbs it. The binds here go compute
+// set 1, compute set 0, graphics set 0, so table order (graphics first, then compute by number) differs.
+TEST_F(DescriptorBufferFixture, CommandList_SpillReplayFollowsTheOrderOfTheFirstBinds)
+{
+    const DescriptorSetLayoutDesc computeLayout = OneStorageBufferLayout(kShaderStageCompute);
+    const DescriptorSetLayoutDesc fragmentLayout = OneStorageBufferLayout(kShaderStageFragment);
+    const PipelineHandle compute = CreateTwoSetComputePipeline(*device, computeLayout);
+    const PipelineHandle graphics = CreateSetZeroGraphicsPipeline(*device, fragmentLayout);
+    ASSERT_TRUE(compute.IsValid() && graphics.IsValid());
+
+    device->TickDeviceRecovery();
+    ASSERT_TRUE(device->BeginFrame());
+    const DescriptorSetHandle firstComputeSet1 = CreatePerFrameSet(*device, computeLayout, "SpillOrder.ComputeSet1");
+    const DescriptorSetHandle computeSet0 = CreatePerFrameSet(*device, computeLayout, "SpillOrder.ComputeSet0");
+    const DescriptorSetHandle graphicsSet0 = CreatePerFrameSet(*device, fragmentLayout, "SpillOrder.GraphicsSet0");
+    const auto computeSet0Alloc = vk->LookupDescriptorBufferSet(computeSet0).alloc;
+    const auto graphicsSet0Alloc = vk->LookupDescriptorBufferSet(graphicsSet0).alloc;
+    ASSERT_TRUE(computeSet0Alloc.IsValid() && graphicsSet0Alloc.IsValid());
+
+    DescriptorBufferBindModel model;
+    {
+        const ScopedDescriptorBufferBindModel route(*vk, model);
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        commandList->Begin();
+        commandList->SetPipeline(compute);
+        commandList->BindDescriptorSet(1, firstComputeSet1, compute);
+        commandList->BindDescriptorSet(0, computeSet0, compute);
+        commandList->SetPipeline(graphics);
+        commandList->BindDescriptorSet(0, graphicsSet0, graphics);
+        commandList->SetPipeline(compute);
+
+        const DescriptorSetHandle spilledComputeSet1 =
+            CreatePerFrameSetPastTheRegion(*device, *vk, computeLayout, computeSet0Alloc.Buffer);
+        ASSERT_TRUE(spilledComputeSet1.IsValid()) << "the per-frame region never spilled";
+        const auto spilledComputeSet1Alloc = vk->LookupDescriptorBufferSet(spilledComputeSet1).alloc;
+        commandList->BindDescriptorSet(1, spilledComputeSet1, compute);
+        ASSERT_EQ(model.BufferBindCalls, 2u) << "the spill block must be bound beside the primary buffer";
+
+        const std::vector<std::pair<VkPipelineBindPoint, uint32_t>> firstBindOrder = {
+            {VK_PIPELINE_BIND_POINT_COMPUTE, 0}, {VK_PIPELINE_BIND_POINT_GRAPHICS, 0}, {VK_PIPELINE_BIND_POINT_COMPUTE, 1}};
+        EXPECT_EQ(model.SetsSinceBufferBind, firstBindOrder) << "the replay does not follow the order of the first binds";
+        EXPECT_EQ(model.SetAddress(VK_PIPELINE_BIND_POINT_COMPUTE, 0), computeSet0Alloc.Address);
+        EXPECT_EQ(model.SetAddress(VK_PIPELINE_BIND_POINT_GRAPHICS, 0), graphicsSet0Alloc.Address);
+        EXPECT_EQ(model.SetAddress(VK_PIPELINE_BIND_POINT_COMPUTE, 1), spilledComputeSet1Alloc.Address);
+        commandList->End();
+    }
+    SubmitEmptyFrame(*device);
+    device->DestroyPipeline(graphics);
+    device->DestroyPipeline(compute);
+}
+
+// The persistent region spills too, as when long-lived sets such as a bindless set fill it. A frame that binds
+// a set of the backing buffer and then a persistent set of the spill block keeps both valid.
+TEST_F(DescriptorBufferFixture, CommandList_SetBoundBeforeAPersistentSpillSetStaysValid)
+{
+    const DescriptorSetLayoutDesc computeLayout = OneStorageBufferLayout(kShaderStageCompute);
+    const PipelineHandle compute = CreateTwoSetComputePipeline(*device, computeLayout);
+    ASSERT_TRUE(compute.IsValid());
+
+    DescriptorSetDesc persistentDesc{};
+    persistentDesc.layout = computeLayout;
+    persistentDesc.debugName = "PersistentSpill.Fill";
+    constexpr uint32_t kMaxSets = 1u << 16; // 256 KiB region over the 4-byte smallest descriptor
+    std::vector<DescriptorSetHandle> persistentSets;
+    DescriptorBufferAllocation spilledAlloc{};
+    for (uint32_t i = 0; i < kMaxSets && !spilledAlloc.IsValid(); ++i)
+    {
+        persistentSets.push_back(device->CreateDescriptorSet(persistentDesc));
+        const auto lookup = vk->LookupDescriptorBufferSet(persistentSets.back());
+        if (lookup.Found && lookup.alloc.Buffer != vk->GetDescriptorBufferPool()->GetBackingBuffer())
+            spilledAlloc = lookup.alloc;
+    }
+    ASSERT_TRUE(spilledAlloc.IsValid()) << "the persistent region never spilled";
+
+    device->TickDeviceRecovery();
+    ASSERT_TRUE(device->BeginFrame());
+    const DescriptorSetHandle perFrameSet0 = CreatePerFrameSet(*device, computeLayout, "PersistentSpill.Set0");
+    const auto perFrameSet0Alloc = vk->LookupDescriptorBufferSet(perFrameSet0).alloc;
+    ASSERT_EQ(perFrameSet0Alloc.Buffer, vk->GetDescriptorBufferPool()->GetBackingBuffer());
+
+    DescriptorBufferBindModel model;
+    {
+        const ScopedDescriptorBufferBindModel route(*vk, model);
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        commandList->Begin();
+        commandList->SetPipeline(compute);
+        commandList->BindDescriptorSet(0, perFrameSet0, compute);
+        commandList->BindDescriptorSet(1, persistentSets.back(), compute);
+        commandList->Dispatch(1, 1, 1);
+        ASSERT_EQ(model.BufferBindCalls, 2u) << "the persistent spill block must be bound beside the backing buffer";
+        EXPECT_EQ(model.SetAddress(VK_PIPELINE_BIND_POINT_COMPUTE, 1), spilledAlloc.Address);
+        EXPECT_EQ(model.SetAddress(VK_PIPELINE_BIND_POINT_COMPUTE, 0), perFrameSet0Alloc.Address)
+            << "set 0 reads an invalid offset after the persistent spill block's bind";
+        commandList->End();
+    }
+    SubmitEmptyFrame(*device);
+    for (const DescriptorSetHandle set : persistentSets)
+        device->DestroyDescriptorSet(set);
+    device->DestroyPipeline(compute);
+}
+
+// The command list keeps the offsets of set numbers below kDescriptorBufferSets only, so a spill could not set
+// a higher one again. A bind of a higher set number stops at an assert that names the limit.
+TEST_F(DescriptorBufferFixture, CommandList_BindPastTheTrackedSetNumbersAsserts)
+{
+#if !defined(NDEBUG) && GTEST_HAS_DEATH_TEST
+    constexpr const char* kSetEightComputeShader = R"(
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 8, binding = 0) writeonly buffer Target { uint target[]; };
+void main()
+{
+    target[0] = 1u;
+}
+)";
+    constexpr uint32_t kSetEight = 8;
+    const DescriptorSetLayoutDesc computeLayout = OneStorageBufferLayout(kShaderStageCompute);
+    PipelineDesc desc{};
+    desc.type = PipelineType::Compute;
+    desc.computeShader = Tests::CompileGlsl(kSetEightComputeShader, shaderc_compute_shader, "set-eight.comp");
+    desc.descriptorSetLayouts.assign(kSetEight + 1, computeLayout);
+    desc.debugName = "SetEight.Compute";
+    ASSERT_FALSE(desc.computeShader.empty());
+    const PipelineHandle compute = device->CreatePipeline(desc);
+    ASSERT_TRUE(compute.IsValid());
+
+    device->TickDeviceRecovery();
+    ASSERT_TRUE(device->BeginFrame());
+    const DescriptorSetHandle set = CreatePerFrameSet(*device, computeLayout, "SetEight.Set");
+    auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+    commandList->Begin();
+    commandList->SetPipeline(compute);
+    ASSERT_DEATH(commandList->BindDescriptorSet(kSetEight, set, compute), "kDescriptorBufferSets");
+    commandList->End();
+    SubmitEmptyFrame(*device);
+    device->DestroyPipeline(compute);
+#else
+    GTEST_SKIP() << "asserts are compiled out, or this platform has no death tests";
+#endif
+}
+
+// Without a spill, the command list binds the buffer array once and sets one offset per set bind.
+TEST_F(DescriptorBufferFixture, CommandList_BindsWithoutASpillSetOneOffsetPerSetBind)
+{
+    const DescriptorSetLayoutDesc computeLayout = OneStorageBufferLayout(kShaderStageCompute);
+    const PipelineHandle compute = CreateTwoSetComputePipeline(*device, computeLayout);
+    ASSERT_TRUE(compute.IsValid());
+
+    device->TickDeviceRecovery();
+    ASSERT_TRUE(device->BeginFrame());
+    const DescriptorSetHandle set0 = CreatePerFrameSet(*device, computeLayout, "NoSpill.Set0");
+    const DescriptorSetHandle firstSet1 = CreatePerFrameSet(*device, computeLayout, "NoSpill.FirstSet1");
+    const DescriptorSetHandle secondSet1 = CreatePerFrameSet(*device, computeLayout, "NoSpill.SecondSet1");
+
+    DescriptorBufferBindModel model;
+    {
+        const ScopedDescriptorBufferBindModel route(*vk, model);
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        commandList->Begin();
+        commandList->SetPipeline(compute);
+        commandList->BindDescriptorSet(0, set0, compute);
+        commandList->BindDescriptorSet(1, firstSet1, compute);
+        commandList->Dispatch(1, 1, 1);
+        commandList->BindDescriptorSet(1, secondSet1, compute);
+        commandList->Dispatch(1, 1, 1);
+        commandList->End();
+    }
+    EXPECT_EQ(model.BufferBindCalls, 1u);
+    EXPECT_EQ(model.OffsetCalls, 3u);
+    SubmitEmptyFrame(*device);
+    device->DestroyPipeline(compute);
+}
+#endif
+
 // LayoutCache_EligibleBucketsSeparate removed: DB-vs-pool is now a device-wide
 // attribute (DeviceDesc::descriptorBuffers). A single device routes every
 // layout through the same path, so the historical "two layouts, two buckets"
@@ -621,6 +1028,150 @@ TEST_F(DescriptorBufferFixture, Device_SetNamePastItsRoomIsCutToFit)
               longName.substr(0, VulkanDevice::VulkanDescriptorBufferSetEntry::kDebugNameCapacity - 1));
 }
 
+// A persistent set holds a counted reference on its cached layout until it is destroyed. A per-frame set holds
+// none: its layout stays cached until the device's teardown or rebuild. A count that grew with each per-frame set
+// would pass the 32-bit wrap, and a release past it would destroy a layout that live sets still use.
+namespace
+{
+// Sets of the same layout as `anchorDesc`, which a live persistent set holds in the cache.
+void ExpectPerFrameSetsLeaveTheLayoutCount(IDevice& device, VulkanDevice& vk, const DescriptorSetDesc& anchorDesc)
+{
+    RunFrame(device);
+    const std::optional<uint32_t> before = vk.DebugGetSetLayoutReferenceCount(anchorDesc.layout);
+    ASSERT_TRUE(before.has_value());
+    DescriptorSetDesc perFrameDesc = anchorDesc;
+    perFrameDesc.transient = true;
+    perFrameDesc.debugName = "PerFrameLayoutReference";
+    for (uint32_t frame = 0; frame < device.GetFramesInFlight(); ++frame)
+    {
+        device.TickDeviceRecovery();
+        ASSERT_TRUE(device.BeginFrame()) << "frame " << frame << " did not begin";
+        for (uint32_t set = 0; set < kPerFrameSetsInAFrame; ++set)
+            ASSERT_TRUE(device.CreateDescriptorSet(perFrameDesc).IsValid());
+        SubmitEmptyFrame(device);
+    }
+    EXPECT_EQ(vk.DebugGetSetLayoutReferenceCount(anchorDesc.layout), before) << "the per-frame sets took counted references";
+    // Recycle every frame slot that holds a per-frame set.
+    for (uint32_t frame = 0; frame <= device.GetFramesInFlight(); ++frame)
+        RunFrame(device);
+    EXPECT_EQ(vk.DebugGetSetLayoutReferenceCount(anchorDesc.layout), before) << "the frame recycle changed the count";
+}
+
+void ExpectDestroyedSetGivesItsLayoutReferenceBack(IDevice& device, VulkanDevice& vk, const DescriptorSetDesc& anchorDesc)
+{
+    const std::optional<uint32_t> before = vk.DebugGetSetLayoutReferenceCount(anchorDesc.layout);
+    ASSERT_TRUE(before.has_value());
+    const DescriptorSetHandle set = device.CreateDescriptorSet(anchorDesc);
+    ASSERT_TRUE(set.IsValid());
+    EXPECT_EQ(vk.DebugGetSetLayoutReferenceCount(anchorDesc.layout), *before + 1);
+    device.DestroyDescriptorSet(set);
+    EXPECT_EQ(vk.DebugGetSetLayoutReferenceCount(anchorDesc.layout), before)
+        << "the destroyed persistent set kept its layout reference";
+}
+
+// Makes one per-frame set in one frame, then recycles every frame slot.
+void MakeOnePerFrameSetAndRecycleIt(IDevice& device, const DescriptorSetDesc& perFrameDesc)
+{
+    device.TickDeviceRecovery();
+    ASSERT_TRUE(device.BeginFrame());
+    ASSERT_TRUE(device.CreateDescriptorSet(perFrameDesc).IsValid());
+    SubmitEmptyFrame(device);
+    for (uint32_t frame = 0; frame <= device.GetFramesInFlight(); ++frame)
+        RunFrame(device);
+}
+
+// A layout that only per-frame sets used stays cached at a count of 0 after their recycle. A persistent set of
+// it then counts from 0, and its destroy gives the reference back without destroying the kept layout.
+void ExpectLayoutOfPerFrameSetsStaysCached(IDevice& device, VulkanDevice& vk)
+{
+    DescriptorSetDesc layoutDesc = PersistentStorageBufferSetDesc("KeptLayout");
+    // Three buffers at binding 7: no layout of the device's own has that shape, so no other holder counts on it.
+    layoutDesc.layout.bindings[0].binding = 7;
+    layoutDesc.layout.bindings[0].count = 3;
+    ASSERT_FALSE(vk.DebugGetSetLayoutReferenceCount(layoutDesc.layout).has_value());
+    DescriptorSetDesc perFrameDesc = layoutDesc;
+    perFrameDesc.transient = true;
+    MakeOnePerFrameSetAndRecycleIt(device, perFrameDesc);
+    EXPECT_EQ(vk.DebugGetSetLayoutReferenceCount(layoutDesc.layout), 0u) << "the per-frame set took a counted reference";
+    const DescriptorSetHandle persistent = device.CreateDescriptorSet(layoutDesc);
+    ASSERT_TRUE(persistent.IsValid());
+    EXPECT_EQ(vk.DebugGetSetLayoutReferenceCount(layoutDesc.layout), 1u);
+    device.DestroyDescriptorSet(persistent);
+    EXPECT_EQ(vk.DebugGetSetLayoutReferenceCount(layoutDesc.layout), 0u)
+        << "the layout of the per-frame set was destroyed with the last counted reference";
+}
+
+// A persistent holder takes the layout first and a per-frame set of it comes later, the order of a pipeline and the
+// per-frame sets it binds. The per-frame set marks the existing entry kept, so the destroy of the last counted
+// holder leaves the layout cached for the per-frame sets that may still be in flight.
+void ExpectPerFrameSetOfACountedLayoutKeepsItCached(IDevice& device, VulkanDevice& vk)
+{
+    DescriptorSetDesc layoutDesc = PersistentStorageBufferSetDesc("CountedThenKeptLayout");
+    // Two buffers at binding 8: no layout of the device's own has that shape, so no other holder counts on it.
+    layoutDesc.layout.bindings[0].binding = 8;
+    layoutDesc.layout.bindings[0].count = 2;
+    ASSERT_FALSE(vk.DebugGetSetLayoutReferenceCount(layoutDesc.layout).has_value());
+    const DescriptorSetHandle persistent = device.CreateDescriptorSet(layoutDesc);
+    ASSERT_TRUE(persistent.IsValid());
+    ASSERT_EQ(vk.DebugGetSetLayoutReferenceCount(layoutDesc.layout), 1u);
+    DescriptorSetDesc perFrameDesc = layoutDesc;
+    perFrameDesc.transient = true;
+    MakeOnePerFrameSetAndRecycleIt(device, perFrameDesc);
+    EXPECT_EQ(vk.DebugGetSetLayoutReferenceCount(layoutDesc.layout), 1u) << "the per-frame set took a counted reference";
+    device.DestroyDescriptorSet(persistent);
+    EXPECT_EQ(vk.DebugGetSetLayoutReferenceCount(layoutDesc.layout), 0u)
+        << "the layout was destroyed with its last counted holder although a per-frame set had used it";
+}
+} // namespace
+
+TEST_F(DescriptorPoolFixture, Device_PerFrameSetsTakeNoLayoutReference)
+{
+    const DescriptorSetDesc anchorDesc = PersistentStorageBufferSetDesc("LayoutReferenceAnchor");
+    const DescriptorSetHandle anchor = device->CreateDescriptorSet(anchorDesc);
+    ASSERT_TRUE(anchor.IsValid());
+    ExpectPerFrameSetsLeaveTheLayoutCount(*device, *vk, anchorDesc);
+    ExpectDestroyedSetGivesItsLayoutReferenceBack(*device, *vk, anchorDesc);
+    device->DestroyDescriptorSet(anchor);
+}
+
+TEST_F(DescriptorBufferFixture, Device_PerFrameSetsTakeNoLayoutReference)
+{
+    const DescriptorSetDesc anchorDesc = PersistentStorageBufferSetDesc("LayoutReferenceAnchor");
+    const DescriptorSetHandle anchor = device->CreateDescriptorSet(anchorDesc);
+    ASSERT_TRUE(anchor.IsValid());
+    ASSERT_TRUE(VulkanDevice::IsDescriptorBufferHandle(anchor));
+    ExpectPerFrameSetsLeaveTheLayoutCount(*device, *vk, anchorDesc);
+    ExpectDestroyedSetGivesItsLayoutReferenceBack(*device, *vk, anchorDesc);
+    // A per-frame set destroyed by hand gives nothing back: it took nothing.
+    const std::optional<uint32_t> before = vk->DebugGetSetLayoutReferenceCount(anchorDesc.layout);
+    DescriptorSetDesc perFrameDesc = anchorDesc;
+    perFrameDesc.transient = true;
+    device->DestroyDescriptorSet(device->CreateDescriptorSet(perFrameDesc));
+    EXPECT_EQ(vk->DebugGetSetLayoutReferenceCount(anchorDesc.layout), before)
+        << "a destroyed per-frame set gave back a reference it never took";
+    device->DestroyDescriptorSet(anchor);
+}
+
+TEST_F(DescriptorPoolFixture, Device_LayoutOfPerFrameSetsStaysCached)
+{
+    ExpectLayoutOfPerFrameSetsStaysCached(*device, *vk);
+}
+
+TEST_F(DescriptorBufferFixture, Device_LayoutOfPerFrameSetsStaysCached)
+{
+    ExpectLayoutOfPerFrameSetsStaysCached(*device, *vk);
+}
+
+TEST_F(DescriptorPoolFixture, Device_PerFrameSetOfACountedLayoutKeepsItCached)
+{
+    ExpectPerFrameSetOfACountedLayoutKeepsItCached(*device, *vk);
+}
+
+TEST_F(DescriptorBufferFixture, Device_PerFrameSetOfACountedLayoutKeepsItCached)
+{
+    ExpectPerFrameSetOfACountedLayoutKeepsItCached(*device, *vk);
+}
+
 // A device rebuild replaces the descriptor-buffer pool. A set made before it and
 // destroyed after it names the destroyed pool's buffer, so its bytes must not reach
 // the new pool: the next set would bind a destroyed buffer and write through a
@@ -629,9 +1180,14 @@ TEST(DescriptorBufferRebuild, SetMadeBeforeARebuildReleasesNothingIntoTheNewPool
 {
     SetEnv("GE_HEADLESS_TEST", "1");
     SetEnv("GE_VK_FORCE_DEVICE_LOST", "2");
+    // Where the validation layer is installed, it sees a destroy of the old device's layout handle. Without the
+    // layer, that destroy shows only when the new layout reuses the old handle value.
+    ScopedEnvVar validation("GE_VK_VALIDATION", "1");
+    ScopedEnvVar validationAssert("GE_VK_VALIDATION_ASSERT", "0");
     DeviceDesc dd{};
     dd.preferredAPI = GraphicsAPI::Vulkan;
     dd.enableDynamicRendering = true;
+    dd.enableDebugLayer = true;
     dd.allowFaultInjectionFromEnvironment = true;
     dd.descriptorBuffers = DescriptorBufferMode::Auto;
     std::unique_ptr<IDevice> device = DeviceFactory::CreateDevice(dd);
@@ -660,7 +1216,19 @@ TEST(DescriptorBufferRebuild, SetMadeBeforeARebuildReleasesNothingIntoTheNewPool
 
     const DescriptorSetHandle onNewPool = device->CreateDescriptorSet(desc);
     const VkBuffer newPoolBuffer = vk->LookupDescriptorBufferSet(onNewPool).alloc.Buffer;
+    // The rebuild destroyed the old set's layout; the new device's layout of the same description can reuse its handle.
+    const std::optional<uint32_t> newLayoutReferences = vk->DebugGetSetLayoutReferenceCount(desc.layout);
+    const bool validated = device->GetValidationStats().Enabled;
+    if (validated)
+        device->ResetValidationStats();
+    else
+        RecordProperty("validationSkipped", "no validation layer: the destroy of the old layout handle is not checked");
     device->DestroyDescriptorSet(preRebuild);
+    EXPECT_EQ(vk->DebugGetSetLayoutReferenceCount(desc.layout), newLayoutReferences)
+        << "a set from before the rebuild gave a reference back to the new device's layout";
+    if (validated)
+        EXPECT_EQ(device->GetValidationStats().ErrorCount, 0u)
+            << "a set from before the rebuild destroyed the old device's layout handle on the new device";
     for (int i = 0; i < 4; ++i)
         RunFrame(*device);
 

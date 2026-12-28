@@ -1,9 +1,9 @@
 #include "Components/Rendering/WindVolume.h"
 #include "Components/Transform.h"
 #include "ECS/ECSTemplates.h"
-#include "Engine/Rendering/WindVolumeResolver.h"
 #include "GlslShim.h"
-#include "TerrainECS/GrassWindVolumeExtractor.h"
+#include "Engine/Rendering/WindField.h"
+#include "Engine/Rendering/WindFieldPublisher.h"
 #include <bit>
 #include <gtest/gtest.h>
 
@@ -27,31 +27,38 @@ ECS::EntityHandle AddWind(ECS::World& world, Components::WindVolume v,
     world.AddComponentImmediate(e, xf);
     return e;
 }
-std::vector<Rendering::WindVolumeGPU> ExtractGPU(ECS::World& world,
+
+WindField Publish(ECS::World& world)
+{
+    WindFieldPublisher publisher;
+    publisher.Update(world, {}, 0.0);
+    return WindField::Read(world);
+}
+
+std::vector<Rendering::WindVolumeGPU> ExtractGPU(const WindField& field,
                                                  const Mathematics::WorldPosition& frameOrigin = {})
 {
     std::vector<Rendering::WindVolumeGPU> out;
-    WindVolumeResolver::ExtractGPU(world, frameOrigin, out);
+    field.ExtractOverlays(frameOrigin, out);
     return out;
 }
 // The shader reads (x, y, z) in the frame of `frameOrigin`; the CPU reads the same point in world.
-void CheckParity(ECS::World& world, float x, float y, float z, const Mathematics::WorldPosition& frameOrigin = {})
+void CheckParity(const WindField& field, float x, float y, float z, const Mathematics::WorldPosition& frameOrigin = {})
 {
-    const ResolvedWind base{0.8f, 0.1f, -0.6f, 0.16f, 0.9f, 20.0f, 0.0f};
-    auto gpu = Shader::GrassResolvedWind{Shader::vec3(base.VelocityX, base.VelocityY, base.VelocityZ),
-        base.Turbulence, base.GustFrequency, base.GustScale, base.Weight};
-    for (const auto& packed : ExtractGPU(world, frameOrigin))
+    const auto point = frameOrigin + Mathematics::Vector3(x, y, z);
+    const auto base = field.Profile().SampleMean(point).Velocity;
+    const Shader::vec3 velocity(base.x, base.y, base.z);
+    Shader::GrassResolvedWind gpu{velocity, velocity};
+    for (const auto& packed : ExtractGPU(field, frameOrigin))
     {
-        gpu = Shader::grassBlendVolume(gpu, std::bit_cast<Shader::GrassWindVolume>(packed), Shader::vec3(x, y, z));
+        const auto volume = std::bit_cast<Shader::GrassWindVolume>(packed);
+        const float weight = Shader::grassVolumeWeight(volume, Shader::vec3(x, y, z));
+        gpu = Shader::grassBlendVolume(gpu, volume, weight, 0.0f, 1.0f);
     }
-    const auto cpu = WindVolumeResolver::ResolveAt(world, frameOrigin + Mathematics::Vector3(x, y, z), base);
-    EXPECT_NEAR(cpu.VelocityX, gpu.velocity.x, 1e-5f);
-    EXPECT_NEAR(cpu.VelocityY, gpu.velocity.y, 1e-5f);
-    EXPECT_NEAR(cpu.VelocityZ, gpu.velocity.z, 1e-5f);
-    EXPECT_NEAR(cpu.Turbulence, gpu.turbulence, 1e-5f);
-    EXPECT_NEAR(cpu.GustFrequency, gpu.frequency, 1e-5f);
-    EXPECT_NEAR(cpu.GustScale, gpu.scale, 1e-4f);
-    EXPECT_NEAR(cpu.Weight, gpu.weight, 1e-5f);
+    const auto cpu = field.SampleMean(point).Velocity;
+    EXPECT_NEAR(cpu.x, gpu.velocity.x, 1e-5f);
+    EXPECT_NEAR(cpu.y, gpu.velocity.y, 1e-5f);
+    EXPECT_NEAR(cpu.z, gpu.velocity.z, 1e-5f);
 }
 }
 
@@ -72,10 +79,11 @@ TEST(GrassWindVolumes, ShaderMatchesCpuForEveryShapeAndBlendAtRotatedScaledSites
         xf.Basis[2] = glm::vec3(2.0f, 0.0f, 0.0f);
         xf.Position = Mathematics::WorldPosition{10.0, 2.0, -4.0};
         AddWind(world, v, xf);
+        const auto field = Publish(world);
         for (int x = 5; x <= 15; ++x)
         for (int y = -4; y <= 8; ++y)
         for (int z = -9; z <= 1; ++z)
-            CheckParity(world, float(x), float(y), float(z));
+            CheckParity(field, float(x), float(y), float(z));
     }
 }
 
@@ -92,9 +100,10 @@ TEST(GrassWindVolumes, PriorityTiesGlobalLocalAndCalmBlendMatchCpu)
         v.IsGlobal = false; v.Priority = 5; v.Speed = 0;
         v.Weight = 0.5f; v.BlendMode = static_cast<Components::WindVolumeBlendMode>(mode);
         AddWind(world, v);
-        CheckParity(world, 0, 0, 0);
-        CheckParity(world, 1.5f, 0, 0);
-        CheckParity(world, 100, 0, 0);
+        const auto field = Publish(world);
+        CheckParity(field, 0, 0, 0);
+        CheckParity(field, 1.5f, 0, 0);
+        CheckParity(field, 100, 0, 0);
     }
 }
 
@@ -106,10 +115,10 @@ TEST(GrassWindVolumes, DisabledAndRemovedVolumesLeaveNoSnapshot)
     auto disabled = AddWind(world, v);
     world.AddComponentImmediate(disabled, ECS::Disabled{});
     auto live = AddWind(world, v);
-    EXPECT_EQ(ExtractGPU(world).size(), 1u);
-    CheckParity(world, 0, 0, 0);
+    EXPECT_EQ(ExtractGPU(Publish(world)).size(), 1u);
+    CheckParity(Publish(world), 0, 0, 0);
     world.RemoveComponentImmediate<Components::WindVolume>(live);
-    EXPECT_TRUE(ExtractGPU(world).empty());
+    EXPECT_TRUE(ExtractGPU(Publish(world)).empty());
 }
 
 TEST(GrassWindVolumes, DegenerateTransformOnlyAffectsGlobalVolumes)
@@ -119,11 +128,11 @@ TEST(GrassWindVolumes, DegenerateTransformOnlyAffectsGlobalVolumes)
     xf.Basis[0].x = 0.0f;
     Components::WindVolume v{};
     AddWind(world, v, xf);
-    CheckParity(world, 0, 0, 0);
+    CheckParity(Publish(world), 0, 0, 0);
     v.IsGlobal = true;
     v.DirectionX = v.DirectionY = v.DirectionZ = 0;
     AddWind(world, v, xf);
-    CheckParity(world, 500, -20, 10);
+    CheckParity(Publish(world), 500, -20, 10);
 }
 
 namespace
@@ -135,7 +144,10 @@ void AddBlendBox(ECS::World& world, const Mathematics::WorldPosition& center)
     v.Shape = Components::WindVolumeShape::Box;
     v.BlendDistance = 2.0f;
     v.Weight = 1.0f;
-    v.Speed = 3.0f;
+    // A unit east wind makes the sampled X velocity equal to the blend weight.
+    v.DirectionX = 1.0f;
+    v.DirectionZ = 0.0f;
+    v.Speed = 1.0f;
     Components::WorldTransform xf{};
     xf.Basis[0] = glm::vec3(4.0f, 0.0f, 0.0f);
     xf.Basis[1] = glm::vec3(0.0f, 4.0f, 0.0f);
@@ -146,7 +158,7 @@ void AddBlendBox(ECS::World& world, const Mathematics::WorldPosition& center)
 
 float WeightAt(ECS::World& world, const Mathematics::WorldPosition& point)
 {
-    return WindVolumeResolver::ResolveAt(world, point).Weight;
+    return Publish(world).SampleMean(point).Velocity.x;
 }
 
 // Offsets from the volume center: 5 mm inside the +X face, and points across the blend band.
@@ -201,11 +213,23 @@ TEST(GrassWindVolumes, ShaderMatchesCpuInAFarBladeFrame)
     for (const Mathematics::Vector3F64& offset : kEdgeOffsets)
     {
         const Mathematics::Vector3 framePoint = (center + offset) - frameOrigin;
-        CheckParity(world, framePoint.x, framePoint.y, framePoint.z, frameOrigin);
+        CheckParity(Publish(world), framePoint.x, framePoint.y, framePoint.z, frameOrigin);
     }
-    const Rendering::WindVolumeGPU packed = ExtractGPU(world, frameOrigin).front();
+    const Rendering::WindVolumeGPU packed = ExtractGPU(Publish(world), frameOrigin).front();
     EXPECT_EQ(packed.CenterShape.x, frameCenter.x);
     EXPECT_EQ(packed.CenterShape.z, frameCenter.z);
+}
+
+TEST(GrassWindVolumes, AVolumeIsInvisibleUntilPublished)
+{
+    ECS::World world;
+    AddWind(world, Components::WindVolume{});
+    const auto before = WindField::Read(world);
+    EXPECT_TRUE(ExtractGPU(before).empty());
+    EXPECT_FLOAT_EQ(before.SampleMean({}).Velocity.Length(), 0.0f);
+    const auto after = Publish(world);
+    EXPECT_EQ(ExtractGPU(after).size(), 1u);
+    EXPECT_FLOAT_EQ(after.SampleMean({}).Velocity.Length(), 1.0f);
 }
 
 TEST(GrassWindVolumes, TheGrassSnapshotFollowsAMovedBladeFrame)
@@ -213,10 +237,39 @@ TEST(GrassWindVolumes, TheGrassSnapshotFollowsAMovedBladeFrame)
     ECS::World world;
     const Mathematics::WorldPosition center{1000.1, 2.0, -700.7};
     AddBlendBox(world, center);
-    GrassWindVolumeExtractor extractor;
-    EXPECT_EQ(extractor.Extract(world, {}).front().CenterShape.x, static_cast<float>(center.X));
-    // No column changes between the calls: only the moved origin builds the snapshot again.
+    const auto field = Publish(world);
+    std::vector<Rendering::WindVolumeGPU> packed;
+    field.ExtractOverlays({}, packed);
+    ASSERT_EQ(packed.size(), 1u);
+    EXPECT_EQ(packed.front().CenterShape.x, static_cast<float>(center.X));
     const Mathematics::WorldPosition movedOrigin{2048.0, 0.0, 0.0};
-    EXPECT_EQ(extractor.Extract(world, movedOrigin).front().CenterShape.x,
-              static_cast<float>(center.X - movedOrigin.X));
+    field.ExtractOverlays(movedOrigin, packed);
+    ASSERT_EQ(packed.size(), 1u);
+    EXPECT_EQ(packed.front().CenterShape.x, static_cast<float>(center.X - movedOrigin.X));
+}
+
+TEST(GrassWindVolumes, AGlobalOverlayPublishesHeightLayersAndEditsWithoutATransform)
+{
+    ECS::World world;
+    Components::WindVolume wind{};
+    wind.IsGlobal = true;
+    wind.BlendMode = Components::WindVolumeBlendMode::Additive;
+    wind.Speed = 2.0f;
+    wind.LayerCount = 1;
+    wind.Layers[0] = {10.0f, 0.0f, 9.0f};
+    const auto entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, wind);
+    WindFieldPublisher publisher;
+    publisher.Update(world, {}, 0.0);
+    const auto field = WindField::Read(world);
+    const auto packed = ExtractGPU(field);
+    ASSERT_EQ(packed.size(), 1u);
+    EXPECT_EQ(packed[0].Gust.w, 1.0f);
+    EXPECT_NEAR(field.SampleMean({0.0, 10.0, 0.0}).Velocity.x, 9.0f, 1e-5f);
+    world.GetComponentForWrite<Components::WindVolume>(entity)->Speed = 4.0f;
+    publisher.Update(world, {}, 0.0);
+    const auto updated = ExtractGPU(WindField::Read(world));
+    ASSERT_EQ(updated.size(), 1u);
+    EXPECT_NEAR(updated[0].VelocityWeight.x, 2.828427f, 1e-5f);
+    EXPECT_EQ(ExtractGPU(field).front().VelocityWeight.x, packed[0].VelocityWeight.x);
 }

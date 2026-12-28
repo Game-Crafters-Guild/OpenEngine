@@ -1,0 +1,17 @@
+[prefab version=1]
+
+[entity id="root"]
+Name.value = "Walker"
+CharacterController.height = 1.8
+CharacterController.radius = 0.4
+Transform.position = (0, 0, 0)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="body" parent="root"]
+Name.value = "Body"
+MeshRenderer.meshPrimitive = Capsule
+MeshRenderer.material = [path="Materials/Default.material"]
+Transform.position = (0, 0.9, 0)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (0.8, 0.9, 0.8)

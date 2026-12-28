@@ -854,6 +854,57 @@ TEST(DeviceDiagnostics, DestroyedPipelineOutlivesTheSubmittedWorkThatBindsIt)
     device->DestroyBuffer(buffer);
 }
 
+// A vertex or index buffer handle that does not resolve skips the bind: a draw reads the buffer of an earlier bind
+// on the list, or none. Each setter reports this once for each command list; a bind of a live buffer reports nothing.
+TEST(DeviceDiagnostics, UnresolvedVertexAndIndexBufferBindsAreReportedOncePerList)
+{
+    SetEnvHeadless();
+    DeviceDesc description{};
+    description.preferredAPI = GraphicsAPI::Vulkan;
+    auto device = DeviceFactory::CreateDevice(description);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(device->Initialize(description));
+
+    constexpr size_t kBufferBytes = 64;
+    BufferDesc bufferDescription{};
+    bufferDescription.size = kBufferBytes;
+    bufferDescription.usage = static_cast<uint32_t>(BufferUsage::Vertex) | static_cast<uint32_t>(BufferUsage::Index);
+    bufferDescription.memoryUsage = BufferMemoryUsage::DeviceLocal;
+    bufferDescription.debugName = "UnresolvedBind.Live";
+    const BufferHandle live = device->CreateBuffer(bufferDescription);
+    ASSERT_TRUE(live.IsValid());
+    bufferDescription.debugName = "UnresolvedBind.Destroyed";
+    const BufferHandle destroyed = device->CreateBuffer(bufferDescription);
+    ASSERT_TRUE(destroyed.IsValid());
+    device->DestroyBuffer(destroyed);
+    device->WaitForIdle(); // retires the destroyed buffer
+    ASSERT_FALSE(IsValidBuffer(destroyed)) << "the handle must be dead and still read IsValid()";
+
+    std::vector<std::string> errors;
+    {
+        GameEngine::TestLog::ScopedLogCapture capture(&errors, Logger::LogLevel::Error);
+        auto commands = device->CreateCommandList(IDevice::QueueType::Graphics);
+        ASSERT_TRUE(commands);
+        commands->Begin();
+        commands->SetMarker("UnresolvedBind.Pass");
+        commands->SetVertexBuffer(live, 0);
+        commands->SetIndexBuffer(live, IndexType::Uint16);
+        commands->SetVertexBuffer(destroyed, 0);
+        commands->SetVertexBuffer(destroyed, 1);
+        commands->SetIndexBuffer(destroyed, IndexType::Uint16);
+        commands->SetIndexBuffer(destroyed, IndexType::Uint32);
+        commands->End();
+    }
+    const std::string handle = "handle=" + std::to_string(destroyed.id);
+    ASSERT_EQ(errors.size(), 2u) << "one line for each setter, and none for the live buffer";
+    EXPECT_NE(errors[0].find("SetVertexBuffer(" + handle + ", slot=0)"), std::string::npos) << errors[0];
+    EXPECT_NE(errors[0].find("UnresolvedBind.Pass"), std::string::npos) << errors[0];
+    EXPECT_NE(errors[1].find("SetIndexBuffer(" + handle + ")"), std::string::npos) << errors[1];
+    EXPECT_NE(errors[1].find("UnresolvedBind.Pass"), std::string::npos) << errors[1];
+
+    device->DestroyBuffer(live);
+}
+
 namespace
 {
 // The refusal's line as a developer reads it, for a GPU that has shaderFloat64 under the compatibility profile

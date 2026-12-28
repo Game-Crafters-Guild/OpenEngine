@@ -52,6 +52,12 @@ bool TryCeilToInteger(Float value, Integer& outValue)
     return FloatToIntegerDetail::TryWholeToInteger(std::ceil(value), outValue);
 }
 
+/// Return the fallback for infinity or NaN.
+[[nodiscard]] inline float FiniteOr(float value, float fallback) noexcept
+{
+    return std::isfinite(value) ? value : fallback;
+}
+
 constexpr float Lerp(float a, float b, float t) { return MulAdd(b - a, t, a); }
 constexpr float InverseLerp(float a, float b, float v) { return (b != a) ? (v - a) / (b - a) : 0.0f; }
 constexpr float Clamp01(float t) { return t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t); }
@@ -116,6 +122,41 @@ constexpr float Remap(float inMin, float inMax, float outMin, float outMax, floa
 {
     float t = InverseLerp(inMin, inMax, v);
     return Lerp(outMin, outMax, t);
+}
+
+/// The shortest and the longest handle of an animation key, as a share of the duration of the key's segment.
+inline constexpr float kMinKeyHandleWeight = 0.05f;
+inline constexpr float kMaxKeyHandleWeight = 0.49f;
+
+/// `weight` held in [kMinKeyHandleWeight, kMaxKeyHandleWeight]. A NaN weight stays NaN.
+constexpr float ClampKeyHandleWeight(float weight)
+{
+    return std::clamp(weight, kMinKeyHandleWeight, kMaxKeyHandleWeight);
+}
+
+/// The value at `alpha` in [0, 1] of an animation key segment from v0 to v1 that lasts `dt` seconds: a cubic Bezier
+/// in value at a linear time. Each inner control point lies along its key's slope (units per second) by the key's
+/// handle weight, held by ClampKeyHandleWeight, of `dt`. At a weight of one third it is the cubic Hermite spline.
+/// animation_skinning.comp holds a copy.
+inline float WeightedKeyBezier(float v0,
+                               float outSlope,
+                               float outWeight,
+                               float v1,
+                               float inSlope,
+                               float inWeight,
+                               float dt,
+                               float alpha)
+{
+    const float c0dt = dt * ClampKeyHandleWeight(outWeight);
+    const float c1dt = dt * ClampKeyHandleWeight(inWeight);
+    const float c0 = v0 + outSlope * c0dt;
+    const float c1 = v1 - inSlope * c1dt;
+    const float u2 = alpha * alpha;
+    const float u3 = u2 * alpha;
+    const float inv = 1.0f - alpha;
+    const float inv2 = inv * inv;
+    const float inv3 = inv2 * inv;
+    return inv3 * v0 + 3.0f * inv2 * alpha * c0 + 3.0f * inv * u2 * c1 + u3 * v1;
 }
 
 // Interpolates two 0xAARRGGBB colours in PREMULTIPLIED alpha, as css-color-4

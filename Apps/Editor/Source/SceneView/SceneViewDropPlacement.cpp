@@ -1,6 +1,7 @@
 #include "SceneView/SceneViewDropPlacement.h"
 
 #include "Components/Hierarchy.h"
+#include "Components/HierarchyQueries.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Transform.h"
 #include "Core/Engine.h"
@@ -20,6 +21,7 @@
 
 #include <cmath>
 #include <format>
+#include <vector>
 
 namespace GameEngine::Editor
 {
@@ -126,6 +128,15 @@ void PlaceDroppedRoot(ECS::World& world, ECS::EntityHandle root, const Mathemati
 {
     if (auto* xf = world.GetComponentForWrite<Components::Transform>(root))
         xf->Position = position;
+}
+
+void DestroyDroppedModel(ECS::World& world, ECS::EntityHandle root)
+{
+    if (!root.IsValid())
+        return;
+    std::vector<ECS::EntityHandle> doomed = Components::DescendantsOf(world, root);
+    doomed.push_back(root);
+    world.DestroyEntitiesImmediate(doomed);
 }
 
 SceneViewDropMesh PickSceneViewDropMesh(const Mathematics::WorldRay& cameraRay,

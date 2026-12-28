@@ -1,9 +1,11 @@
 #include "LoreIntegration.h"
 #include "LoreCommandExecutor.h"
+#include "VCSIntegration/VCSCommandExecutor.h"
+#include "VCSIntegration/VCSOperationHelpers.h"
 #include "VCSIntegration/VCSPathKey.h"
 #include "LoreJsonEvents.h"
 #include "Logger/Logger.h"
-#include "Platform/Shell.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <filesystem>
@@ -13,10 +15,6 @@
 #include <random>
 
 #include <nlohmann/json.hpp>
-
-#ifndef _WIN32
-#include <unistd.h>
-#endif
 
 namespace GameEngine
 {
@@ -67,7 +65,9 @@ std::filesystem::path MakeScratchFilePath(const std::filesystem::path& source)
     if (ec)
         dir = std::filesystem::current_path();
     std::random_device device;
-    return dir / ("lore-base-" + std::to_string(device()) + source.extension().string());
+    std::filesystem::path name = "lore-base-" + std::to_string(device());
+    name += source.extension();
+    return dir / name;
 }
 } // namespace
 
@@ -77,7 +77,7 @@ LoreIntegration& LoreIntegration::GetInstance()
     return instance;
 }
 
-bool LoreIntegration::Initialize(const std::filesystem::path& projectRoot,
+bool LoreIntegration::Initialize(const std::filesystem::path& projectRoot, VCSStatusPollHost& statusPolls,
                                  const std::filesystem::path& loreExecutable)
 {
     if (m_IsRepository)
@@ -106,7 +106,7 @@ bool LoreIntegration::Initialize(const std::filesystem::path& projectRoot,
             return false;
         }
 
-        Logger::Log::Info("Lore: Found executable at: {}", m_LoreExecutable.string());
+        Logger::Log::Info("Lore: Found executable at: {}", PathToUtf8(m_LoreExecutable));
         m_IsAvailable = true;
 
         if (!DetectLoreRepository(projectRoot))
@@ -120,10 +120,10 @@ bool LoreIntegration::Initialize(const std::filesystem::path& projectRoot,
         // Read remote_url / identity from config.toml for display.
         ReadConfig();
 
-        Logger::Log::Info("Lore integration initialized. Repository: {}", m_RepositoryRoot.string());
+        Logger::Log::Info("Lore integration initialized. Repository: {}", PathToUtf8(m_RepositoryRoot));
 
         // Start status tracking (non-blocking): one poll at once, then one per interval.
-        m_StatusPoller.Start("Lore Status", [this] { PollStatus(); });
+        m_StatusPoller.Start(statusPolls, "Lore Status", [this] { PollStatus(); });
 
         return true;
     }
@@ -145,8 +145,8 @@ bool LoreIntegration::Initialize(const std::filesystem::path& projectRoot,
 
 void LoreIntegration::Shutdown()
 {
-    // The poll thread is joined before the callback is cleared, so no poll
-    // calls into a listener after Shutdown returns.
+    // Stop waits for a running poll before the callback is cleared, so no
+    // poll calls into a listener after Shutdown returns.
     m_IsRepository = false;
     m_StatusPoller.Stop();
     m_StatusChangedCallback = nullptr;
@@ -159,7 +159,7 @@ void LoreIntegration::Shutdown()
     m_RemoteUrl.clear();
     m_Identity.clear();
 
-    // The poll thread is joined, so the lock is uncontended.
+    // Stop waited for the running poll, so the lock is uncontended.
     {
         std::lock_guard<std::mutex> lock(m_StatusCacheMutex);
         m_StatusCache.clear();
@@ -241,21 +241,20 @@ void LoreIntegration::ReadConfig()
     }
 }
 
-bool LoreIntegration::TryGetRepositoryRelativePath(const std::filesystem::path& filePath,
-                                                   std::string& outRelativePath) const
+namespace
 {
-    std::error_code ec;
-    const std::filesystem::path relPath = std::filesystem::relative(filePath, m_RepositoryRoot, ec);
-    if (ec || relPath.empty())
+// The path of `filePath` relative to `repositoryRoot` in the form that lore and its status events use: UTF-8 with '/'.
+// False for a path that ResolveRepositoryPath refuses.
+bool TryGetLorePath(const std::filesystem::path& filePath, const std::filesystem::path& repositoryRoot,
+                    std::string& outRelativePath)
+{
+    const VCS::RepositoryPath resolved = VCS::ResolveRepositoryPath(filePath, repositoryRoot);
+    if (resolved.Refusal != VCS::RepositoryPathRefusal::None)
         return false;
-
-    std::string key = relPath.generic_string();
-    if (key == "." || key.starts_with(".."))
-        return false;
-
-    outRelativePath = std::move(key);
+    outRelativePath = PathToUtf8(resolved.Relative);
     return true;
 }
+} // namespace
 
 VCSFileStatus LoreIntegration::GetFileStatus(const std::filesystem::path& filePath)
 {
@@ -264,11 +263,11 @@ VCSFileStatus LoreIntegration::GetFileStatus(const std::filesystem::path& filePa
         return VCSFileStatus::Unversioned;
     }
 
-    // Only status-cache reads use the lexical fast path. Commands retain
-    // canonical path resolution in TryGetRepositoryRelativePath.
+    // Only status-cache reads use the lexical fast path. Commands resolve
+    // each path canonically through VCS::ResolveRepositoryPath.
     const auto relative = VCS::RepoRelative(filePath, m_RepositoryRoot);
-    std::string key = relative.generic_string();
-    if (key.empty() || key == "." || key.starts_with(".."))
+    std::string key = PathToUtf8(relative);
+    if (key.empty() || key == "." || *relative.begin() == "..")
     {
         return VCSFileStatus::Unversioned;
     }
@@ -282,7 +281,7 @@ VCSFileStatus LoreIntegration::GetFileStatus(const std::filesystem::path& filePa
     }
 
     // Cache miss - return Clean immediately to avoid blocking.
-    // The background status thread populates the cache and triggers a UI refresh.
+    // A status poll populates the cache and triggers a UI refresh.
     return VCSFileStatus::Clean;
 }
 
@@ -293,15 +292,15 @@ bool LoreIntegration::Add(const std::filesystem::path& filePath)
         return false;
     }
 
-    std::string relPath;
-    if (!TryGetRepositoryRelativePath(filePath, relPath))
+    std::filesystem::path relPath;
+    if (!VCS::TryGetPathForAction("Lore", "add", filePath, m_RepositoryRoot, relPath))
     {
         return false;
     }
 
     // A single file path is checked against the filesystem and staged when it
     // differs from the current revision, whatever its dirty flag.
-    std::vector<std::string> args = {"stage", relPath};
+    std::vector<std::string> args = {"stage", VCS::PathArgument(PathToUtf8(relPath), VCS::PathArgumentForm::NoEndOfOptions)};
     auto result = LoreCommandExecutor::Execute(m_LoreExecutable, m_RepositoryRoot, args, true);
 
     if (result.success)
@@ -319,15 +318,15 @@ bool LoreIntegration::Remove(const std::filesystem::path& filePath)
         return false;
     }
 
-    std::string relPath;
-    if (!TryGetRepositoryRelativePath(filePath, relPath))
+    std::filesystem::path relPath;
+    if (!VCS::TryGetPathForAction("Lore", "remove", filePath, m_RepositoryRoot, relPath))
     {
         return false;
     }
 
     // Lore has no separate remove verb: staging a path that is gone from disk
     // records the deletion in the next revision.
-    std::vector<std::string> args = {"stage", relPath};
+    std::vector<std::string> args = {"stage", VCS::PathArgument(PathToUtf8(relPath), VCS::PathArgumentForm::NoEndOfOptions)};
     auto result = LoreCommandExecutor::Execute(m_LoreExecutable, m_RepositoryRoot, args, true);
 
     if (result.success)
@@ -345,15 +344,16 @@ bool LoreIntegration::Move(const std::filesystem::path& oldPath, const std::file
         return false;
     }
 
-    std::string relOldPath;
-    std::string relNewPath;
-    if (!TryGetRepositoryRelativePath(oldPath, relOldPath) ||
-        !TryGetRepositoryRelativePath(newPath, relNewPath))
+    std::filesystem::path relOldPath;
+    std::filesystem::path relNewPath;
+    if (!VCS::TryGetPathForAction("Lore", "move", oldPath, m_RepositoryRoot, relOldPath) ||
+        !VCS::TryGetPathForAction("Lore", "move", newPath, m_RepositoryRoot, relNewPath))
     {
         return false;
     }
 
-    std::vector<std::string> args = {"stage", "move", relOldPath, relNewPath};
+    std::vector<std::string> args = {"stage", "move", VCS::PathArgument(PathToUtf8(relOldPath), VCS::PathArgumentForm::NoEndOfOptions),
+                                     VCS::PathArgument(PathToUtf8(relNewPath), VCS::PathArgumentForm::NoEndOfOptions)};
     auto result = LoreCommandExecutor::Execute(m_LoreExecutable, m_RepositoryRoot, args, true);
 
     if (result.success)
@@ -384,23 +384,29 @@ bool LoreIntegration::Commit(const std::string& message)
     return result.success;
 }
 
-bool LoreIntegration::Update()
+VCSOperationResult LoreIntegration::Update(const std::atomic<bool>& cancelFlag)
 {
     if (!m_IsRepository)
-    {
-        return false;
-    }
+        return {};
 
-    // `lore sync` synchronizes the working tree with the branch head.
-    std::vector<std::string> args = {"sync"};
-    auto result = LoreCommandExecutor::Execute(m_LoreExecutable, m_RepositoryRoot, args, true);
+    return VCS::RunRemoteCommand(
+        cancelFlag,
+        [this]() {
+            // `lore sync` synchronizes the working tree with the branch head.
+            std::vector<std::string> args = {"sync"};
+            auto result = LoreCommandExecutor::Execute(
+                m_LoreExecutable,
+                m_RepositoryRoot,
+                args,
+                true,
+                std::chrono::milliseconds(0));
 
-    if (result.success)
-    {
-        RefreshStatus();
-    }
+            if (result.success)
+                RefreshStatus();
 
-    return result.success;
+            return result.success;
+        },
+        "Lore: Sync");
 }
 
 bool LoreIntegration::Revert(const std::filesystem::path& filePath)
@@ -410,15 +416,15 @@ bool LoreIntegration::Revert(const std::filesystem::path& filePath)
         return false;
     }
 
-    std::string relPath;
-    if (!TryGetRepositoryRelativePath(filePath, relPath))
+    std::filesystem::path relPath;
+    if (!VCS::TryGetPathForAction("Lore", "revert", filePath, m_RepositoryRoot, relPath))
     {
         return false;
     }
 
     // `lore reset <path>` restores the path to the current revision and drops
     // the staged change, which is what Revert means for every other provider.
-    std::vector<std::string> args = {"reset", relPath};
+    std::vector<std::string> args = {"reset", VCS::PathArgument(PathToUtf8(relPath), VCS::PathArgumentForm::NoEndOfOptions)};
     auto result = LoreCommandExecutor::Execute(m_LoreExecutable, m_RepositoryRoot, args, true);
 
     if (result.success)
@@ -451,7 +457,7 @@ void LoreIntegration::RefreshStatus(const std::filesystem::path& path)
         else
         {
             std::string key;
-            if (TryGetRepositoryRelativePath(path, key))
+            if (TryGetLorePath(path, m_RepositoryRoot, key))
                 m_StatusCache.erase(key);
         }
     }
@@ -474,7 +480,8 @@ std::string LoreIntegration::GetCurrentBranch() const
 
     // No poll has completed yet: read just the revision header, no tree walk.
     std::vector<std::string> args = {"status", "--revision-only"};
-    auto result = LoreCommandExecutor::ExecuteJson(m_LoreExecutable, m_RepositoryRoot, args);
+    auto result = LoreCommandExecutor::ExecuteJson(
+        m_LoreExecutable, m_RepositoryRoot, args, VCSCommandExecutor::kDefaultStatusTimeout);
     if (!result.success)
         return "";
 
@@ -533,11 +540,14 @@ std::vector<VCSLogEntry> LoreIntegration::GetLog(const std::filesystem::path& fi
 
     // `lore history [LENGTH]` is repository-wide; `lore file history <PATH>
     // [LENGTH]` narrows it to one file. Both stream the same event shapes.
+    // An empty path asks for the history of the whole repository; a refused path has no history.
     std::vector<std::string> args;
-    std::string relPath;
-    if (!filePath.empty() && TryGetRepositoryRelativePath(filePath, relPath))
+    std::filesystem::path relPath;
+    if (!filePath.empty())
     {
-        args = {"file", "history", relPath, std::to_string(maxEntries)};
+        if (!VCS::TryGetPathForAction("Lore", "read the history of", filePath, m_RepositoryRoot, relPath))
+            return {};
+        args = {"file", "history", VCS::PathArgument(PathToUtf8(relPath), VCS::PathArgumentForm::NoEndOfOptions), std::to_string(maxEntries)};
     }
     else
     {
@@ -576,7 +586,8 @@ void LoreIntegration::UpdateStatusCache()
     // staged or conflicted node. The CLI runs outside the lock so UI-thread
     // GetFileStatus lookups keep answering from the previous snapshot.
     std::vector<std::string> args = {"status", "--scan"};
-    auto result = LoreCommandExecutor::ExecuteJson(m_LoreExecutable, m_RepositoryRoot, args);
+    auto result = LoreCommandExecutor::ExecuteJson(
+        m_LoreExecutable, m_RepositoryRoot, args, VCSCommandExecutor::kDefaultStatusTimeout);
 
     if (m_StatusPoller.IsStopping())
     {
@@ -632,7 +643,7 @@ std::string LoreIntegration::ReadCommittedContent(const std::filesystem::path& f
     }
 
     std::string relPath;
-    if (!TryGetRepositoryRelativePath(filePath, relPath))
+    if (!TryGetLorePath(filePath, m_RepositoryRoot, relPath))
     {
         return {};
     }
@@ -641,7 +652,8 @@ std::string LoreIntegration::ReadCommittedContent(const std::filesystem::path& f
     // as recorded in the current revision; it only writes to disk, so a
     // scratch file carries the bytes back.
     const std::filesystem::path scratch = MakeScratchFilePath(filePath);
-    std::vector<std::string> args = {"file", "write", "--path", relPath, "--output", scratch.string()};
+    std::vector<std::string> args = {"file", "write", "--path", VCS::PathArgument(relPath, VCS::PathArgumentForm::NoEndOfOptions),
+                                     "--output", PathToNativeUtf8(scratch)};
     auto result = LoreCommandExecutor::Execute(m_LoreExecutable, m_RepositoryRoot, args, true);
 
     std::string content;
@@ -655,7 +667,7 @@ std::string LoreIntegration::ReadCommittedContent(const std::filesystem::path& f
             content = buffer.str();
         }
     }
-    else
+    else if (result.stopReason != VCSCommandExecutor::StopReason::Cancelled)
     {
         Logger::Log::Warning("Lore: file write failed for {}: {}", relPath, result.error);
     }
@@ -673,43 +685,20 @@ bool LoreIntegration::OpenDiff(const std::filesystem::path& filePath,
         return false;
     }
 
-    std::string relPath;
-    if (!TryGetRepositoryRelativePath(filePath, relPath))
+    std::filesystem::path relPath;
+    if (!VCS::TryGetPathForAction("Lore", "diff", filePath, m_RepositoryRoot, relPath))
     {
-        Logger::Log::Warning("Lore OpenDiff: Failed to get relative path for {}", filePath.string());
         return false;
     }
 
     if (!externalDiffTool.empty() && std::filesystem::exists(externalDiffTool))
     {
-        // Two-pane compare: the committed content goes to a scratch file that
-        // the tool keeps open; the OS reclaims the temp directory.
         const std::string base = ReadCommittedContent(filePath);
-        const std::filesystem::path basePath = MakeScratchFilePath(filePath);
-        {
-            std::ofstream baseFile(basePath, std::ios::binary);
-            baseFile << base;
-        }
-#ifdef _WIN32
-        // No shell reads the arguments, so each path reaches the tool whole.
-        Platform::LaunchDetached(externalDiffTool, {basePath.string(), filePath.string()});
-#else
-        pid_t pid = fork();
-        if (pid == 0)
-        {
-            execlp(externalDiffTool.string().c_str(),
-                   externalDiffTool.filename().string().c_str(),
-                   basePath.string().c_str(),
-                   filePath.string().c_str(),
-                   nullptr);
-            _exit(1);
-        }
-#endif
-        return true;
+        return VCS::OpenExternalDiff(externalDiffTool, filePath, base);
     }
 
     // `lore diff <path>`: current revision against the working file.
-    std::vector<std::string> args = {"diff", relPath};
+    std::vector<std::string> args = {"diff", VCS::PathArgument(PathToUtf8(relPath), VCS::PathArgumentForm::NoEndOfOptions)};
     auto result = LoreCommandExecutor::Execute(m_LoreExecutable, m_RepositoryRoot, args, false);
     return result.success;
 }

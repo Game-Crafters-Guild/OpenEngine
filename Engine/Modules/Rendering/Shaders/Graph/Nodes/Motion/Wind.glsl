@@ -8,7 +8,7 @@
 // @param direction "Direction" default=vec3(1,0,0)
 // @param amplitude "Amplitude" default=0.1
 // @param frequency "Frequency" default=2
-// @out offset "Position Offset" hint=position
+// @out offset "Offset" hint=position
 // @stage any
 // @pure
 void SG_WindSway(vec3 localPos, float time, vec3 direction, float amplitude, float frequency, out vec3 offset)

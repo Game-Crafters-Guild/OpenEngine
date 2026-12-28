@@ -25,6 +25,8 @@ struct ChannelJob
     UniquePtr<TaskBase> Envelope;
     // The channel's static literal.
     const char* Channel = nullptr;
+    // The channel's monotonic id (JobChannelState::Id()).
+    uint64 ChannelId = 0;
 };
 
 /**
@@ -50,6 +52,7 @@ class JobChannelState
 
     WorkStealingThreadPool& Pool() const { return m_Pool; }
     const char* Name() const { return m_Name; }
+    uint64 Id() const { return m_Id; }
     uint32 MaxRunning() const { return m_MaxRunning; }
 
     enum class Admission
@@ -93,6 +96,7 @@ class JobChannelState
 
     WorkStealingThreadPool& m_Pool;
     const char* const m_Name;
+    const uint64 m_Id;
     const uint32 m_MaxRunning;
 
     std::mutex m_Mutex;

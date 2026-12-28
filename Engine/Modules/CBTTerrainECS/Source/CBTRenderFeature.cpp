@@ -11,7 +11,6 @@
 #include "CBTTerrain/CBTScreenTarget.h"
 #include "CBTTerrain/CBTUpdateNode.h"
 
-#include "Engine/Rendering/DepthDrawRecorder.h"
 #include "Engine/Rendering/DrawCommand.h"
 #include "Engine/Rendering/DrawCommandProducer.h"
 #include "Engine/Rendering/Material.h"
@@ -57,7 +56,6 @@
 #include <cstdlib>   // getenv (GE_CBT_DESC_DEBUG)
 #include <cstring>   // memcpy
 #include <filesystem>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -70,74 +68,18 @@ using namespace GameEngine::CBTTerrain;
 
 namespace
 {
-// View-prioritised split metric. Redistributes the fixed bisector pool
-// toward the camera when the pool is contended, so the near patch reaches the pixel target
-// while the periphery stays coarse. Ships default-ON; A/B on the same build via
-// GE_CBT_NEAR_BIAS=0 (force off) / =1 (force on). The near/far radii scale SUB-LINEARLY with
-// the camera's altitude above the surface (CBTNearBias.h: nearR = 100 * sqrt(alt)) so the
-// full-detail disc shrinks slowly on descent — a mid-distance feature keeps its detail as the
-// camera drops toward it instead of coarsening (the #620 zoom-in fix). The in-shader occupancy
-// gate makes an unsaturated frame classify exactly as today regardless of the toggle.
-constexpr bool kNearBiasDefaultEnabled = true;
-
-bool NearBiasEnabled()
+// Stable derived GUID of the terrain material a reflection probe face draws with: the same document, registered a
+// second time with CBTTerrainProbeFaceMaterialKeywords. Only EnsureMaterial names it.
+const GUID& CBTTerrainProbeFaceMaterialGuid()
 {
-    static const bool enabled = [] {
-        if (const char* v = std::getenv("GE_CBT_NEAR_BIAS"))
-            return std::atoi(v) != 0;
-        return kNearBiasDefaultEnabled;
-    }();
-    return enabled;
+    static const GUID kGuid = GUID::Derive(GUID{}, "cbt_terrain/probe_face_material");
+    return kGuid;
 }
 
-// Walking-headroom demand shaping (walking-headroom slice — DemandTuning UBO field). Ships
-// default-ON; A/B on the same build via GE_CBT_DEMAND_TUNING=0 (force off). See cbt_layout.glsl
-// demandTuning for the field semantics; the editor defaults live in CBTDemandTuning.h, shared
-// with the headless probes that run the production demand model.
-constexpr bool kDemandTuningDefaultEnabled = true;
-
-bool DemandTuningEnabled()
-{
-    static const bool enabled = [] {
-        if (const char* v = std::getenv("GE_CBT_DEMAND_TUNING"))
-            return std::atoi(v) != 0;
-        return kDemandTuningDefaultEnabled;
-    }();
-    return enabled;
-}
-
-// Screen-area priority ordering (round-8c look-back — PriorityParams UBO field). Orders the fixed
-// pool's split budget by ON-SCREEN facet area under saturation so the largest (most jarring) facets
-// refine first: the fix for "look away from the flatten plateau, look back, it rebuilds slowly with
-// artifacts". Ships default-ON; A/B on the same build via GE_CBT_PRIORITY=0 (force off, the pre-slice
-// unordered metric). See cbt_layout.glsl priorityParams for the field semantics; the editor
-// defaults live in CBTDemandTuning.h, shared with the headless probes that run the production
-// demand model (the headless look-back oracle sets its own values to characterize each knob).
-constexpr bool kPriorityDefaultEnabled = true;
-
-bool PriorityEnabled()
-{
-    static const bool enabled = [] {
-        if (const char* v = std::getenv("GE_CBT_PRIORITY"))
-            return std::atoi(v) != 0;
-        return kPriorityDefaultEnabled;
-    }();
-    return enabled;
-}
-
-// Water plane (the WaterPlane UBO field; the term itself is in Kernel_Classify). Keeps the seabed
-// a camera above the water cannot see coarse — split and merge thresholds scaled by
-// kSubmergedCoarsen — instead of refining it to TargetPixelError. The
-// plane is the Ocean module's sea level when an ocean is drawn, else the Terrain component's
-// authored SeaLevel (a water mesh the engine cannot otherwise recognise). Ships default-ON; A/B
-// on the same build via GE_CBT_WATER_PLANE=0 (force off).
-constexpr bool kWaterPlaneDefaultEnabled = true;
-// Threshold multiplier for a submerged bisector: 8x the pixel target, 1/64 the triangles. Hidden
-// seabed only has to (a) sample the heightfield often enough that a rise inside one facet is
-// found — at 8 x TPE 8 a facet is ~64 px across — and (b) give the water's depth fog a depth
-// buffer, which is smooth at that size. The far-field near-bias coarsens VISIBLE ground by up to
-// kNearBiasMaxCoarsen (6x); ground nobody sees can afford more.
-constexpr float kSubmergedCoarsen = 8.0f;
+// A probe face's far terrain draw writes NDC depth (near x this) / view depth: under every draw of the face nearer
+// than (1 - this) x the reach R (0.3 mm short of 320 m), in the order of view depth. Float32 keeps that order: its
+// relative step does not depend on this scale, and the depth at 100 km (5e-14) is a normal float.
+constexpr float kProbeFaceFarDrawNearScale = 1.0e-6f;
 
 // Content-aware split (the WaterPlane UBO field's w; the term itself is in Kernel_Classify). A planar
 // facet splits only while its height range projects above this many pixels: flat ground stops
@@ -155,61 +97,63 @@ float ContentAwareSplitPx()
     }();
     return px;
 }
-// Margin below an authored (opaque) water surface within which the seabed still refines at full
-// detail: the height slack of one coarsened facet next to the shoreline, so a rise that breaks the
-// surface inside a facet whose corners all sit just under it is still sampled. A ~7 m facet
-// (8 x TPE 8 at 100 m, 1080p) on a seabed sloping <= 15 degrees varies ~1.9 m across.
-constexpr float kOpaqueWaterMarginM = 2.0f;
 
-bool WaterPlaneEnabled()
+// The calm water surface the terrain sits under: the Ocean module's sea level when an ocean is drawn (the
+// level the surface shades at), else the Terrain component's authored SeaLevel (a water mesh the engine
+// cannot otherwise see, under which nothing shows through). Source and SurfaceY only.
+CBTWaterPlane ResolveWaterSurface(RenderServices& rs, float terrainSeaLevel)
 {
-    static const bool enabled = [] {
-        if (const char* v = std::getenv("GE_CBT_WATER_PLANE"))
-            return std::atoi(v) != 0;
-        return kWaterPlaneDefaultEnabled;
-    }();
-    return enabled;
-}
-
-// The ocean's margin is how deep its seabed stays visible from above (Ocean's
-// OceanSeabedVisibleDepthM: the depth fog's density and end distance, and the shallow clarity
-// window, which keeps the shallows clear over its first meters of view ray), beyond which the
-// seabed reads as deep water whatever its shape. Never below the opaque margin (the shoreline
-// slack stays).
-float OceanVisibleDepthM(const Ocean::OceanParamsGPU& params)
-{
-    return std::max(Ocean::OceanSeabedVisibleDepthM(params), kOpaqueWaterMarginM);
-}
-
-// The Ocean module's surface, when one is drawn, IS the water the terrain sits under: its sea
-// level (preset, origin shift and all) is what the surface shades at, so the classifier reads the
-// same value. Without an ocean, the Terrain component's authored SeaLevel names a water mesh the
-// engine cannot otherwise see, under which nothing shows through.
-CBTWaterPlane ResolveWaterPlane(RenderServices& rs, float terrainSeaLevel)
-{
-    if (!WaterPlaneEnabled())
-        return {CBTWaterPlaneSource::SwitchedOff};
     if (const auto* ocean = rs.GetFeature<Ocean::OceanRenderFeature>(); ocean && ocean->HasOcean())
-    {
-        const Ocean::OceanParamsGPU params = ocean->GetParams();
-        return {CBTWaterPlaneSource::Ocean, params.SeaLevel, OceanVisibleDepthM(params), kSubmergedCoarsen};
-    }
+        return {CBTWaterPlaneSource::Ocean, ocean->GetParams().SeaLevel};
     if (terrainSeaLevel > Components::kNoTerrainSeaLevel)
-        return {CBTWaterPlaneSource::TerrainSeaLevel, terrainSeaLevel, kOpaqueWaterMarginM, kSubmergedCoarsen};
+        return {CBTWaterPlaneSource::TerrainSeaLevel, terrainSeaLevel};
     return {CBTWaterPlaneSource::NoWater};
 }
 
-// The staged CBT shader dir (the kernel program(s) + the graphics shaders + cbt_layout.glsl)
-// under the install assets root; empty when @p probeName is not staged there. The probe asks
-// CBTKernelSet what its own loader will open, so the two cannot disagree about which build's
-// program shape is on disk.
+// The water that hides the seabed from the view `viewId` (Ocean::OceanRenderFeature::GetSeabedCover). Only the views
+// that someone looks through the ocean's surface with: a capture or a preview view gets no cover.
+Ocean::OceanSeabedCover SeabedCoverOfView(RenderServices& rs, ViewId viewId)
+{
+    const auto* ocean = rs.GetFeature<Ocean::OceanRenderFeature>();
+    const ViewDesc* view = rs.Views().FindViewDesc(viewId);
+    if (ocean == nullptr || view == nullptr ||
+        (view->purpose != ViewPurpose::Game && view->purpose != ViewPurpose::EditorScene))
+        return {};
+    return ocean->GetSeabedCover(rs.Views().ResolveCameraData(viewId), rs.Views().ResolveCameraRanges(viewId).Near);
+}
+
+// The unit world axis that `camera` looks along: the eye-depth row of its view matrix (+Z forward).
+Mathematics::Vector3 ViewAxis(const Rendering::CameraData& camera)
+{
+    return {camera.view[0][2], camera.view[1][2], camera.view[2][2]};
+}
+
+// The water plane of the classify for the view `viewId` (the term is in Kernel_Classify): the ocean's
+// (ResolveOceanWaterPlane), or an authored opaque sea level that hides the seabed kCBTWaterShoreSlackM under it.
+CBTWaterPlane ResolveWaterPlane(RenderServices& rs, ViewId viewId, float terrainSeaLevel)
+{
+    const CBTWaterPlane surface = ResolveWaterSurface(rs, terrainSeaLevel);
+    if (surface.Source == CBTWaterPlaneSource::TerrainSeaLevel)
+        return {surface.Source,
+                surface.SurfaceY,
+                0.0f,
+                kCBTSubmergedCoarsen,
+                CBTTerrain::kCBTWaterShoreSlackM,
+                0.0f,
+                0.0f,
+                CBTTerrain::kCBTWaterShoreSlackM};
+    if (surface.Source != CBTWaterPlaneSource::Ocean)
+        return surface;
+    const Ocean::OceanParamsGPU params = rs.GetFeature<Ocean::OceanRenderFeature>()->GetParams();
+    return ResolveOceanWaterPlane(surface.SurfaceY, Ocean::OceanSeabedVisibleDepthM(params),
+                                  SeabedCoverOfView(rs, viewId));
+}
+
+// The installed CBT shader dir (kernel programs, graphics shaders, cbt_layout.glsl), in the packed file or on
+// disk; empty when it does not hold @p probeName. The probe is the file that CBTKernelSet's own loader opens.
 std::filesystem::path FindCBTShaderDir(const std::string& probeName)
 {
-    const std::filesystem::path shaderDir = ApplicationPaths::GetInstallAssetsRoot() / "Shaders" / "CBT";
-    std::error_code ec;
-    if (!std::filesystem::exists(shaderDir / probeName, ec))
-        return {};
-    return shaderDir;
+    return ApplicationPaths::FindInstalledShaderFolder("CBT", probeName);
 }
 // Appends the raw bytes of a padding-free trivially copyable value to the update-input key.
 template <class T>
@@ -243,6 +187,39 @@ bool PipelineViewDrawsCbtTerrain(const Rendering::ViewDesc& view, const TerrainE
     return TerrainECS::TerrainRenderFeature::PurposeDrawsTerrain(view.purpose) && terrainRender != nullptr &&
            terrainRender->ViewDrawsActiveTerrain(view.ActiveRenderLayerMask());
 }
+
+// The level scale t / (f x s0) of the draw's level rule lambda = log2(distance x scale) for `camera` over a
+// terrain `sizeX` x `sizeZ` meters with `samplesX` x `samplesZ` level-0 samples: the page rule's view
+// (TerrainHeightPageDriver states its view the same way) and the coarser axis's texel. 0 when it has none.
+float DrawLevelScale(const Rendering::CameraData& camera, float targetPixelError, float sizeX, float sizeZ,
+                     uint32_t samplesX, uint32_t samplesZ)
+{
+    if (samplesX < 2u || samplesZ < 2u || !(std::abs(camera.proj[1][1]) > 0.0f))
+        return 0.0f;
+    const TerrainECS::PageLevelView view = TerrainECS::MakePageLevelView(
+        TerrainECS::kPageLevelReferenceRows, 2.0f * std::atan(1.0f / std::abs(camera.proj[1][1])), targetPixelError);
+    const float level0Texel =
+        std::max(sizeX / static_cast<float>(samplesX - 1u), sizeZ / static_cast<float>(samplesZ - 1u));
+    const float scale = view.TargetPixels / (view.FocalPixels * level0Texel);
+    return std::isfinite(scale) && scale > 0.0f ? scale : 0.0f;
+}
+
+// The terrain draws have no vertex stream: the vertex stage fetches the geometry from set 2.
+constexpr VertexAttributeFlags kTerrainDrawVertexFlags = VertexAttributeFlags::None;
+
+// The camera-prepass head variant of the terrain's draws in `viewId`, requested when the cache lacks it.
+struct PrepassHeadVariant
+{
+    const PipelineVariantCache::VariantServeUnit* Unit = nullptr;
+    MaterialKeyword Keywords = MaterialKeyword::None;
+};
+
+PrepassHeadVariant FindOrRequestPrepassHeadVariant(RenderServices& rs, const Engine::Renderer::Material& material,
+                                                   ViewId viewId)
+{
+    const MaterialKeyword keywords = CBTTerrainPrepassHeadKeywords(rs.GetWorldPassKeywords(viewId));
+    return {FindOrRequestCBTPrepassHead(rs, material, kTerrainDrawVertexFlags, keywords), keywords};
+}
 } // namespace
 
 CBTRenderFeature::~CBTRenderFeature()
@@ -250,6 +227,7 @@ CBTRenderFeature::~CBTRenderFeature()
     // RenderServices destroys its features before the device and the texture service.
     if (m_Services)
         m_TerrainShadowBake.Release(*m_Services);
+    m_TerrainSkyVisibilityBake.Shutdown(m_Device);
     m_ActivityReadback.Shutdown();
     m_Instance.Shutdown();
     m_KernelSet.Shutdown();
@@ -309,16 +287,16 @@ bool CBTRenderFeature::EnsureInitialized(IDevice& device, RenderServices& rs)
                       m_KernelSet.IsNarrowHeap() ? CBTTerrain::kHeap32DecodeSubdiv
                                                  : CBTTerrain::kMaxDecodeSubdiv);
 
-    // Register the material now (its compile runs on a worker); a failed registration
-    // is retried in BuildDrawCommand.
+    // Register the materials now (their compiles run on workers). A failed registration is not retried
+    // (m_MaterialAttempted): EmitForwardDraw then draws nothing.
     EnsureMaterial(rs);
 
     // A device rebuild runs the bring-up again; the registration stays. writesDepth is false: the
     // terrain reports its depth changes through WritesDynamicDepth, so a terrain at rest keeps the
     // depth-derived idle skips.
-    if (!m_PlanarReflectionEmit)
-        m_PlanarReflectionEmit = rs.RegisterForwardEmit(
-            [this](ForwardEmitContext& ctx) { EmitPlanarReflectionDraw(ctx); }, /*writesDepth=*/false);
+    if (!m_FollowerEmit)
+        m_FollowerEmit = rs.RegisterForwardEmit([this](ForwardEmitContext& ctx) { EmitFollowerDraw(ctx); },
+                                                /*writesDepth=*/false);
 
     m_Initialized = true;
     Logger::Log::Info("CBTRenderFeature: initialized (kernels + {} MiB instance)",
@@ -381,7 +359,9 @@ void CBTRenderFeature::OnDeviceRebuilt(IDevice* device)
     m_CullViews.clear();
     m_BoundHeightmap = {};
     m_TerrainShadowSource = {};
+    m_PlanarHorizonBounds = {};
     m_TerrainShadowBake.OnDeviceRebuilt();
+    m_TerrainSkyVisibilityBake.OnDeviceRebuilt();
     for (uint32_t i = 0; i < CBTTerrain::kCBTFrameParamsRing; ++i)
     {
         m_AtlasUploadedTableVersion[i] = 0u;
@@ -494,14 +474,16 @@ void CBTRenderFeature::ConsumeTerrainRetire(const TerrainECS::TerrainRenderFeatu
 
 bool CBTRenderFeature::EnsureMaterial(RenderServices& rs)
 {
-    if (m_Material)
+    if (m_Material && m_ProbeFaceMaterial)
         return true;
     if (m_MaterialAttempted)
         return false;
     m_MaterialAttempted = true;
 
     auto& registry = rs.Materials().Registry();
-    if ((m_Material = registry.Find(CBTTerrainMaterialGuid())) != nullptr)
+    m_Material = registry.Find(CBTTerrainMaterialGuid());
+    m_ProbeFaceMaterial = registry.Find(CBTTerrainProbeFaceMaterialGuid());
+    if (m_Material && m_ProbeFaceMaterial)
         return true;
 
     // Document and keywords come from the shared builder so this registration and
@@ -511,10 +493,15 @@ bool CBTRenderFeature::EnsureMaterial(RenderServices& rs)
     // The base compile runs on a worker: on a cold shader cache it takes seconds, and
     // this is reached from the render-graph declaration on the main thread. The terrain
     // is not drawn until the pipeline publishes (BuildDrawCommand).
-    m_Material = rs.Materials().RegisterMaterialFromDocument(
-        CBTTerrainMaterialGuid(), BuildCBTTerrainMaterialDocument(),
-        CBTTerrainMaterialKeywords(), MaterialSystem::BaseCompileMode::Async);
     if (!m_Material)
+        m_Material = rs.Materials().RegisterMaterialFromDocument(
+            CBTTerrainMaterialGuid(), BuildCBTTerrainMaterialDocument(),
+            CBTTerrainMaterialKeywords(), MaterialSystem::BaseCompileMode::Async);
+    if (!m_ProbeFaceMaterial)
+        m_ProbeFaceMaterial = rs.Materials().RegisterMaterialFromDocument(
+            CBTTerrainProbeFaceMaterialGuid(), BuildCBTTerrainMaterialDocument(),
+            CBTTerrainProbeFaceMaterialKeywords(), MaterialSystem::BaseCompileMode::Async);
+    if (!m_Material || !m_ProbeFaceMaterial)
     {
         Logger::Log::Error("CBTRenderFeature: failed to register the CBT material");
         return false;
@@ -551,9 +538,20 @@ void CBTRenderFeature::RequestColorPipelines(RenderServices& rs,
     // same mesh-free contributor narrowing as the live draw.
     const MaterialKeyword contributorKeywords =
         ComposeColorKeywords(*worldPassKeywords, MaterialKeyword::None, std::nullopt);
-    rs.Materials().Variants().WarmColorVariant(*m_Material, VertexAttributeFlags::None,
+    rs.Materials().Variants().WarmColorVariant(*m_Material, kTerrainDrawVertexFlags,
                                                PrimitiveTopology::TriangleList, contributorKeywords,
                                                rs.GetFrontFace(), ColorDepthTest::Material, *worldColorFormats);
+}
+
+void CBTRenderFeature::RequestPrepassHead(RenderServices& rs, ViewId viewId)
+{
+    // The live draw asks for its head only once its base pipeline exists (BuildDrawCommand).
+    if (!EnsureMaterial(rs) || !m_Material || !m_Material->GetGraphicsPipelineId().IsValid())
+        return;
+    const PrepassHeadVariant head = FindOrRequestPrepassHeadVariant(rs, *m_Material, viewId);
+    if (head.Unit)
+        (void)rs.Materials().Variants().EnsureConcreteWarm(*m_Material, head.Unit->PipelineId,
+                                                           rs.Views().GetViewPrepassFormatKey(viewId));
 }
 
 bool CBTRenderFeature::ClaimUpdate(const void* graph, uint64_t rgFrameIndex)
@@ -586,7 +584,7 @@ bool CBTRenderFeature::WritesDynamicDepth() const
 bool CBTRenderFeature::RunsOffFrustumKeepStep() const
 {
     return m_DomainConfig.DomainMode != CBTTerrain::kDomainSpherical &&
-           m_Classify.Mode == CBTTerrain::kClassifyScreenSpace && DemandTuningEnabled();
+           m_Classify.Mode == CBTTerrain::kClassifyScreenSpace;
 }
 
 bool CBTRenderFeature::ArmsPoolPressure() const
@@ -617,14 +615,38 @@ bool CBTRenderFeature::TerrainSourceChanged() const
     return source != m_BoundHeightmap;
 }
 
-Rendering::TextureHandle CBTRenderFeature::PagedHeightSource(uint32_t terrainIndex, std::span<const uint32_t>& words,
-                                                             uint64_t& version) const
+Rendering::TextureHandle CBTRenderFeature::PagedHeightSource(const RenderServices& rs, uint32_t terrainIndex,
+                                                             std::span<const uint32_t>& words, uint64_t& version) const
 {
-    const auto* pages = m_Services ? m_Services->GetFeature<TerrainECS::TerrainPageFeature>() : nullptr;
+    const auto* pages = rs.GetFeature<TerrainECS::TerrainPageFeature>();
     if (pages == nullptr || m_KernelSet.IsNarrowHeap() || !pages->CacheTexture().IsValid() ||
         !pages->LatchedTable(terrainIndex, words, version))
         return {};
     return pages->CacheTexture();
+}
+
+Rendering::TextureHandle CBTRenderFeature::PagedHeightSource(uint32_t terrainIndex, std::span<const uint32_t>& words,
+                                                             uint64_t& version) const
+{
+    return m_Services ? PagedHeightSource(*m_Services, terrainIndex, words, version) : Rendering::TextureHandle{};
+}
+
+bool CBTRenderFeature::DrawnSphericalPlanetReadsEditedPages(const RenderServices& rs) const
+{
+    if (!m_Active || m_DomainConfig.DomainMode != CBTTerrain::kDomainSpherical)
+        return false;
+    const auto* terrainFeature = rs.GetFeature<TerrainECS::TerrainRenderFeature>();
+    const auto* pages = rs.GetFeature<TerrainECS::TerrainPageFeature>();
+    if (terrainFeature == nullptr || pages == nullptr)
+        return false;
+    const TerrainECS::TerrainRenderFeature::ActiveHeightSource active = terrainFeature->GetActiveHeightSource();
+    if (!active.Present)
+        return false;
+    std::span<const uint32_t> words;
+    uint64_t version = 0u;
+    if (!PagedHeightSource(rs, active.TerrainIndex, words, version).IsValid())
+        return false;
+    return pages->HasCommittedHeightEdits(active.TerrainIndex);
 }
 
 uint32_t CBTRenderFeature::PagedSurfacePlanes(uint32_t terrainIndex, std::span<const uint32_t>& words,
@@ -728,48 +750,38 @@ bool CBTRenderFeature::BuildPrepassHead(RenderServices& rs, ViewId viewId, const
 {
     if (!m_Material)
         return false;
-    // The vertex stage fetches the geometry (gIdxVis, gVertex from set 2), so the head is the material's depth
-    // variant with no fragment stage, never the shared depth pipeline, which knows nothing of the modifier. It
-    // has no vertex stream and binds the sets its pipeline declares (PipelineSetCount below).
-    const MaterialKeyword headKeywords =
-        ChooseDepthHeadPipeline(ForwardProducerPrepassKeywords(rs.GetWorldPassKeywords(viewId)),
-                                DepthPassType::Prepass, /*alphaTest=*/false, /*vertexModified=*/true, /*sharedDepthOffered=*/false,
-                                /*writesReliefDepth=*/false, /*shadesAlongRay=*/false)
-            .Keywords;
-    const VertexAttributeFlags headVertexFlags = colorDraw.VertexFlags;
-    PipelineVariantCache& variants = rs.Materials().Variants();
-    const PipelineVariantCache::VariantServeUnit* head =
-        FindOrRequestCBTPrepassHead(rs, *m_Material, headVertexFlags, headKeywords);
+    // The head has no vertex stream and binds the sets its pipeline declares (PipelineSetCount below).
+    const PrepassHeadVariant variant = FindOrRequestPrepassHeadVariant(rs, *m_Material, viewId);
+    const PipelineVariantCache::VariantServeUnit* head = variant.Unit;
     // A head whose pipeline the device has not built (still building, or failed) is not drawn: the color
     // draw writes its own depth instead.
-    if (!head || !variants.EnsureConcreteWarm(*m_Material, head->PipelineId, rs.Views().GetViewPrepassFormatKey(viewId)))
+    if (!head || !rs.Materials().Variants().EnsureConcreteWarm(*m_Material, head->PipelineId,
+                                                               rs.Views().GetViewPrepassFormatKey(viewId)))
         return false;
     outHead = colorDraw;
-    outHead.VertexFlags = headVertexFlags;
+    outHead.VertexFlags = kTerrainDrawVertexFlags;
     outHead.InternedPipeline = head->PipelineId;
     outHead.PipelineMeta = head->VariantMeta.get();
     // The modifier reads gIdxVis, gVertex and TerrainParamsBuffer from set 2: the binder walks the sets the head's pipeline declares.
     outHead.PipelineSetCount = static_cast<uint32_t>(head->SetLayouts.size());
-    outHead.PassKeywords = headKeywords;
+    outHead.PassKeywords = variant.Keywords;
     return true;
 }
 
-bool CBTRenderFeature::BuildDrawCommand(RenderServices& rs, ViewId viewId,
-                                        MaterialKeyword passKeywords, DrawCommand& outCmd)
+bool CBTRenderFeature::BuildDrawCommand(RenderServices& rs, ViewId viewId, MaterialKeyword passKeywords,
+                                        Engine::Renderer::Material& material, DrawCommand& outCmd)
 {
-    if (!EnsureMaterial(rs) || !m_Material)
-        return false;
-
     // Null-variant guard (plan §9): the POC's silent failure was a vertex-stage
     // compile error that produced a pipeline with setLayouts == 0, so
     // ExecuteIndirectDraws early-outed every frame with nothing on screen. Assert
     // loudly here instead — an empty draw is better than a black frame with no clue.
-    const GraphicsPipelineId pipeId = m_Material->GetGraphicsPipelineId();
+    const GraphicsPipelineId pipeId = material.GetGraphicsPipelineId();
     // Still compiling on a worker (EnsureMaterial): nothing to draw yet, and not a failure.
-    if (!pipeId.IsValid() && rs.Materials().IsBaseCompileInFlight(CBTTerrainMaterialGuid()))
+    if (!pipeId.IsValid() && rs.Materials().IsBaseCompileInFlight(material.GetGuid()))
         return false;
-    const GraphicsPipelineDesc* pipeDesc = m_Device ? m_Device->LookupGraphicsPipeline(pipeId) : nullptr;
-    if (!pipeId.IsValid() || !pipeDesc || pipeDesc->DescriptorSetLayouts.empty())
+    // Read under the cache mutex: workers can intern pipelines and move the cache's storage at any time.
+    const uint32_t setLayoutCount = m_Device ? m_Device->GetGraphicsPipelineSetLayoutCount(pipeId) : 0u;
+    if (setLayoutCount == 0)
     {
         Logger::Log::Error("CBTRenderFeature: CBT graphics variant has no descriptor set layouts "
                            "(setLayouts=0) — the composed vertex/fragment shader failed to compile. "
@@ -900,7 +912,7 @@ bool CBTRenderFeature::BuildDrawCommand(RenderServices& rs, ViewId viewId,
                           buffers[0].Offset, buffers[1].Buffer.id, buffers[2].Buffer.id, buffers[2].Range,
                           res.GetIdentityIndexBuffer().id, res.GetDrawCountBuffer().id,
                           res.GetBuffer(CBTBinding::IndirectDraw).id, drawStream * kIndirectDrawStrideBytes,
-                          static_cast<const void*>(m_Material->GetShaderMeta().get()));
+                          static_cast<const void*>(material.GetShaderMeta().get()));
     }
 
     outCmd = DrawCommand{};
@@ -909,8 +921,8 @@ bool CBTRenderFeature::BuildDrawCommand(RenderServices& rs, ViewId viewId,
     // the world pass resolve the variant for `PassKeywords` — which is what makes
     // the SSSR normal-roughness + albedo outputs exist on the terrain at all, and
     // matches the rows MaterialVariantCook emits for this material.
-    outCmd.Material = m_Material;
-    outCmd.VertexFlags = VertexAttributeFlags::None;
+    outCmd.Material = &material;
+    outCmd.VertexFlags = kTerrainDrawVertexFlags;
     outCmd.PassKeywords = passKeywords;
     // No vertex buffer (customVertexShader); an identity index buffer so the
     // DrawIndexedIndirectCount path walks gl_VertexIndex 0..indexCount-1.
@@ -1012,7 +1024,7 @@ bool CBTRenderFeature::BuildDrawCommand(RenderServices& rs, ViewId viewId,
 }
 
 void CBTRenderFeature::EmitForwardDraw(RenderServices& rs, RenderGraph::RGFrame& frame, ViewId viewId,
-                                       MaterialKeyword passKeywords, bool withPrepassHead)
+                                       MaterialKeyword passKeywords, bool withPrepassHead, bool probeFace)
 {
     // Bisect toggle (GE_CBT_NO_DRAW=1): the CBT.Update compute keeps running, and no view draws the terrain.
     static const bool kCbtNoDraw = std::getenv("GE_CBT_NO_DRAW") != nullptr;
@@ -1028,12 +1040,14 @@ void CBTRenderFeature::EmitForwardDraw(RenderServices& rs, RenderGraph::RGFrame&
     if (!outputs.IndirectDraw.IsValid())
         return;
 
+    if (!EnsureMaterial(rs))
+        return;
     DrawCommand cmd{};
-    if (!BuildDrawCommand(rs, viewId, passKeywords, cmd))
+    if (!BuildDrawCommand(rs, viewId, passKeywords, probeFace ? *m_ProbeFaceMaterial : *m_Material, cmd))
         return;
     cmd.Producer = m_DrawProducer;
     const bool listed = FindCullView(viewId) < kCBTMaxCullViews;
-    if (!listed)
+    if (!listed && !probeFace)
         NoteUnlistedCullView(rs, viewId);
 
     // The head is the color draw drawn again by the material's depth-only variant into the camera
@@ -1046,6 +1060,8 @@ void CBTRenderFeature::EmitForwardDraw(RenderServices& rs, RenderGraph::RGFrame&
     // only its set 2.
     rs.EmitForwardCommand(viewId, cmd, hasHead ? ForwardDrawDepth::Prepass : ForwardDrawDepth::ColourPass,
                           hasHead ? &head : nullptr);
+    if (probeFace)
+        EmitProbeFaceFarDraw(rs, frame, viewId, cmd);
     // The draws read the indirect args, the view's index stream, the vertex cache and the height chain
     // (vertex stage). The identity index and count buffers are static and not declared.
     const std::pair<RenderGraph::RGBuffer, RenderGraph::RGBufferRead> drawReads[] = {
@@ -1074,9 +1090,54 @@ void CBTRenderFeature::EmitForwardDraw(RenderServices& rs, RenderGraph::RGFrame&
                 frame.ImportExternalTexture("Terrain.SurfacePageCache", plane, ResourceState::ShaderResource));
 }
 
-void CBTRenderFeature::EmitPlanarReflectionDraw(ForwardEmitContext& ctx)
+void CBTRenderFeature::EmitProbeFaceFarDraw(RenderServices& rs, RenderGraph::RGFrame& frame, ViewId viewId,
+                                            const DrawCommand& faceDraw)
 {
-    if (ctx.Purpose != ForwardEmitPurpose::PlanarReflection || ctx.Services == nullptr || ctx.Frame == nullptr)
+    if (rs.GetProfile().IsCompat())
+        return;
+    const float nearPlane = rs.Views().ResolveCameraRanges(viewId).Near;
+    assert(nearPlane > 0.0f && "a probe face camera has a near plane");
+    if (!(nearPlane > 0.0f))
+        return;
+    // A face draws no ocean and cuts a water mesh at its far plane, so the far draw clips the ground under the water's
+    // surface: the cube keeps the sky's floor there, not a dry seabed. The clip is a clip distance: on a device
+    // without it, a scene with water gets no far draw.
+    const CBTWaterPlane water = ResolveWaterSurface(rs, m_TerrainSeaLevel);
+    if (water.HasPlane() && !rs.GetProfile().UseClipDistance)
+        return;
+    // One block a frame serves every face: the faces share the near plane and this frame's level rule. The far
+    // draw's span reads the bindings when the world pass records, so they stay as filled for the whole frame.
+    if (m_ProbeFarDrawFrame != frame.FrameIndex())
+    {
+        const auto level = frame.AllocUpload<CBTTerrain::CBTDrawLevelParams>();
+        if (!level.Valid())
+            return;
+        *level.Ptr = m_DrawLevel;
+        const float clipsWater = water.HasPlane() ? 1.0f : 0.0f;
+        level.Ptr->FarDraw = Mathematics::Vector4(nearPlane * kProbeFaceFarDrawNearScale, clipsWater,
+                                                  water.HasPlane() ? water.SurfaceY : 0.0f, 0.0f);
+        m_ProbeFarDrawBuffers.assign(faceDraw.Bindings.Buffers.begin(), faceDraw.Bindings.Buffers.end());
+        static const auto kDrawLevelName = HashStringId("gCbtDrawLevel");
+        for (DrawBindings::BufferEntry& entry : m_ProbeFarDrawBuffers)
+        {
+            if (entry.Name != kDrawLevelName)
+                continue;
+            entry.Buffer = level.Buffer;
+            entry.Offset = level.Offset;
+            entry.Range = sizeof(CBTTerrain::CBTDrawLevelParams);
+        }
+        m_ProbeFarDrawFrame = frame.FrameIndex();
+    }
+    DrawCommand farDraw = faceDraw;
+    farDraw.Bindings.Buffers = m_ProbeFarDrawBuffers;
+    rs.EmitForwardCommand(viewId, farDraw, ForwardDrawDepth::ColourPass, nullptr);
+}
+
+void CBTRenderFeature::EmitFollowerDraw(ForwardEmitContext& ctx)
+{
+    const bool follower = ctx.Purpose == ForwardEmitPurpose::PlanarReflection ||
+                          ctx.Purpose == ForwardEmitPurpose::ReflectionProbeCapture;
+    if (!follower || ctx.Services == nullptr || ctx.Frame == nullptr)
         return;
     if (!m_Active || !m_Initialized)
         return;
@@ -1089,8 +1150,11 @@ void CBTRenderFeature::EmitPlanarReflectionDraw(ForwardEmitContext& ctx)
     if (terrainRender == nullptr || view == nullptr ||
         !terrainRender->ViewDrawsActiveTerrain(view->ActiveRenderLayerMask()))
         return;
-    // The mirror has no camera prepass, and its world pass sets the keywords (no shadows, no fog).
-    EmitForwardDraw(rs, *ctx.Frame, ctx.ViewId, MaterialKeyword::None, /*withPrepassHead=*/false);
+    // A mirror or a probe face has no camera prepass. A probe face draws with the probe face material (no shadows,
+    // fog or image-based light; flat ambient), every leaf (it is in no cull-view table), and every leaf again with
+    // no far plane (EmitProbeFaceFarDraw).
+    const bool probeFace = ctx.Purpose == ForwardEmitPurpose::ReflectionProbeCapture;
+    EmitForwardDraw(rs, *ctx.Frame, ctx.ViewId, MaterialKeyword::None, /*withPrepassHead=*/false, probeFace);
 }
 
 void CBTRenderFeature::CollectCullViewCandidates(RenderServices& rs, ViewId claimingView,
@@ -1141,6 +1205,21 @@ void CBTRenderFeature::BuildCullViewTable(RenderServices& rs, ViewId viewId, std
     if (!resources.ProvisionCullViewStreams(static_cast<uint32_t>(m_CullViews.size())))
         m_CullViews.resize(resources.GetCullViewStreams());
     params.CullViewInfo[0] = static_cast<uint32_t>(m_CullViews.size()) - 1u;
+    // The seabed that the ocean hides from a listed view leaves that view's stream (Kernel_Classify). The kernel
+    // measures every path under the water plane's floor, so a view whose cover has another floor hides nothing.
+    if (m_WaterPlane.Source != CBTWaterPlaneSource::Ocean)
+        return;
+    for (size_t view = 0; view < m_CullViews.size(); ++view)
+    {
+        const Ocean::OceanSeabedCover cover = SeabedCoverOfView(rs, m_CullViews[view]);
+        if (cover.HiddenPathM > 0.0f && cover.SurfaceFloorY == params.WaterPlane[0])
+        {
+            const Mathematics::Vector3 axis = ViewAxis(rs.Views().ResolveCameraData(m_CullViews[view]));
+            params.SeabedCover[view] = Mathematics::Vector4(axis.x, axis.y, axis.z, cover.HiddenPathM);
+            params.SeabedRefractionReach[view] = cover.RefractionReach;
+            params.SeabedRayDrop[view] = cover.SteepestRayDrop;
+        }
+    }
 }
 
 uint32_t CBTRenderFeature::FindCullView(ViewId viewId) const
@@ -1169,50 +1248,52 @@ void CBTRenderFeature::NoteUnlistedCullView(const RenderServices& rs, ViewId vie
 }
 
 void CBTRenderFeature::ApplyHeightChain(const TerrainECS::TerrainInstanceInfo& terrain,
-                                        const Rendering::CameraData& camera, uint32_t frameIndex,
-                                        CBTTerrain::CBTFrameParams& out)
+                                        const Rendering::CameraData& camera, std::span<const uint32_t> heightPageWords,
+                                        uint32_t frameIndex, CBTTerrain::CBTFrameParams& out)
 {
     CBTTerrain::CBTDrawLevelParams level{};
     uint32_t samplesX = 0;
     uint32_t samplesZ = 0;
     if (m_Device && terrain.HeightmapTexture.IsValid())
         m_Device->GetTextureSize(terrain.HeightmapTexture, samplesX, samplesZ);
-    const bool unified = m_DomainConfig.DomainMode == CBTTerrain::kDomainPlanar && !m_KernelSet.IsNarrowHeap() &&
-                         out.AtlasParams1[2] == 0.0f && samplesX >= 2u && samplesZ >= 2u && samplesX <= 0xFFFFu &&
-                         samplesZ <= 0xFFFFu;
-    const bool chained = unified && CBTTerrain::CBTHeightChainTopLevel(samplesX, samplesZ) > 0u &&
+    const bool planar = m_DomainConfig.DomainMode == CBTTerrain::kDomainPlanar && !m_KernelSet.IsNarrowHeap();
+    const bool paged = planar && heightPageWords.size() >= 2u;
+    const bool unified = planar && out.AtlasParams1[2] == 0.0f && samplesX >= 2u && samplesZ >= 2u &&
+                         samplesX <= 0xFFFFu && samplesZ <= 0xFFFFu;
+    // A paged draw measures its level on the height pages' lattice: words 0 and 1 of its table.
+    const float scale = paged     ? DrawLevelScale(camera, m_TargetPixelError, terrain.SizeX, terrain.SizeZ,
+                                                   heightPageWords[0], heightPageWords[1])
+                        : unified ? DrawLevelScale(camera, m_TargetPixelError, terrain.SizeX, terrain.SizeZ, samplesX,
+                                                   samplesZ)
+                                  : 0.0f;
+    const bool chained = unified && scale > 0.0f && CBTTerrain::CBTHeightChainTopLevel(samplesX, samplesZ) > 0u &&
                          CBTTerrain::CBTHeightRangeFirstLevel(samplesX - 1u, samplesZ - 1u) != 0u &&
-                         std::abs(camera.proj[1][1]) > 0.0f &&
                          m_Instance.ProvisionHeightChainWords(CBTTerrain::CBTHeightChainWords(samplesX, samplesZ));
+    // Only the surface of a paged or chained draw can set the terrain shadow's receiver, so only those draws publish
+    // the rule: the ray-traced mask (TerrainShadowMap::DrawLevelScale) then reads the receiver the surface reads.
+    if (scale > 0.0f && (paged || chained))
+    {
+        level.Eye[0] = out.CameraPos[0];
+        level.Eye[1] = out.CameraPos[1];
+        level.Eye[2] = out.CameraPos[2];
+        level.Eye[3] = scale;
+    }
     out.HeightChain[0] = 0.0f;
     out.HeightChain[1] = 0.0f;
     if (chained)
     {
-        // The page rule's view for this camera (TerrainHeightPageDriver states its view the same way),
-        // and the level-0 texel the rule measures in: the coarser of the two axes.
-        const TerrainECS::PageLevelView view = TerrainECS::MakePageLevelView(
-            TerrainECS::kPageLevelReferenceRows, 2.0f * std::atan(1.0f / std::abs(camera.proj[1][1])), m_TargetPixelError);
-        const float level0Texel = std::max(terrain.SizeX / static_cast<float>(samplesX - 1u),
-                                           terrain.SizeZ / static_cast<float>(samplesZ - 1u));
-        const float scale = view.TargetPixels / (view.FocalPixels * level0Texel);
-        if (std::isfinite(scale) && scale > 0.0f)
-        {
-            out.HeightChain[0] = scale;
-            out.HeightChain[1] = static_cast<float>(CBTTerrain::CBTHeightChainTopLevel(samplesX, samplesZ));
-            level.Eye[0] = out.CameraPos[0];
-            level.Eye[1] = out.CameraPos[1];
-            level.Eye[2] = out.CameraPos[2];
-            level.Eye[3] = scale;
-            level.Height[0] = out.TerrainSize[2];
-            level.Height[1] = out.TerrainSize[3];
-            level.Lattice[0] = samplesX | (samplesZ << 16u);
-            // The far-field normal chain the surface samples, or 0 mips (the level-0 map everywhere).
-            if (m_Instance.ProvisionNormalChain(samplesX, samplesZ))
-                level.Lattice[1] = CBTTerrain::CBTNormalChainMips(samplesX, samplesZ);
-        }
+        out.HeightChain[0] = scale;
+        out.HeightChain[1] = static_cast<float>(CBTTerrain::CBTHeightChainTopLevel(samplesX, samplesZ));
+        level.Height[0] = out.TerrainSize[2];
+        level.Height[1] = out.TerrainSize[3];
+        level.Lattice[0] = samplesX | (samplesZ << 16u);
+        // The far-field normal chain the surface samples, or 0 mips (the level-0 map everywhere).
+        if (m_Instance.ProvisionNormalChain(samplesX, samplesZ))
+            level.Lattice[1] = CBTTerrain::CBTNormalChainMips(samplesX, samplesZ);
     }
     // The draw clips where Classify culls, chained or not (GE_CLIP_DISTANCE in the vertex modifier).
     level.SurfaceExtent = out.SurfaceExtent;
+    m_DrawLevel = level;
     m_Instance.UploadDrawLevelParams(frameIndex, level);
 }
 
@@ -1258,6 +1339,7 @@ bool CBTRenderFeature::BuildFrameParams(RenderServices& rs, Rendering::ViewId vi
         m_BoundHeightmap = {};
         m_HasBoundTerrain = false;
         m_TerrainShadowSource = {};
+        m_PlanarHorizonBounds = {};
         return false;
     }
     const std::optional<TerrainECS::TerrainInstanceInfo> drawnTerrain = terrainFeature->GetDrawnTerrain();
@@ -1269,6 +1351,7 @@ bool CBTRenderFeature::BuildFrameParams(RenderServices& rs, Rendering::ViewId vi
         m_BoundHeightmap = {};
         m_HasBoundTerrain = false;
         m_TerrainShadowSource = {};
+        m_PlanarHorizonBounds = {};
         return false;
     }
     const TerrainECS::TerrainInstanceInfo& t = *drawnTerrain;
@@ -1425,6 +1508,9 @@ bool CBTRenderFeature::BuildFrameParams(RenderServices& rs, Rendering::ViewId vi
     // (sector, local) store and the classify box of a terrain outside the near band add on.
     CBTTerrain::SetPlanarTerrainCorner(out, t.Corner.ExactX(), t.Corner.ExactZ(), t.Corner.Float32X(),
                                        t.Corner.Float32Z());
+    m_PlanarHorizonBounds = (m_DomainConfig.DomainMode == CBTTerrain::kDomainPlanar)
+                                ? TerrainSkyVisibilityBake::GeometryOf(out)
+                                : CBTTerrain::PlanarTerrainBounds{};
     out.TerrainOrigin[2] = static_cast<float>(m_Classify.TargetDepth); // max-depth cap
     // The terrain normalmap bindless index (refreshed per frame — bindless indices
     // are per-frame). The graphics surface samples GE_BTEX(index) per-pixel for the
@@ -1443,7 +1529,7 @@ bool CBTRenderFeature::BuildFrameParams(RenderServices& rs, Rendering::ViewId vi
     CBTTerrain::SetPlanetCenter(out, m_DomainConfig.PlanetCenter);
 
     // View-prioritised split metric (arc slice S2, Option C). Aims the fixed pool at the camera
-    // when it is contended; a no-op when disabled or on an unsaturated pool (the in-shader gate).
+    // when it is contended; a no-op on an unsaturated pool (the in-shader gate).
     // The near/far radii scale with camera altitude so the redistribution is planet-radius
     // invariant. Spherical altitude = distance-to-centre − radius; planar = height above the
     // terrain base. Clamped to a floor so a camera on the deck keeps a usable near disc.
@@ -1457,7 +1543,7 @@ bool CBTRenderFeature::BuildFrameParams(RenderServices& rs, Rendering::ViewId vi
         altitude = out.CameraPos[1] - out.TerrainSize[3]; // camera Y above the terrain base (originY)
     }
     const CBTTerrain::CBTNearBiasRadii nearBias = CBTTerrain::ComputeNearBiasRadii(altitude);
-    out.NearBias[0] = NearBiasEnabled() ? 1.0f : 0.0f;
+    out.NearBias[0] = 1.0f;
     out.NearBias[1] = nearBias.NearRadius;
     out.NearBias[2] = nearBias.FarRadius;
     out.NearBias[3] = CBTTerrain::kNearBiasMaxCoarsen;
@@ -1466,36 +1552,37 @@ bool CBTRenderFeature::BuildFrameParams(RenderServices& rs, Rendering::ViewId vi
     // force-split at a world facet target (reclaims the near-plane over-refinement that saturates
     // the walking pose), keeps off-frustum depth while the pool has headroom (kills the yaw
     // re-refine churn) and coarsens under pressure, and rescues flat-disc grazing facets the area
-    // metric starves. Spherical-domain gates in the shader; every field 0 => the pre-slice metric.
-    if (DemandTuningEnabled())
-    {
-        out.DemandTuning[0] = kNearFieldFacetTargetM;
-        out.DemandTuning[1] = kOffFrustumKeepOcc;
-        // Screen.z = split threshold px (the target scaled to the render height).
-        out.DemandTuning[2] = kEdgeRescueTpeMul * out.Screen[2];
-        out.DemandTuning[3] = kEdgeRescueOcc;
-    }
+    // metric starves. Spherical-domain gates in the shader.
+    out.DemandTuning[0] = kNearFieldFacetTargetM;
+    out.DemandTuning[1] = kOffFrustumKeepOcc;
+    // Screen.z = split threshold px (the target scaled to the render height).
+    out.DemandTuning[2] = kEdgeRescueTpeMul * out.Screen[2];
+    out.DemandTuning[3] = kEdgeRescueOcc;
 
     // Screen-area priority ordering (round-8c look-back). Under pool saturation, refine the largest-
     // on-screen facets first and hold a large just-off-frustum facet (the plateau you glanced away
-    // from) at depth. The in-shader occupancy ramp makes an unsaturated pool classify exactly as
-    // today regardless of the toggle; spherical-domain gates in the shader. x=0 => the pre-slice metric.
-    out.PriorityParams[0] = PriorityEnabled() ? 1.0f : 0.0f;
+    // from) at depth. The in-shader occupancy ramp turns the ordering off on an unsaturated pool;
+    // spherical-domain gates in the shader.
+    out.PriorityParams[0] = 1.0f;
     out.PriorityParams[1] = kPriorityRampStartOcc;
     out.PriorityParams[2] = kPriorityMaxAreaFloorPx2;
     out.PriorityParams[3] = kPriorityKeepLargeNdc;
 
     // Water plane: the seabed below it stays coarse (Kernel_Classify). No water => zeros => the
     // term is off and the metric is byte-identical to one without it. Planar gates in the shader.
-    m_WaterPlane = ResolveWaterPlane(rs, m_TerrainSeaLevel);
+    m_WaterPlane = ResolveWaterPlane(rs, viewId, m_TerrainSeaLevel);
     if (m_WaterPlane.HasPlane())
     {
         out.WaterPlane[0] = m_WaterPlane.SurfaceY;
         out.WaterPlane[1] = m_WaterPlane.MarginM;
         out.WaterPlane[2] = m_WaterPlane.SubmergedCoarsen;
+        out.WaterShore = Mathematics::Vector4(m_WaterPlane.ShoreDepthM, m_WaterPlane.RefractionReach,
+                                              m_WaterPlane.SteepestRayDrop, m_WaterPlane.OpaqueDepthM);
+        const Mathematics::Vector3 axis = ViewAxis(cam);
+        out.SeabedCover[0] = Mathematics::Vector4(axis.x, axis.y, axis.z, 0.0f);
     }
     out.WaterPlane[3] = ContentAwareSplitPx();
-    ApplyHeightChain(t, cam, frameIndex, out);
+    ApplyHeightChain(t, cam, pageCache.IsValid() ? pageWords : std::span<const uint32_t>{}, frameIndex, out);
 
     // Planet-shading surface params (plan §planet-shading): the small graphics-only buffer the
     // fragment reads for the per-pixel analytic sphere normal + slope/altitude splat. Written
@@ -1565,6 +1652,29 @@ bool CBTRenderFeature::BuildFrameParams(RenderServices& rs, Rendering::ViewId vi
                           m_DomainConfig.ReliefOctaves);
     }
     return true;
+}
+
+TerrainSkyVisibilityFrame CBTRenderFeature::DeclareTerrainSkyVisibilityForConsumer(
+    RenderServices& rs, Rendering::RenderGraph::RGFrame& frame, Rendering::ViewId viewId, uint64_t worldId)
+{
+    if (!m_Active || m_DomainConfig.DomainMode != CBTTerrain::kDomainPlanar ||
+        !UpdateDeclaredInGraph(&frame, frame.FrameIndex()) || !m_PlanarHorizonBounds.IsValid())
+        return {};
+
+    TerrainSkyVisibilityBakeInputs inputs{};
+    inputs.WorldId = worldId;
+    inputs.Source = m_TerrainShadowSource;
+    inputs.Bounds = m_PlanarHorizonBounds;
+    const Rendering::CameraData cam = rs.Views().ResolveCameraData(viewId);
+    inputs.FallbackAnchorWS = CameraEye(cam);
+    inputs.RenderOriginWS = Mathematics::WorldPosition{
+        static_cast<double>(cam.renderOriginSector[0]) * Mathematics::kWorldSectorSize,
+        static_cast<double>(cam.renderOriginSector[1]) * Mathematics::kWorldSectorSize,
+        static_cast<double>(cam.renderOriginSector[2]) * Mathematics::kWorldSectorSize};
+    inputs.DirtyUV = ChangedHeightCells(inputs.Source).Bounds();
+    if (auto* terrainFeature = rs.GetFeature<TerrainECS::TerrainRenderFeature>())
+        inputs.HeightUploadPass = terrainFeature->GetHeightmapUploadPassRG(frame.FrameIndex(), &frame);
+    return m_TerrainSkyVisibilityBake.DeclareForConsumer(rs, frame, inputs);
 }
 
 } // namespace GameEngine::CBTTerrainECS

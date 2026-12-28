@@ -104,8 +104,8 @@ function(ge_add_managed_assembly target_name)
   get_filename_component(_proj_dir "${GE_AMA_CSPROJ}" DIRECTORY)
 
   # Every source the dotnet build could read from this project's tree. The
-  # globs are re-checked before each build, so an added file re-runs CMake
-  # and is picked up; they never see the project's own obj/ and bin/ outputs.
+  # globs are re-checked before each build, so an added or a deleted file re-runs
+  # CMake and the build; they never see the project's own obj/ and bin/ outputs.
   ge_managed_project_sources(_sources "${_proj_dir}")
 
   # Shared MSBuild imports (Directory.Build.props/.targets) live at the Managed/
@@ -127,6 +127,7 @@ function(ge_add_managed_assembly target_name)
   # project dir, so an edit there must rebuild each of them too.
   file(GLOB _common_sources CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/Managed/Common/*.cs")
   list(APPEND _sources ${_common_sources})
+  ge_track_file_list(_sources ${target_name})
 
   # Upstream-target stamps go in the file-level DEPENDS so an upstream
   # rebuild also drives this one. Target-level add_dependencies below

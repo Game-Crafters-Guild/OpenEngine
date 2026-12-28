@@ -41,8 +41,7 @@
             <Button id="PromptAttachButton" class="icon-button plus-icon prompt-panel-attach-button" />
             <Dropdown id="PromptModeDropdown" class="prompt-panel-mode prompt-panel-input-task hidden" />
             <Button id="PromptSessionButton" class="secondary hidden" text="Session…" focusable="false" />
-            <Dropdown id="PromptProviderDropdown" class="prompt-panel-task prompt-panel-input-task" />
-            <Button id="PromptModelButton" class="secondary hidden" text="Opus (latest) · High" focusable="false" />
+            <ProviderButton id="PromptProviderButton" class="secondary" />
             <UIElement id="PromptSpeechLevelsLeft" class="prompt-panel-speech-levels hidden">
               <UIElement class="prompt-panel-speech-bar" />
               <UIElement class="prompt-panel-speech-bar" />

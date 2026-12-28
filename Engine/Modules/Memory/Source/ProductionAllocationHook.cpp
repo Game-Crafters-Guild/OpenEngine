@@ -8,4 +8,6 @@
 
 #if GE_DEBUG_INSTRUMENTATION
 #include "Memory/AllocationHook.inl"
+
+#include "HookedDefaultResource.inl"
 #endif

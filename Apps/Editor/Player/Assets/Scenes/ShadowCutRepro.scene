@@ -2,7 +2,7 @@
 ; Repro for the "cascade shadow cut": a high caster whose shadow shows a
 ; straight-edged discontinuity where a curved penumbra should be.
 ;
-; Reported configuration: sphere ~26.6 units up, directional light at 2 deg
+; Configuration: sphere ~26.6 units up, directional light at 2 deg
 ; angular diameter, MaxShadowDistance 200, SplitLambda 0.75.
 ;
 ; A high caster is the load-bearing part. Its shadow lands far from it along the
@@ -67,7 +67,7 @@ MeshRenderer.renderLayers = [0]
 MeshRenderer.shadowCasting = On
 MeshRenderer.receiveShadows = false
 Name.value = "HighSphere"
-; 26.6 up, as reported. Its shadow lands ~14 units along +Z from directly
+; 26.6 up. Its shadow lands ~14 units along +Z from directly
 ; below it, which is where the camera is centred.
 Transform.position = (0, 26.6, 0)
 Transform.rotation = (0, 0, 0, 1)

@@ -72,11 +72,24 @@ vec2 GE_SkyTransmittanceLutUvToRMu(vec2 uv, float bottom, float top, vec2 lutSiz
 }
 
 // Transmittance from radius r along zenith cosine mu to the top of the atmosphere; 0 when the
-// planet is in the way. r is clamped into the shell: above the atmosphere nothing attenuates the
-// part of the path the LUT does not cover, and below the ground the surface row is the nearest
-// the LUT holds.
+// planet occludes the ray. Above the shell, rays advance to outer-sphere entry preserving perigee;
+// vacuum rays that miss the shell return 1. Below ground, r clamps to the surface row.
 vec3 GE_SkyTransmittanceToTop(sampler2D lut, float r, float mu, float bottom, float top)
 {
+    if (r > top)
+    {
+        if (mu >= 0.0)
+            return vec3(1.0);
+        if (GE_SkyRayHitsGround(r, mu, bottom))
+            return vec3(0.0);
+        float rMu = r * mu;
+        float discTop = rMu * rMu - (r - top) * (r + top);
+        if (discTop <= 0.0)
+            return vec3(1.0);
+        // Advance to top-of-atmosphere entry (|P_entry| = top); preserves exact perigee radius.
+        r = top;
+        mu = -sqrt(discTop) / top;
+    }
     float rc = clamp(r, bottom, top);
     if (GE_SkyRayHitsGround(rc, mu, bottom))
         return vec3(0.0);

@@ -28,6 +28,7 @@
 #include "Engine/Rendering/ViewRegistry.h"
 #include "Mathematics/MatrixOps.h"
 #include "Rendering/Camera/CameraTypes.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -158,6 +159,28 @@ TEST_F(LodProjectSettingsTest, MalformedSettingsFileLoadsDefaultsInsteadOfThrowi
     const gr::LodProjectSettings settings = gr::LodProjectSettings::Load(m_Root);
     EXPECT_EQ(settings.SelectionMode, gr::LodSelectionMode::Sse);
     EXPECT_FALSE(settings.ErrorBudgetPx.has_value());
+}
+
+// The project folder's name holds a Greek and a Hebrew letter, which no single-byte code page holds together. Its
+// settings load, and the warning for an unreadable file names the file as UTF-8 text.
+TEST_F(LodProjectSettingsTest, AProjectFolderWithLettersOutsideTheCodePageLoadsItsSettings)
+{
+    const std::filesystem::path project = m_Root / GameEngine::PathFromUtf8("Proj-\xCE\xA9\xD7\x90");
+    AuthorProjectSettings(project, R"({"lodMode": "coverage", "lodFarMatch": "loose"})");
+
+    const gr::LodProjectSettings settings = gr::LodProjectSettings::Load(project);
+    EXPECT_EQ(settings.SelectionMode, gr::LodSelectionMode::Coverage);
+    EXPECT_EQ(settings.FarMatch, std::optional(GameEngine::Engine::Renderer::FarMatchPreset::Loose));
+
+    const std::filesystem::path file = GameEngine::ProjectSettingsFilePath(project);
+    std::ofstream(file, std::ios::trunc) << R"({"rendering": {)";
+    std::vector<std::string> lines;
+    {
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        gr::LodProjectSettings::Load(project);
+        Logger::Log::Flush();
+    }
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "'" + GameEngine::PathToUtf8(file) + "'"), 1u);
 }
 
 TEST_F(LodProjectSettingsTest, NoWorkspaceRootIsADefaultLoad)

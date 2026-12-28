@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-A project is a folder: its content lives under `Assets/`, and the editor keeps its own data beside it (`.Editor/` for project settings, `.Cache/` and `AssetDatabase.assetdb` for derived data). This page takes a project from the editor's first launch to a game you can run. Build the editor first, as [`BUILD.md`](https://github.com/Game-Crafters-Guild/OpenEngine/blob/main/BUILD.md) describes.
+A project is a folder: its content lives under `Assets/`, and the editor keeps its own data beside it (`.Editor/` for project settings, `AssetDatabase.assetdb` for the identity and the import settings of each asset, and `.Cache/` for data that the editor can make again). This page takes a project from the editor's first launch to a game you can run. Build the editor first, as [`BUILD.md`](https://github.com/Game-Crafters-Guild/OpenEngine/blob/main/BUILD.md) describes.
 
 ## First launch
 
@@ -30,19 +30,21 @@ Editor.exe --window 1920x1080+40+40
 :::steps
 
 1. In the picker, choose **New project**. The **Templates** tab lists the built-in templates.
-2. Pick a template. **Blank** starts with a camera, a sun, a sky at mid-morning, and a horizon haze (the default [height fog](../rendering/height-fog.mdx#defaults)) in `Assets/Scenes/Main.scene`. **Basic 3D** adds a ground plane and a few cubes to the same scene.
+2. Pick a template. **Blank** starts with a camera, a low afternoon sun, a sky with [clouds](../rendering/volumetric-clouds.mdx#the-clouds-of-a-new-scene), and a horizon haze (the default [height fog](../rendering/height-fog.mdx#defaults)) in `Assets/Scenes/Main.scene`. Its global **Post Process Volume** also carries [ambient occlusion](../rendering/gtao.mdx), a faint [bloom](../rendering/bloom.mdx), and a light [color grade](../rendering/hdr-post-processing.mdx), as a scene from **File > New Scene** does. To turn one of these effects or the clouds off, click the dot on its section header in the volume's Inspector, or remove the component from the volume. **Basic 3D** adds a ground plane and a few cubes to the same scene.
 3. Type a name under **PROJECT NAME** and choose a folder under **LOCATION** with **Browse**. The location must be an existing folder. The editor creates `<location>/<name>` and refuses a name that already exists there. Keep projects outside the engine checkout and its `build/` folder.
 4. Choose **Create project**. The editor opens the new project on its startup scene (see [Open a project](#open-a-project)).
 
 :::
 
+Before you build ground, a road, water, or weather by hand, find its row in [Engine systems](engine-systems.mdx).
+
 ## Open a project
 
-- **From the picker:** choose a project in the recent list, or choose **Open project** and then **Browse** to pick a folder. The editor opens the folder where it is. It does not copy it. The same view can also import a project from a `.zip` archive or a Git URL.
+- **From the picker:** choose a project in the recent list, or choose **Open project** and then **Browse** to pick a folder. The editor opens the folder where it is. It does not copy it. In a browser, the editor copies the folder into the browser's storage and opens the copy; when a project there has the same name, the copy gets the next free one, such as `Game (1)`. The same view can also import a project from a `.zip` archive or a Git URL.
 - **From a running editor:** the **Open Project Folder** button in the top toolbar, or the **Open Project** command in the search (**Cmd+K** on macOS, **Ctrl+K** on Windows and Linux), shows the picker. The editor switches projects without restarting.
 - **From the command line:** pass `--project <folder>`. The editor skips the picker and opens that folder, creating it if it does not exist.
 
-Opening a project from the picker, with `--project`, or the last project at startup opens the project's startup scene: the first scene in the build's scene list, else the scene named by `project.startupScene` in `.Editor/ProjectSettings.json`, else the scene you last opened in that project, else a new empty scene. Creating a project from a template or a community project sets `project.startupScene` to the scene its `game.config` names, or to its only scene. When the open scene has unsaved changes, the editor asks to save them before it switches projects; **Cancel** keeps the current project.
+Opening a project from the picker, with `--project`, or the last project at startup opens the project's startup scene: the first scene in the build's scene list, else the scene named by `project.startupScene` in `.Editor/ProjectSettings.json`, else the scene you last opened in that project, else a new empty scene. Creating a project from a template or a community project sets `project.startupScene` to the scene its `game.config` names, or to its only scene. When the open scene, a script, a graph, an AI program, a Day Cycle profile, or a file in the Animation, Timeline or Clip Editor window has unsaved changes, the editor asks once before it switches projects or quits, and it names the files; **Cancel** keeps the current project open. When a file cannot be saved, the question comes back with the reason. When the editor cannot read the startup scene, it names the file and the line, and a new untitled scene is open. The scene of the first project is closed.
 
 `project.startupScene` is one top-level key, and its value is the scene path relative to `Assets/`. The editor does not read a nested `"project": { "startupScene": ... }` object: it logs a warning that names the file and the key to use, then opens the scene you last opened in that project, else a new empty scene.
 
@@ -75,13 +77,85 @@ The file is yours: add NuGet packages to it as in any C# project ([NuGet package
 
 Press **Cmd+S** on macOS or **Ctrl+S** on Windows and Linux, or use the **Save Scene** button in the top toolbar. A scene that has never been saved asks for a **Scene name** and a **Folder**, starting at the project's `Assets/` folder. Scenes are `.scene` files. **Cmd+Shift+S** or **Ctrl+Shift+S** saves under a new name.
 
-A line in a `.scene` file that names a field its component does not have, such as a misspelled or removed field, does not stop the scene from loading. The Log panel names the file and the line with one message, `<Component> has no field named '<field>': delete the line or correct the spelling`, and the editor asks before a save drops the line. A line for a field of your game's own component (from your native module or a C# script) is kept instead: each save writes it back as it is, and when a reload of your code adds the field, the field gets the value of the line. The Log panel names such a line at each load, with the nearest field name when one is close, and the Inspector shows the line at the top of the component with a **Remove line** button; if its name is misspelled, correct it in the file, or remove the line.
+A line in a `.scene` file that names a field its component does not have, such as a misspelled or removed field, does not stop the scene from loading. The Log panel names the file and the line with one message, `<Component> has no field named '<field>': delete the line or correct the spelling`, and the editor asks before a save drops the line. A line for a field of your game's own component (from your native module or a C# script) is kept instead: each save writes it back as it is, and when a reload of your code adds the field, the field gets the value of the line. This is also true for a line in a `.prefab` file: each instance of the prefab gets the value, including an instance that you place after the reload, unless the instance overrides the field. The Log panel names such a line at each load, with the nearest field name when one is close, and the Inspector shows the line at the top of the component with a **Remove line** button; if its name is misspelled, correct it in the file, or remove the line.
+
+An object that came with a subscene belongs to the subscene's own `.scene` file, and a save of the open scene does not write a change of it. The change stays only until the open scene closes. The Inspector says so above the components of the object, and the first change in each subscene shows the same text in the Scene View. Click **Open** with the name of that scene in either place, and make the change there. The editor asks first about the changes of the open scene that are not saved.
+
+When another program, such as version control, changes the file of the open scene and you have no unsaved work, the editor loads the scene again, and a notice in the Scene View and a line in the Log panel say so. The camera, the selection and the open rows of the **Hierarchy** panel stay, and the undo history starts again. **Keep Earlier Version** in the notice writes the version from before as a new scene beside this one, at a free name such as `<name> (Recovered).scene`, with terrain files of its own; terrain that changed on disk is in its new form. The notice stays until you choose, or until you save or close the scene. During Play, a drag, a brush stroke or an open scene dialog, the editor waits until it ends. When the changed file does not load, the open scene stays, and the notice names the line. The open scene also stays when the last line of the file has no line end, because a copy that stopped leaves such a file; **Reload** loads it as it is.
+
+When you have unsaved changes, steps to redo, or text in a field that is not entered yet, the open scene stays as it is, and the notice says so. The same is true when something in the scene changed without an edit, for example the hour of a sky whose time runs; the **Log** panel then names the object. **Save As...** saves your version under a new name and keeps the changed file. **Reload** opens the changed file and drops your unsaved changes. The next save would write over the changed file, so the editor asks first: **Replace** writes your version over it, and the objects of the other version are lost. A file that does not read, for example because the other program still holds it, gets the same question, because the editor cannot tell if it changed.
+
+When another program, such as version control, changes a terrain data file (`.tzone` or `.gepage`) that has unsaved strokes in the editor, your strokes stay in the scene. The next save would write over that change, so the editor names the terrain and the file, and asks first. **Save As...** saves your strokes under a new scene name and keeps the changed file. **Replace** writes your strokes over the change. To take the change instead of your strokes, choose **Cancel**, then **File > Revert Scene**. **Save As...** can't keep both when the file belongs to a subscene, and the question says so. **File > Save Scene As...** asks the same question before it replaces such a file.
+
+An AI program, a Day Cycle profile or a graph that is open without unsaved changes shows the new text when another program changes its file. A script does so when you open it again. When one of these has unsaved changes, its save asks first. **Replace Disk Version** writes your changes over the file, **Reload from Disk** shows the file and drops your changes, and **Cancel** keeps both. Enter chooses **Cancel**.
+
+Two scenes can use one terrain data file, for example a scene and its copy, and a save then changes the terrain in both. At the first unsaved stroke on such a file, the Log panel names the other scenes and prefabs that use it, one time for each file while the project is open.
+
+### Files that another program changes
+
+The Inspector saves an edit of an asset, such as a lens flare, a particle stack or a humanoid rig, to its file at once. When another program, such as version control, changed that file and the editor has not read it yet, the edit is not saved and the file stays as it is. The Log panel names the file, and the Inspector shows its new content after the editor read it. Make the edit again there. An edit of a material changes only its own values in the file, so it keeps the other changes.
 
 ### Autosave and recovery
 
-While a saved scene has unsaved changes, the editor writes a backup copy in the project's `.Editor/Backups` folder, in one folder for each scene. That folder also holds the unsaved terrain changes, wherever their files are. Nothing is written beside the scene. A scene that you rename or move in the **Assets** panel keeps its backup. The editor deletes the backup when you save the scene or when it closes normally. After a crash, the next open of the scene asks you to **Restore** the unsaved changes or to **Discard** them. When the scene is no longer in the project, the editor names the path the scene had and asks once: **Restore** writes the backup as a new scene at that path, and **Discard** deletes it. When a new scene now has that path, **Restore** writes the backup as a new scene beside it, at a free name such as `<name> (Recovered).scene`, and does not change the new scene. When a restore writes a file outside the project's assets, or replaces a file in the assets where the backup's record of the terrain file does not match the project's, the prompt names that file. **Autosave Backup Copy** and **Interval (seconds)** in the **Scene** page of **Project Settings** turn the backup on or off and set how often it runs.
+While a saved scene has unsaved changes, the editor writes a backup copy in the project's `.Editor/Backups` folder, in one folder for each scene. That folder also holds the unsaved changes of each terrain modifier and planet sculpt, wherever its file is. When the terrain has no file of its own yet, for example a new modifier or a copy of a planet, **Restore** makes one, as the next save does. The backup can leave out strokes on the terrain of a subscene. A notice then names the terrain and says how to keep the strokes. Nothing is written beside the scene. A scene that you rename or move in the **Assets** panel keeps its backup. The editor deletes the backup when you save the scene or when it closes normally. After a crash, the next open of the scene asks you to **Restore** the unsaved changes or to **Discard Autosaved Changes**. When another program changed the scene file or one of its terrain files after you began these changes, for example a pull of a newer version, **Restore** writes the backup as a new scene beside the scene, at a free name such as `<name> (Recovered).scene`, and opens it. The new scene has its own copy of the terrain files of the scene, so a later stroke on this terrain in one of the two scenes does not show in the other. The scene that was changed stays as it is. **Discard Autosaved Changes** opens the changed scene and deletes the backup. When the scene is no longer in the project, the editor names the path the scene had and asks once: **Restore** writes the backup as a new scene at that path, and **Discard Autosaved Changes** deletes it. When a new scene now has that path, **Restore** writes the backup as a new scene beside it in the same way. The terrain files of a subscene belong to each scene that uses the subscene, so **Restore** writes your strokes on them into these files. When such a file was saved after your strokes began, it stays as it is: the prompt names the file and the folder that has your strokes, and the strokes stay there until you discard them. When a restore writes a file outside the project's assets, or replaces a file in the assets where the backup's record of the terrain file does not match the project's, the prompt names that file. **Autosave Backup Copy** and **Interval (seconds)** in the **Scene** page of **Project Settings** turn the backup on or off and set how often it runs. When nothing changed since the last backup, the editor keeps that backup and writes no new one. While the scene has unsaved changes and the editor is not in Play mode, it writes a new backup at least every ten minutes.
 
 The backup of a scene is the file `Scene.backup.scene` in the folder that `.Editor/Backups` keeps for that scene. When a file that is not the scene's backup is already at that path, the editor keeps that file and shows **Autosave is off for this scene**. Move or delete that file, and autosave resumes.
+
+The editor shows the same notice when the scene has unsaved changes and lines that a save does not keep, for example a line for a field that its component does not have. A backup would lose these lines too, so autosave writes none. A backup from before that moment stays, and after a crash its prompt says that it is older than your last changes. It says the same when you undid all your changes after the backup, and when you turned autosave off after the backup and then changed the scene or its terrain. Save the scene, or save it under a new name, and autosave starts again. A line of a prefab file does not stop the backup.
+
+### Undo of a delete
+
+**Undo** brings back the files and folders that you delete in the **Assets** panel, until you open another scene or close the editor. The editor keeps their copies in the project's `.Editor/UndoTrash` folder for that time. When a copy cannot be made, for example on a full disk, the file stays, and a notice offers **Delete Without Undo**. After a crash, the next open of the project removes the copies that are left there. A copy that can be the only one of its file stays, and the **Log** panel names its folder. When the drive has a trash, a deleted file is also there, and it stays there. A network drive has no trash on Windows: a delete there shows a notice, and the file is gone for good when the undo can no longer bring it back. A browser has no trash: in the web editor, a file that you delete is gone for good when you close or reload the page.
+
+**Undo** also takes back a drag that moves files and folders into another folder of the **Assets** panel, all of them in one step. When one of them cannot move, all stay where they are, and a notice says why. A folder that you drag to another drive is copied and then deleted, and no undo takes that back. In the web editor, that is so for each folder.
+
+## Keep a project in git
+
+Commit `Assets/`, `AssetDatabase.assetdb`, `.Editor/ProjectSettings.json`, and `GameEngine.Scripts.csproj`.
+
+`AssetDatabase.assetdb` is a text file with one line for each asset: the path of its file, its identity (`guid`), and its import settings. A scene finds an asset by its identity, not by its path. Commit the file together with the assets that you add, rename, or move. Without it, other people get your assets without their import settings, and their scenes show a renamed or moved asset as missing.
+
+Leave out the files that belong to one computer or that the editor makes again:
+
+```text title=".gitignore at the project root"
+.Cache/
+/.Editor/Backups/
+/.Editor/Thumbnails/
+/.Editor/UndoTrash/
+/Build Folder/
+/GameEngine.Scripts.Engine.props
+/GameEngine.Scripts.Engine.targets
+/ScriptAssemblies/
+/obj/
+```
+
+A project with C++ scripts has [two more files to leave out](../scripting/native-cpp-scripting.mdx#building-from-your-ide).
+
+The project can stay open in the editor while you change the branch, pull, or merge. The editor reads the new `AssetDatabase.assetdb`, so scenes find their assets, and each asset keeps its import settings. An import setting that you changed a moment before is kept too. When the other person renamed the scene that you have open, your next save goes to its new name.
+
+A project that a newer version of the engine saved does not open in an earlier one. The editor says so and changes nothing. Update the engine on that computer, or load the page again in the web editor. When git brings the `AssetDatabase.assetdb` of a newer version into an open project, the editor writes a message to the Log panel, keeps the assets that it knows, and does not write the file. Close the project and update the engine before you save a scene or export the game.
+
+### A merge conflict in `AssetDatabase.assetdb`
+
+The project can stay open while you correct the file. When an asset has more than one line, the last one counts.
+
+1. Open `AssetDatabase.assetdb` in a text editor. Delete the marker lines, which start with `<<<<<<<`, `=======`, and `>>>>>>>`, and keep the lines of both sides. When there is also a line that starts with `|||||||`, delete it and the lines below it up to `=======`. They are the text from before both changes.
+2. Search the whole file, not only this part, for each `guid` of these lines. When a `guid` has more than one line, keep one: the line whose `path` is where the file is now in `Assets/`. When more than one line has that path, keep the one with the import settings that you want. When the file is deleted, delete all lines with its `guid`.
+3. Save the file, and run `git add AssetDatabase.assetdb`.
+
+This command lists each `guid` that has more than one line:
+
+```bash
+grep -o '"guid":"[^"]*"' AssetDatabase.assetdb | sort | uniq -d
+```
+
+When both sides added the same file, two lines have the same `path` and a different `guid`. Keep both. The editor makes one asset of them, and the scenes of both sides find it.
+
+`git checkout --ours` and `git checkout --theirs` are not a short way to do this. They take the whole file of one side, so the renames, the moves, and the import settings of the other side are lost.
+
+Until the markers are gone, the editor does not write the file. It keeps the import settings that you change and the assets that you add, also when you close the project, and saves them when the file is correct.
+
+When the editor cannot read a line, for example because a colon is missing, the Log panel names the file, the line, and what is wrong. The editor does not write the file until you correct the line.
 
 ## Export your game
 
@@ -103,5 +177,7 @@ The game goes to `Build Folder/<Platform>` inside the project, for example `Buil
 | macOS | `<Game name>.app`, with the game's content inside the bundle | Open the `.app` from Finder, or `open "Build Folder/Mac/<Game name>.app"` |
 | Windows | `<Game name>.exe`, `game.config`, and the game's content | Run the `.exe` |
 | Linux | `<Game name>`, the engine's `.so` libraries, `game.config`, and the game's content | Run `./<Game name>` in `Build Folder/Linux` |
+
+In these file names, `<Game name>` is the game name made safe for every platform. Leading dots and spaces are removed. A character that Windows does not allow in a file name becomes `_`. A Windows device name gets `_` at its end, so `con` gives `con_.exe`. The window title keeps the name as typed.
 
 A build replaces the previous output folder only when it has succeeded. Until then the previous output is kept. When the folder cannot be replaced, for example because the previous game is still running, the build stops with an error that names the folder. [Game builds and Steam publishing](../publishing/game-publishing.mdx) explains how the output is replaced, and how to prepare, verify, and upload a release.

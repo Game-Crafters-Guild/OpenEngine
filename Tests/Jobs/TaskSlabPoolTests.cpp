@@ -12,17 +12,24 @@
 
 #include "HeldSlabFreelist.h"
 #include "ScopedLogLevel.h"
+#include "TestPlatform.h"
 
+#include "JobSystem/JobChannel.h"
 #include "JobSystem/TaskSlabPool.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
 #include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/ScopedAllocationRecord.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
 #include <vector>
 
@@ -45,6 +52,7 @@ bool WaitForCount(const std::atomic<size_t>& counter, size_t expected, int timeo
     return true;
 }
 
+#if GTEST_HAS_DEATH_TEST
 // Acquires kTaskSlabPoolCapacity slabs, then releases them all on this thread.
 void AcquireThenReleaseACapOfSlabs()
 {
@@ -58,6 +66,197 @@ void AcquireThenReleaseACapOfSlabs()
         JobSystem::Detail::ReleaseTaskSlab(slab);
     }
 }
+
+// Runs in a fresh process. One new thread releases a cap of slabs; the process ends with 0 when at
+// most a quarter of them went back to the heap, else with 1.
+[[noreturn]] void ExitWithTheRetentionOfOneReleasingThread()
+{
+    GameEngine::Tests::DisableAbortDialogs();
+    std::uint64_t heapFrees = 0;
+    {
+        const GameEngine::Tests::HeldSlabFreelist held;
+        const auto before = JobSystem::Detail::GetTaskSlabStatsForTests();
+        std::thread releaser(AcquireThenReleaseACapOfSlabs);
+        releaser.join();
+        heapFrees = JobSystem::Detail::GetTaskSlabStatsForTests().HeapFrees - before.HeapFrees;
+    }
+    std::fprintf(stderr, "slabs sent back to the heap: %llu of %zu\n", static_cast<unsigned long long>(heapFrees),
+                 JobSystem::kTaskSlabPoolCapacity);
+    std::fflush(stderr);
+    std::exit(heapFrees <= JobSystem::kTaskSlabPoolCapacity / 4 ? 0 : 1);
+}
+
+// The highest exit code that every host keeps.
+constexpr std::uint64_t kHighestExitCode = 255;
+
+// A wait of a fresh-process test that is not over by then is a hang: the test fails instead.
+constexpr std::chrono::seconds kFreshProcessWaitDeadline{60};
+
+// Yields until `isDone()` is true. Past the deadline, names `what` and ends the process at once
+// with kHighestExitCode, without the destructors of the threads that still run.
+template <typename IsDone>
+void YieldUntilOrExit(const IsDone& isDone, const char* what)
+{
+    const auto deadline = SteadyClock::now() + kFreshProcessWaitDeadline;
+    while (!isDone())
+    {
+        if (SteadyClock::now() >= deadline)
+        {
+            std::fprintf(stderr, "timed out waiting for %s\n", what);
+            std::fflush(stderr);
+            std::_Exit(static_cast<int>(kHighestExitCode));
+        }
+        std::this_thread::yield();
+    }
+}
+
+// One task on each worker of a pool. Each task waits until all have started, so no worker runs
+// two. A worker that runs a task of a later round has finished its task of this round, and has
+// released that task's envelope.
+struct WorkerRound
+{
+    std::atomic<size_t> Started{0};
+    std::atomic<bool> Go{false};
+};
+
+// The task of a round. With PaddingBytes of kTaskSlabSize, its envelope is too large for a slab and
+// goes to the heap, so its release does not touch the slab freelist.
+template <size_t PaddingBytes>
+struct RoundTask
+{
+    WorkerRound* Round = nullptr;
+    std::array<char, PaddingBytes> Padding{};
+
+    void operator()() const
+    {
+        Round->Started.fetch_add(1, std::memory_order_acq_rel);
+        while (!Round->Go.load(std::memory_order_acquire))
+        {
+            std::this_thread::yield();
+        }
+    }
+};
+static_assert(sizeof(RoundTask<JobSystem::kTaskSlabSize>) > JobSystem::kTaskSlabSize,
+              "the warm-up task must take the heap envelope");
+
+// Starts one task of `round` on each worker and returns when all of them run.
+template <size_t PaddingBytes>
+void StartRound(JobSystem::WorkStealingThreadPool& pool, WorkerRound& round)
+{
+    for (size_t i = 0; i < pool.GetWorkerCount(); ++i)
+    {
+        pool.EnqueueWork(RoundTask<PaddingBytes>{&round});
+    }
+    YieldUntilOrExit([&] { return round.Started.load(std::memory_order_acquire) >= pool.GetWorkerCount(); },
+                     "every worker to start a task of the round");
+}
+
+// Ends the process with `allocations` as its exit code, so a fresh-process test reads the count.
+[[noreturn]] void ExitWithAllocationCount(std::uint64_t allocations)
+{
+    std::fprintf(stderr, "allocations: %llu\n", static_cast<unsigned long long>(allocations));
+    std::fflush(stderr);
+    std::exit(static_cast<int>(std::min(allocations, kHighestExitCode)));
+}
+
+// Runs in a fresh process, where no thread has released a task slab yet. Makes a pool of
+// `workerCount` workers and counts the allocations of every thread while each worker releases its
+// first slab.
+[[noreturn]] void ExitWithTheAllocationsOfTheWorkersFirstSlabReleases(size_t workerCount)
+{
+    GameEngine::Tests::DisableAbortDialogs();
+    const GameEngine::Tests::ScopedLogLevel quietLog(Logger::LogLevel::Error);
+    // Declared before the pool: a task reads its round until the pool joins its worker.
+    WorkerRound warmup;
+    WorkerRound first;
+    WorkerRound fence;
+    std::uint64_t allocations = 0;
+    {
+        JobSystem::WorkStealingThreadPool pool(workerCount);
+        // Heap envelopes: the test thread's publish path warms up, and no worker releases a slab.
+        StartRound<JobSystem::kTaskSlabSize>(pool, warmup);
+        warmup.Go.store(true, std::memory_order_release);
+
+        const GameEngine::Memory::AllocationCountScope window(GameEngine::Memory::CountWindow::Process);
+        StartRound<0>(pool, first);
+        first.Go.store(true, std::memory_order_release);
+        StartRound<0>(pool, fence);
+        allocations = window.Count();
+        fence.Go.store(true, std::memory_order_release);
+    }
+    ExitWithAllocationCount(allocations);
+}
+
+// Runs in a fresh process. Counts the allocations of every thread from the return of the pool's
+// constructor until every worker waits for work.
+[[noreturn]] void ExitWithTheAllocationsAfterThePoolConstructorReturns(size_t workerCount)
+{
+    GameEngine::Tests::DisableAbortDialogs();
+    const GameEngine::Tests::ScopedLogLevel quietLog(Logger::LogLevel::Error);
+    std::uint64_t allocations = 0;
+    {
+        JobSystem::WorkStealingThreadPool pool(workerCount);
+        const GameEngine::Memory::AllocationCountScope window(GameEngine::Memory::CountWindow::Process);
+        YieldUntilOrExit([&] { return pool.GetIdleCountForTests() >= workerCount; }, "every worker to wait for work");
+        allocations = window.Count();
+    }
+    ExitWithAllocationCount(allocations);
+}
+
+// A channel job that counts its run and keeps the thread that ran it.
+template <size_t PaddingBytes>
+struct RecordedChannelJob
+{
+    std::atomic<int>* Runs = nullptr;
+    std::thread::id* Thread = nullptr;
+    std::array<char, PaddingBytes> Padding{};
+
+    void operator()() const
+    {
+        *Thread = std::this_thread::get_id();
+        Runs->fetch_add(1, std::memory_order_release);
+    }
+};
+
+void WaitForRuns(const std::atomic<int>& runs, int expected)
+{
+    YieldUntilOrExit([&] { return runs.load(std::memory_order_acquire) >= expected; }, "a channel job to run");
+}
+
+// Runs in a fresh process. Starts the pool's one blocking thread with a heap-envelope job, then
+// counts the allocations of that thread while it releases its first slab.
+[[noreturn]] void ExitWithTheAllocationsOfABlockingThreadsFirstSlabRelease()
+{
+    GameEngine::Tests::DisableAbortDialogs();
+    const GameEngine::Tests::ScopedLogLevel quietLog(Logger::LogLevel::Error);
+    std::atomic<int> runs{0};
+    std::thread::id blockingThread;
+    std::uint64_t allocations = 0;
+    {
+        // A budget of 1: one blocking thread runs every job of the channel, one after the other.
+        JobSystem::WorkStealingThreadPool pool(1, 1);
+        // A cap of 2: each Enqueue gives its job to the blocking thread at once.
+        JobSystem::JobChannel channel(pool, JobSystem::JobChannelDesc{"TaskSlabFirstRelease", 2});
+        channel.Enqueue(RecordedChannelJob<JobSystem::kTaskSlabSize>{&runs, &blockingThread});
+        WaitForRuns(runs, 1);
+
+        const GameEngine::Memory::Testing::ScopedAllocationRecord record;
+        {
+            const GameEngine::Memory::AllocationCountScope window(GameEngine::Memory::CountWindow::Process);
+            channel.Enqueue(RecordedChannelJob<0>{&runs, &blockingThread});
+            WaitForRuns(runs, 2);
+            // The blocking thread runs this job after it has released the slab of the last one.
+            channel.Enqueue(RecordedChannelJob<0>{&runs, &blockingThread});
+            WaitForRuns(runs, 3);
+        }
+        for (std::uint32_t i = 0; i < record.RecordedCount(); ++i)
+        {
+            allocations += record.At(i).Thread == blockingThread ? 1 : 0;
+        }
+    }
+    ExitWithAllocationCount(allocations);
+}
+#endif
 
 } // namespace
 
@@ -233,6 +432,10 @@ TEST(TaskSlabPoolTest, OversizedBatchFallbackStillRuns)
     pool.Shutdown();
 }
 
+#if GTEST_HAS_DEATH_TEST
+// The tests below run their statement in a new process: each thread of an earlier test can leave a
+// freelist producer behind, with a block it holds partly used.
+
 // One thread releasing a full cap's worth of slabs keeps nearly all of them:
 // the freelist's per-thread sub-queue indexes the whole cap, so retention
 // does not depend on how many threads release. What it cannot reach are the
@@ -241,14 +444,49 @@ TEST(TaskSlabPoolTest, OversizedBatchFallbackStillRuns)
 // limited to the default index would send three quarters to the heap.
 TEST(TaskSlabPoolTest, OneReleasingThreadFillsTheFreelistToItsCap)
 {
-    const GameEngine::Tests::HeldSlabFreelist held;
-    const auto before = JobSystem::Detail::GetTaskSlabStatsForTests();
-    std::thread releaser(AcquireThenReleaseACapOfSlabs);
-    releaser.join();
-    const auto after = JobSystem::Detail::GetTaskSlabStatsForTests();
-    EXPECT_LE(after.HeapFrees - before.HeapFrees, JobSystem::kTaskSlabPoolCapacity / 4)
-        << "slabs released by one thread went back to the heap";
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(ExitWithTheRetentionOfOneReleasingThread(), testing::ExitedWithCode(0), "");
 }
+
+// In the tests below the exit code is the allocation count.
+
+// A worker's first slab release allocates nothing: the worker made its freelist producer before the
+// pool's constructor returned.
+TEST(TaskSlabFirstRelease, AWorkersFirstSlabReleaseAllocatesNothing)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(ExitWithTheAllocationsOfTheWorkersFirstSlabReleases(1), testing::ExitedWithCode(0), "");
+}
+
+// The freelist's producer table starts with 32 entries and grows when the 16th thread makes its
+// producer. The test thread and 16 workers pass that point.
+constexpr size_t kWorkersPastTheTableGrowth = 16;
+
+// The growth of the producer table falls in the pool's constructor.
+TEST(TaskSlabFirstRelease, WorkersPastTheProducerTableGrowthReleaseTheirFirstSlabsWithoutAllocating)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(ExitWithTheAllocationsOfTheWorkersFirstSlabReleases(kWorkersPastTheTableGrowth),
+                testing::ExitedWithCode(0), "");
+}
+
+// Every worker has made its freelist producer when the pool's constructor returns: nothing
+// allocates from then until every worker waits for work.
+TEST(TaskSlabFirstRelease, EveryWorkerHasItsProducerWhenThePoolConstructorReturns)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(ExitWithTheAllocationsAfterThePoolConstructorReturns(kWorkersPastTheTableGrowth),
+                testing::ExitedWithCode(0), "");
+}
+
+// A blocking thread's first slab release allocates nothing: the thread made its freelist producer
+// when it started.
+TEST(TaskSlabFirstRelease, ABlockingThreadsFirstSlabReleaseAllocatesNothing)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(ExitWithTheAllocationsOfABlockingThreadsFirstSlabRelease(), testing::ExitedWithCode(0), "");
+}
+#endif
 
 // Submit-path microbench (slice 6 gate: ~1 pooled alloc + ≤1 mutex on the
 // fast path; feeds the #242 re-baseline table). Reports caller-side publish

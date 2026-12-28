@@ -4,6 +4,7 @@
 #include "MissingAssetTracker.h"
 #include "UI/SmartFolder/SmartFolderManager.h"
 #include "Editor/Vcs/EditorVcsProviderRegistry.h"
+#include "FileSystem/FileTime.h"
 #include "VCSIntegration/IVCSIntegration.h"
 #include "Types/Fnv1a.h"
 #include "Types/FormatNumber.h"
@@ -67,49 +68,41 @@ static bool GetImageDimensions(const std::filesystem::path& path, int& outWidth,
 }
 
 
-static std::string FormatTime(const std::filesystem::file_time_type& ft)
-{
-    using namespace std::chrono;
-    auto sctp = time_point_cast<system_clock::duration>(
-        ft - std::filesystem::file_time_type::clock::now() + system_clock::now());
-    std::time_t tt = system_clock::to_time_t(sctp);
-    std::tm tm{};
-    auto localTimeOk = [&]() -> bool {
-#if defined(_WIN32)
-        return localtime_s(&tm, &tt) == 0;
-#else
-        return localtime_r(&tt, &tm) != nullptr;
-#endif
-    }();
-    if (!localTimeOk)
-        return std::string();
-    std::ostringstream oss;
-    oss << std::put_time(&tm, "%d %b %Y %H:%M");
-    return oss.str();
-}
-
 static std::string DisplayNameForRootDirectory(const std::filesystem::path& dir)
 {
-    const std::string fallback = dir.filename().string().empty() ? dir.string() : dir.filename().string();
-    if (dir.empty() || dir.filename().empty())
-        return fallback;
+    const std::filesystem::path fileName = dir.filename();
+    if (fileName.empty())
+        return PathToNativeUtf8(dir);
 
+    const std::string requestedName = PathToNativeUtf8(fileName);
     const std::filesystem::path parent = dir.parent_path();
     if (parent.empty())
-        return fallback;
+        return requestedName;
 
     std::error_code ec;
     if (!std::filesystem::is_directory(parent, ec))
-        return fallback;
+        return requestedName;
 
-    const std::string requestedName = dir.filename().string();
     for (auto it = std::filesystem::directory_iterator(parent, ec); !ec && it != std::filesystem::end(it); ++it)
     {
-        const std::string actualName = it->path().filename().string();
+        const std::string actualName = PathToNativeUtf8(it->path().filename());
         if (EqualsIgnoreCase(actualName, requestedName))
             return actualName;
     }
-    return fallback;
+    return requestedName;
+}
+
+// The item directly inside `dir` that is `path` or holds it at any depth. Empty when `path` is not beneath `dir`.
+std::filesystem::path ItemHolding(const std::filesystem::path& dir, const std::filesystem::path& path)
+{
+    const std::string dirKey = AssetPathKey(dir);
+    const std::string key = AssetPathKey(path);
+    if (!IsUnderAssetDirKey(dirKey, key))
+        return {};
+    std::filesystem::path item = path;
+    for (size_t next = key.find('/', dirKey.size() + 1); next != std::string::npos; next = key.find('/', next + 1))
+        item = item.parent_path();
+    return item;
 }
 } // namespace
 
@@ -209,14 +202,38 @@ TreeId AssetsTreeDataProvider::FindIdForPath(const std::filesystem::path& path) 
     return it->second;
 }
 
+TreeId AssetsTreeDataProvider::FindNearestShown(const std::filesystem::path& dir) const
+{
+    std::filesystem::path folder = dir;
+    std::error_code ec;
+    while (folder.has_relative_path() && !std::filesystem::is_directory(folder, ec))
+        folder = folder.parent_path();
+    // A folder that went keeps its node, so that it is expanded when it comes back. Only the children of each folder
+    // above tell if the tree shows it.
+    TreeId nearest = FindIdForPath(folder);
+    TreeId id = nearest;
+    while (std::find(m_Roots.begin(), m_Roots.end(), id) == m_Roots.end())
+    {
+        if (!folder.has_relative_path())
+            return 0;
+        folder = folder.parent_path();
+        const TreeId parent = FindIdForPath(folder);
+        const auto it = m_IndexById.find(parent);
+        if (it == m_IndexById.end() || std::ranges::count(m_Nodes[it->second].children, id) == 0)
+            nearest = parent;
+        id = parent;
+    }
+    return nearest;
+}
+
 bool AssetsTreeDataProvider::OnDirectoryChanged(const std::filesystem::path& dir) {
-    const TreeId id = FindIdForPath(dir);
+    const TreeId id = FindNearestShown(dir);
     if (id == 0)
         return false;
     auto it = m_IndexById.find(id);
     if (it == m_IndexById.end())
         return false;
-    Logger::Log::Debug("AssetsTreeDataProvider::OnDirectoryChanged dir='{}' id={}", dir.string(), (int)id);
+    Logger::Log::Debug("AssetsTreeDataProvider::OnDirectoryChanged dir='{}' id={}", PathToNativeUtf8(dir), (int)id);
     // Invalidate cached children for this node so the next query will rebuild
     // its children list from a fresh filesystem snapshot.
     m_Populated.erase(id);
@@ -244,26 +261,26 @@ bool AssetsTreeDataProvider::OnPathRenamed(const std::filesystem::path& oldPath,
     // Update this node's path and label, preserving its TreeId so expansion state remains stable.
     Node& renamed = m_Nodes[itIndex->second];
     renamed.path = newPath;
-    renamed.label = newPath.filename().string();
+    renamed.label = PathToNativeUtf8(newPath.filename());
     renamed.key = AssetPathKey(newPath);
 
     // Best-effort: update any cached descendants' paths so future lookups work and IDs remain stable.
     // This is rare and bounded by the number of materialized nodes.
-    for (Node& n : m_Nodes)
+    for (Node& node : m_Nodes)
     {
-        std::error_code ecRel;
-        const auto rel = std::filesystem::relative(n.path, oldPath, ecRel);
-        if (ecRel)
+        std::error_code relativeError;
+        const auto relativePath = std::filesystem::relative(node.path, oldPath, relativeError);
+        if (relativeError)
         {
             continue;
         }
-        const std::string relStr = rel.generic_string();
-        if (relStr.empty() || relStr == "." || relStr.rfind("..", 0) == 0)
+        const std::string relativeText = PathToUtf8(relativePath);
+        if (relativeText.empty() || relativeText == "." || relativeText.rfind("..", 0) == 0)
         {
             continue; // not within the renamed subtree
         }
-        n.path = newPath / rel;
-        n.key = AssetPathKey(n.path);
+        node.path = newPath / relativePath;
+        node.key = AssetPathKey(node.path);
     }
 
     // Rebuild path->id map (cheap relative to directory traversal; avoids subtle key conflicts).
@@ -367,7 +384,7 @@ void AssetsTreeDataProvider::EnsureChildrenBuilt(TreeId parent) const {
     }
 
     std::sort(dirs.begin(), dirs.end(), [](const std::filesystem::path& a, const std::filesystem::path& b)
-              { return a.filename().string() < b.filename().string(); });
+              { return PathToNativeUtf8(a.filename()) < PathToNativeUtf8(b.filename()); });
 
     std::vector<TreeId> newChildren;
     newChildren.reserve(dirs.size());
@@ -385,7 +402,7 @@ void AssetsTreeDataProvider::EnsureChildrenBuilt(TreeId parent) const {
             if (itChildIndex != self->m_IndexById.end())
             {
                 Node& childNode = self->m_Nodes[itChildIndex->second];
-                childNode.label = p.filename().string();
+                childNode.label = PathToNativeUtf8(p.filename());
                 childNode.path = p;
                 childNode.key = key;
                 childNode.expandable = hasSubdirs(p);
@@ -396,7 +413,7 @@ void AssetsTreeDataProvider::EnsureChildrenBuilt(TreeId parent) const {
             childId = self->m_NextId++;
             Node child{};
             child.id = childId;
-            child.label = p.filename().string();
+            child.label = PathToNativeUtf8(p.filename());
             child.path = p;
             child.key = key;
             child.expandable = hasSubdirs(p);
@@ -830,7 +847,7 @@ static uint64_t StableHashPath(const std::filesystem::path& p)
     {
         abs = p;
     }
-    const std::string key = abs.lexically_normal().generic_string();
+    const std::string key = PathToUtf8(abs.lexically_normal());
     return Hashing::Fnv1a64(key);
 }
 } // namespace
@@ -1111,7 +1128,7 @@ void AssetsGridDataProvider::IndexItemForSearch(Item& item, const TagSortKeyReso
 {
     item.searchName = ToLowerAscii(item.label);
     item.searchType = ToLowerAscii(item.type);
-    item.searchPath = ToLowerAscii(item.path.generic_string());
+    item.searchPath = ToLowerAscii(PathToUtf8(item.path));
 
     std::string extension = LowerCaseExtension(item.path);
     if (!extension.empty())
@@ -1131,7 +1148,7 @@ void AssetsGridDataProvider::IndexItemForSearch(Item& item, const TagSortKeyReso
             item.searchAll += " " + ToLowerAscii(FormatByteSize(item.sizeBytes));
         }
         if (item.hasLastWriteTime)
-            item.searchAll += " " + ToLowerAscii(FormatTime(item.lastWriteTime));
+            item.searchAll += " " + ToLowerAscii(FileSystem::LocalFileTimeText(item.lastWriteTime));
         if (!item.searchTag.empty())
             item.searchAll += " " + item.searchTag;
     }
@@ -1177,9 +1194,8 @@ AssetsGridDataProvider::ProjectSearchScan AssetsGridDataProvider::ScanProjectFor
     {
         const Vector<AssetIndexRecord> snapshot = registry->GetAssetIndexSnapshot();
         files.reserve(snapshot.size());
-        // The root arrives in its on-disk spelling and registry paths arrive
-        // folded, so "is this record under the root" is a key question, not a
-        // lexical one. Keyed once here and once per record below.
+        // The root can have other letters than the paths of the registry, so "is this record under the root" is a
+        // question of keys. Keyed once here and once per record below.
         const std::string rootKey = AssetPathKey(assetsRoot);
         for (const AssetIndexRecord& record : snapshot)
         {
@@ -1208,7 +1224,7 @@ AssetsGridDataProvider::ProjectSearchScan AssetsGridDataProvider::ScanProjectFor
             usedIds.insert(id);
 
             item.id = id;
-            item.label = record.Path.filename().string();
+            item.label = PathToNativeUtf8(record.Path.OnDisk().filename());
             item.path = record.Path;
             item.type = record.Extension.empty() ? std::string("File") : ToLowerAscii(record.Extension);
             item.sizeBytes = static_cast<uintmax_t>(record.FileSize);
@@ -1300,7 +1316,7 @@ void AssetsGridDataProvider::LoadSearchFilesystemSupplement(
         const auto& p = it->path();
         const bool isDir = it->is_directory(ec);
 
-        std::string filename = p.filename().string();
+        std::string filename = PathToNativeUtf8(p.filename());
         if (!filename.empty() && filename[0] == '.') {
             continue;
         }
@@ -1388,7 +1404,7 @@ AssetsGridDataProvider::DirectoryScan AssetsGridDataProvider::ScanDirectory(cons
         // Skip hidden/special files and directories (dotfiles) so the Assets panel
         // matches the AssetRegistry/AsyncRegistryTasks behaviour and does not show
         // entries like .DS_Store or .gitkeep.
-        std::string filename = p.filename().string();
+        std::string filename = PathToNativeUtf8(p.filename());
         if (!filename.empty() && filename[0] == '.') {
             continue;
         }
@@ -1455,9 +1471,31 @@ AssetsGridDataProvider::DirectoryScan AssetsGridDataProvider::ScanDirectory(cons
     return scan;
 }
 
+uint64_t AssetsGridDataProvider::NextListingGeneration()
+{
+    m_HasEntryChanged = false;
+    m_ChangedFolders.clear();
+    return ++m_ListingGeneration;
+}
+
+std::shared_ptr<const AssetsGridDataProvider::ScanRequest> AssetsGridDataProvider::BeginDirectoryScan(
+    const std::filesystem::path& dir)
+{
+    auto request = std::make_shared<const ScanRequest>(ScanRequest{.Dir = dir, .Generation = NextListingGeneration()});
+    m_ScanRequest = request;
+    return request;
+}
+
+std::shared_ptr<const AssetsGridDataProvider::ScanRequest> AssetsGridDataProvider::FindRunningScan() const
+{
+    std::shared_ptr<const ScanRequest> request = m_ScanRequest.lock();
+    return request && request->Generation == m_ListingGeneration ? request : nullptr;
+}
+
 bool AssetsGridDataProvider::ApplyDirectoryScan(DirectoryScan scan, uint64_t generation) {
     if (generation != m_ListingGeneration)
         return false;
+    m_ScanRequest.reset();
     m_CurrentDir = scan.Dir;
     InvalidateProjectSearchSnapshot();
     m_Items.clear();
@@ -1465,7 +1503,7 @@ bool AssetsGridDataProvider::ApplyDirectoryScan(DirectoryScan scan, uint64_t gen
     m_AllItems.clear();
 
     if (!scan.Exists) {
-        LOG_WARNING("[GridData] LoadDirectory: path '{}' missing or not a directory", scan.Dir.string());
+        LOG_WARNING("[GridData] LoadDirectory: path '{}' missing or not a directory", PathToNativeUtf8(scan.Dir));
         MarkAllChanged();
         return true;
     }
@@ -1512,7 +1550,7 @@ bool AssetsGridDataProvider::ApplyDirectoryScan(DirectoryScan scan, uint64_t gen
 
 void AssetsGridDataProvider::LoadFiles(const std::vector<std::filesystem::path>& files,
                                        AssetRegistry* registry) {
-    ++m_ListingGeneration;
+    NextListingGeneration();
     m_CurrentDir.clear(); // No single directory for smart folders
     m_Items.clear();
     m_IndexById.clear();
@@ -1538,7 +1576,7 @@ void AssetsGridDataProvider::LoadFiles(const std::vector<std::filesystem::path>&
         }
 
         // Skip hidden files (dotfiles)
-        std::string filename = p.filename().string();
+        std::string filename = PathToNativeUtf8(p.filename());
         if (!filename.empty() && filename[0] == '.') {
             continue;
         }
@@ -1606,7 +1644,7 @@ void AssetsGridDataProvider::LoadFiles(const std::vector<std::filesystem::path>&
 void AssetsGridDataProvider::LoadRemoteItems(const std::vector<std::pair<std::filesystem::path, std::string>>& pathAndLabelPairs,
                                               const std::string& typeKey)
 {
-    ++m_ListingGeneration;
+    NextListingGeneration();
     m_CurrentDir.clear();
     m_Items.clear();
     m_IndexById.clear();
@@ -1649,7 +1687,7 @@ void AssetsGridDataProvider::LoadRemoteItems(const std::vector<std::pair<std::fi
         }
         usedIds.insert(gid);
         item.id = gid;
-        item.label = label.empty() ? p.filename().string() : label;
+        item.label = label.empty() ? PathToNativeUtf8(p.filename()) : label;
         item.isDir = false;
         item.path = p;
         // The file of a remote item is its thumbnail, so the item has no size and no dimensions.
@@ -1699,7 +1737,7 @@ void AssetsGridDataProvider::AppendRemoteItems(
         }
         usedIds.insert(gid);
         item.id = gid;
-        item.label = label.empty() ? p.filename().string() : label;
+        item.label = label.empty() ? PathToNativeUtf8(p.filename()) : label;
         item.isDir = false;
         item.path = p;
         // The file of a remote item is its thumbnail, so the item has no size and no dimensions.
@@ -1721,7 +1759,7 @@ void AssetsGridDataProvider::LoadVirtualFolders(
     const std::vector<std::pair<std::string, std::filesystem::path>>& folders,
     const std::filesystem::path& parentVirtualPath)
 {
-    ++m_ListingGeneration;
+    NextListingGeneration();
     m_CurrentDir.clear();
     m_Items.clear();
     m_IndexById.clear();
@@ -1788,11 +1826,52 @@ GridId AssetsGridDataProvider::FindIdForPath(const std::filesystem::path& path) 
     return it->second;
 }
 
+void AssetsGridDataProvider::NoteChange(const std::filesystem::path& changed)
+{
+    if (m_HasEntryChanged)
+        return;
+    const std::shared_ptr<const ScanRequest> scan = FindRunningScan();
+    const std::filesystem::path item = ItemHolding(scan ? scan->Dir : m_CurrentDir, changed);
+    // The grid shows no dotfiles (ScanDirectory).
+    if (item.empty() || PathToUtf8(item.filename()).starts_with('.'))
+        return;
+    if (item == changed)
+        m_HasEntryChanged = true;
+    else
+        m_ChangedFolders.try_emplace(AssetPathKey(item), item);
+}
+
+bool AssetsGridDataProvider::ConsumeStaleListing()
+{
+    if (IsScanRunning())
+        return false;
+    bool isStale = std::exchange(m_HasEntryChanged, false);
+    FastHashMap<std::string, std::filesystem::path> folders = std::exchange(m_ChangedFolders, {});
+    std::error_code ec;
+    // Not m_Items: a search shows other rows than those of the folder.
+    for (const Item& item : m_AllItems)
+    {
+        if (isStale || folders.empty())
+            break;
+        if (item.isDir && !item.isUp && folders.erase(AssetPathKey(item.path)) > 0)
+            isStale = !std::filesystem::exists(item.path, ec);
+    }
+    for (const auto& [key, folder] : folders)
+        isStale = isStale || std::filesystem::exists(folder, ec);
+    return isStale;
+}
+
 bool AssetsGridDataProvider::IsDirectory(GridId id) const {
     auto it = m_IndexById.find(id);
     if (it == m_IndexById.end())
         return false;
     return m_Items[it->second].isDir;
+}
+
+std::unique_ptr<UI::Interaction::SelectionModel> AssetsGridDataProvider::CreateItemSelection()
+{
+    return std::make_unique<UI::Interaction::SelectionModel>([](UI::Interaction::ItemId id)
+                                                             { return !IsUpEntry(static_cast<GridId>(id)); });
 }
 
 bool AssetsGridDataProvider::IsPhantom(GridId id) const {
@@ -1821,23 +1900,26 @@ void AssetsGridDataProvider::InjectPhantomsForCurrentDir(FastHashSet<GridId>& us
     if (entries.empty())
         return;
 
-    const std::filesystem::path currentNorm = m_CurrentDir.lexically_normal();
+    const std::string currentKey = AssetPathKey(m_CurrentDir);
 
     GridId nextId = kPhantomEntryIdBase;
     for (const auto& e : entries) {
-        if (e.AuthoredPath.empty())
+        // The path can be the text of a scene, which can hold any bytes.
+        std::filesystem::path abs = PathFromUtf8IfValid(e.Path()).value_or(std::filesystem::path{});
+        if (abs.empty())
             continue; // No path to anchor the phantom to.
 
-        std::filesystem::path abs(e.AuthoredPath);
         if (abs.is_relative() && !m_AssetsRoot.empty())
-            abs = (m_AssetsRoot / abs).lexically_normal();
-        else
-            abs = abs.lexically_normal();
+            abs = m_AssetsRoot / abs;
+        abs = abs.lexically_normal();
 
-        const auto parent = abs.parent_path();
-        std::error_code eq;
-        // Match the current dir (lexical equality is enough — both are normalized).
-        if (parent != currentNorm)
+        // The path can spell the folder in another letter case.
+        if (AssetPathKey(abs.parent_path()) != currentKey)
+            continue;
+        abs = m_CurrentDir / abs.filename();
+        // Another file can have the name now, and it has a tile of its own.
+        std::error_code error;
+        if (std::filesystem::exists(abs, error))
             continue;
 
         // Allocate a unique phantom id distinct from real-file hashes.
@@ -1848,7 +1930,7 @@ void AssetsGridDataProvider::InjectPhantomsForCurrentDir(FastHashSet<GridId>& us
 
         Item item{};
         item.id = pid;
-        item.label = abs.filename().string();
+        item.label = PathToNativeUtf8(abs.filename());
         const std::string ext = LowerCaseExtension(abs);
         item.type = !ext.empty() ? ext : std::string("MissingAsset");
         item.isDir = false;

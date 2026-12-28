@@ -15,6 +15,7 @@ float32 PhysicsWorldService::s_StepMs = 0.0f;
 uint32 PhysicsWorldService::s_LastBodiesComposed = 0;
 uint32 PhysicsWorldService::s_LastCharactersComposed = 0;
 uint32 PhysicsWorldService::s_LastKinematicBodiesMoving = 0;
+PhysicsReadCounts PhysicsWorldService::s_LastReadCounts{};
 
 void PhysicsWorldService::Initialize(const Physics::PhysicsWorldSettings& settings,
                                      JobSystem::WorkStealingThreadPool* pool)
@@ -26,6 +27,7 @@ void PhysicsWorldService::Initialize(const Physics::PhysicsWorldSettings& settin
     s_LastBodiesComposed = 0;
     s_LastCharactersComposed = 0;
     s_LastKinematicBodiesMoving = 0;
+    s_LastReadCounts = {};
     ++s_WorldGeneration;
     s_World = std::make_unique<Physics::PhysicsWorld>(settings, pool);
     Logger::Log::Info("[PhysicsECS] PhysicsWorld initialized");
@@ -39,6 +41,7 @@ void PhysicsWorldService::Shutdown()
     s_LastBodiesComposed = 0;
     s_LastCharactersComposed = 0;
     s_LastKinematicBodiesMoving = 0;
+    s_LastReadCounts = {};
     ++s_WorldGeneration;
     Logger::Log::Info("[PhysicsECS] PhysicsWorld shutdown");
 }
@@ -106,5 +109,28 @@ uint32 PhysicsWorldService::GetLastKinematicBodiesMoving()
 void PhysicsWorldService::SetLastKinematicBodiesMoving(uint32 count)
 {
     s_LastKinematicBodiesMoving = count;
+}
+
+PhysicsReadCounts PhysicsWorldService::GetLastReadCounts()
+{
+    return s_LastReadCounts;
+}
+
+void PhysicsWorldService::SetLastStepPosesRead(uint32 count)
+{
+    s_LastReadCounts.StepPosesRead = count;
+}
+
+void PhysicsWorldService::SetLastWritebackReads(uint32 awakeBodies, uint32 bodiesRead, uint32 bodiesChecked)
+{
+    s_LastReadCounts.AwakeBodies = awakeBodies;
+    s_LastReadCounts.WritebackBodiesRead = bodiesRead;
+    s_LastReadCounts.WritebackBodiesChecked = bodiesChecked;
+}
+
+void PhysicsWorldService::SetLastInitReads(uint32 bodiesChecked, uint32 collidersGathered)
+{
+    s_LastReadCounts.InitBodiesChecked = bodiesChecked;
+    s_LastReadCounts.InitCollidersGathered = collidersGathered;
 }
 } // namespace GameEngine::PhysicsECS

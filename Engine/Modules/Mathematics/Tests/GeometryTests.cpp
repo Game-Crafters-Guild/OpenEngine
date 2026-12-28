@@ -2,8 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <optional>
+#include <span>
 #include <vector>
 
 using GameEngine::Mathematics::AABB;
@@ -108,6 +110,13 @@ TEST(GeometryTests, PointInPolygonDegenerateOutlinesContainNothing)
     EXPECT_FALSE(PointInPolygon(Vector2(0.5f, 0.6f), collinear));
     const std::vector<Vector2> collapsed = {{1.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 1.0f}};
     EXPECT_FALSE(PointInPolygon(Vector2(1.0f, 1.0f), collapsed));
+}
+
+TEST(GeometryTests, AabbFromPointsIsTheSmallestBoxAndEmptyForNoPoints)
+{
+    const Vector3 points[] = {Vector3(1.0f, -2.0f, 3.0f), Vector3(-4.0f, 5.0f, 3.0f), Vector3(0.0f, 0.0f, -6.0f)};
+    EXPECT_TRUE(AABB::FromPoints(points) == (AABB{{-4.0f, -2.0f, -6.0f}, {1.0f, 5.0f, 3.0f}}));
+    EXPECT_TRUE(AABB::FromPoints({}).IsEmpty());
 }
 
 TEST(GeometryTests, AabbIntersectionIsTheOverlapAndEmptyWhenDisjoint)
@@ -236,6 +245,48 @@ TEST(GeometryTests, ConvexHullKeepsTheCornersCounterClockwiseAndDropsInnerAndCol
     EXPECT_GT(GameEngine::Mathematics::PolygonDoubledSignedArea(hull), 0.0f);
 }
 
+namespace
+{
+
+void ExpectPoints(std::span<const Vector2> got, std::span<const Vector2> want)
+{
+    ASSERT_EQ(got.size(), want.size());
+    for (size_t i = 0; i < want.size(); ++i)
+    {
+        EXPECT_EQ(got[i].x, want[i].x) << i;
+        EXPECT_EQ(got[i].y, want[i].y) << i;
+    }
+}
+
+} // namespace
+
+TEST(GeometryTests, ConvexHullIntoWritesTheHullToTheCallersStorageAndSortsTheInputInPlace)
+{
+    using GameEngine::Mathematics::ConvexHullInto;
+
+    // A square with an inner point: the corners, counter-clockwise from the lowest-x lowest-y point.
+    std::array<Vector2, 5> square = {{{2.0f, 2.0f}, {1.0f, 1.0f}, {0.0f, 2.0f}, {2.0f, 0.0f}, {0.0f, 0.0f}}};
+    std::array<Vector2, 10> hull{};
+    const std::size_t squareCount = ConvexHullInto(square, hull);
+    const std::array<Vector2, 4> squareHull = {{{0.0f, 0.0f}, {2.0f, 0.0f}, {2.0f, 2.0f}, {0.0f, 2.0f}}};
+    ExpectPoints(std::span(hull).first(squareCount), squareHull);
+    const std::array<Vector2, 5> squareSorted = {{{0.0f, 0.0f}, {0.0f, 2.0f}, {1.0f, 1.0f}, {2.0f, 0.0f}, {2.0f, 2.0f}}};
+    ExpectPoints(square, squareSorted);
+
+    // Collinear points have no area: only the two ends remain.
+    std::array<Vector2, 4> line = {{{3.0f, 3.0f}, {1.0f, 1.0f}, {0.0f, 0.0f}, {2.0f, 2.0f}}};
+    std::array<Vector2, 8> lineHull{};
+    const std::array<Vector2, 2> lineEnds = {{{0.0f, 0.0f}, {3.0f, 3.0f}}};
+    ExpectPoints(std::span(lineHull).first(ConvexHullInto(line, lineHull)), lineEnds);
+
+    // Fewer than three distinct points come back deduplicated; no point gives no hull.
+    std::array<Vector2, 3> repeated = {{{1.0f, 2.0f}, {1.0f, 2.0f}, {1.0f, 2.0f}}};
+    std::array<Vector2, 6> repeatedHull{};
+    const std::array<Vector2, 1> one = {{{1.0f, 2.0f}}};
+    ExpectPoints(std::span(repeatedHull).first(ConvexHullInto(repeated, repeatedHull)), one);
+    EXPECT_EQ(ConvexHullInto(std::span<Vector2>{}, std::span<Vector2>{}), 0u);
+}
+
 TEST(GeometryTests, ClosestPointOnTriangleResolvesFaceEdgeAndCornerRegions)
 {
     using GameEngine::Mathematics::ClosestPointOnTriangle;
@@ -287,6 +338,24 @@ TEST(GeometryTests, ClosestPointOnSegmentClampsToTheEnds)
     EXPECT_FLOAT_EQ(ClosestPointOnSegment(Vector3(1.0f, -3.0f, 0.0f), a, b).y, 0.0f);
     EXPECT_FLOAT_EQ(ClosestPointOnSegment(Vector3(1.0f, 9.0f, 0.0f), a, b).y, 4.0f);
     EXPECT_FLOAT_EQ(ClosestPointOnSegment(Vector3(1.0f, 9.0f, 0.0f), a, a).y, 0.0f);
+}
+
+TEST(GeometryTests, ClosestPointOnAabbClampsEachAxisAndKeepsAPointInTheBox)
+{
+    using GameEngine::Mathematics::ClosestPointOnAABB;
+    const AABB box{{0.0f, 0.0f, 0.0f}, {4.0f, 2.0f, 2.0f}};
+    const Vector3 beside = ClosestPointOnAABB(Vector3(7.0f, 1.0f, -3.0f), box);
+    EXPECT_FLOAT_EQ(beside.x, 4.0f);
+    EXPECT_FLOAT_EQ(beside.y, 1.0f);
+    EXPECT_FLOAT_EQ(beside.z, 0.0f);
+    const Vector3 inside = ClosestPointOnAABB(Vector3(1.0f, 1.5f, 0.5f), box);
+    EXPECT_FLOAT_EQ(inside.x, 1.0f);
+    EXPECT_FLOAT_EQ(inside.y, 1.5f);
+    EXPECT_FLOAT_EQ(inside.z, 0.5f);
+    const Vector3 ofEmpty = ClosestPointOnAABB(Vector3(7.0f, 1.0f, -3.0f), AABB::Empty());
+    EXPECT_FLOAT_EQ(ofEmpty.x, 7.0f);
+    EXPECT_FLOAT_EQ(ofEmpty.y, 1.0f);
+    EXPECT_FLOAT_EQ(ofEmpty.z, -3.0f);
 }
 
 TEST(GeometryTests, ClosestPointOnSegmentOnThePlaneClampsToTheEnds)

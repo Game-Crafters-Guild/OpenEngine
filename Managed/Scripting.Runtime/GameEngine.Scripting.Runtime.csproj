@@ -11,6 +11,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="GameEngine.Editor.Managed" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Scripting.ABI\GameEngine.Scripting.ABI.csproj" />
     <ProjectReference Include="..\ECS.ABI\GameEngine.ECS.ABI.csproj" />
   </ItemGroup>

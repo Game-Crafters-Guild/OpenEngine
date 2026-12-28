@@ -208,7 +208,11 @@ GE_API uint32_t GE_CDECL GE_ScriptingGetAbiVersion(void);
 // 4.0 removes the GE_Input_* exports and GE_InputActionState: scripts reach Input through its generated
 // table (GE_Input_GetInterface). It adds GE_GetLastScriptError.
 // 4.1 adds GE_Result_Busy, which GE_SwapPreloadedContext returns while another swap runs — additive, minor bump.
-static const uint32_t GE_ABI_VERSION_CURRENT = GE_ABI_VERSION_ENCODE(4u, 1u);
+// 4.2 adds GE_Hierarchy_SetParent and GE_Hierarchy_CutTransformHistory (HierarchyABI.h), GE_BoneSocket_Hold and
+// GE_BoneSocket_Release (BoneSocketABI.h), GE_Animator_GetBoneWorldTransformOnEntity with GE_BonePose
+// (AnimatorABI.h), and the nine GE_AI_* exports of AiNamesABI.h — additive, minor bump.
+// 4.3 adds GE_Content_ReadFile and GE_Content_ListFolder (ContentFileABI.h) — additive, minor bump.
+static const uint32_t GE_ABI_VERSION_CURRENT = GE_ABI_VERSION_ENCODE(4u, 3u);
 
 // Forward declarations for function pointer types used in the interface
 typedef GE_Result (GE_CDECL *GE_Log_Fn)(GE_LogLevel level, const char* msg, uint32_t msgLen);
@@ -423,6 +427,11 @@ GE_API GE_Result GE_CDECL GE_GameUI_FindElement(GE_ECS_Entity entityId, const ch
 // (GE_UIElement_GetRect's space), from the last layout. NotFound when nothing there takes it (also open
 // screen) or with no gameplay host; InvalidArg for a null out-parameter or a point that is not finite.
 GE_API GE_Result GE_CDECL GE_GameUI_FindPointerTargetAt(float x, float y, uint64_t* outInstanceId);
+
+// GameUI::TakesPointerPressAt at (x, y) in the mouse's units. Ok with the receiver's instance id, or 0 when an open
+// popup takes the press; NotFound when the press does not go to the game UI, or with no gameplay host; InvalidArg for
+// a point that is not finite. outInstanceId may be null.
+GE_API GE_Result GE_CDECL GE_GameUI_TakesPointerPressAt(float x, float y, uint64_t* outInstanceId);
 
 GE_API GE_Result GE_CDECL GE_UIElement_SetWidthPercent(uint64_t instanceId, float pct);
 

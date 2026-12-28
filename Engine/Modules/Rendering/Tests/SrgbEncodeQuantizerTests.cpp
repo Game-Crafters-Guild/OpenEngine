@@ -402,7 +402,7 @@ std::vector<float> MakeRampPixels()
 // The staircase the Player's composite hands its terminal pass: values already
 // sitting exactly on 8-bit sRGB code levels, stepping 6 counts every 16 px.
 // Both filters have something to do here — the dither would move bytes off
-// these levels, and a 6-LSB step is inside the reviewed deband gate.
+// these levels, and a 6-LSB step is inside the default deband gate.
 constexpr uint32_t kStairW = 384;
 constexpr uint32_t kStairH = 64;
 constexpr int kStairBaseCode = 64;

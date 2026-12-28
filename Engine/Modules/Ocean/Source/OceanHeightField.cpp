@@ -10,6 +10,7 @@
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -62,15 +63,18 @@ bool OceanHeightField::Initialize(IDevice* device)
     auto shaderBytes = std::make_shared<const std::vector<uint8_t>>(std::move(it->second));
 
     // Layout: UBO(0), FFT-displacement sampler(1), output displacement storage buffer(2).
-    m_Layout = DescriptorSetLayoutDesc{};
-    m_Layout.debugName = "OceanHeightQuery_Set0";
+    m_SetDesc = {};
+    m_SetDesc.transient = true;
+    m_SetDesc.debugName = "OceanHeightQuery_DS";
+    auto& layout = m_SetDesc.layout;
+    layout.debugName = "OceanHeightQuery_Set0";
     auto addBinding = [&](uint32 binding, DescriptorType type) {
         DescriptorBinding b{};
         b.binding = binding;
         b.type = type;
         b.count = 1;
         b.shaderStages = kShaderStageCompute;
-        m_Layout.bindings.push_back(b);
+        layout.bindings.push_back(b);
     };
     addBinding(0, DescriptorType::UniformBuffer);
     addBinding(1, DescriptorType::CombinedImageSampler);
@@ -78,8 +82,8 @@ bool OceanHeightField::Initialize(IDevice* device)
 
     ComputePipelineDesc cd{};
     cd.ComputeShader = shaderBytes;
-    Rendering::ApplyMetaImageShapeToLayout(result.meta, m_Layout);
-    cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(m_Layout));
+    Rendering::ApplyMetaImageShapeToLayout(result.meta, layout);
+    cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(layout));
     cd.DebugName = "OceanHeightQuery";
     m_Pipe = m_Device->InternComputePipeline(cd);
     if (!m_Pipe.IsValid())
@@ -205,11 +209,7 @@ void OceanHeightField::RecordDispatch(IDevice* device, CommandList* cl,
 
     cl->SetPipeline(pipe);
 
-    DescriptorSetDesc dsDesc{};
-    dsDesc.layout = m_Layout;
-    dsDesc.transient = true;
-    dsDesc.debugName = "OceanHeightQuery_DS";
-    DescriptorSetHandle ds = device->CreateDescriptorSet(dsDesc);
+    DescriptorSetHandle ds = device->CreateDescriptorSet(m_SetDesc);
 
     device->UpdateBufferBinding(ds, 0, paramsBuffer, paramsOffset, sizeof(OceanHeightQueryParamsGPU));
     device->UpdateCombinedImageSamplerBinding(ds, 1, m_FFTDisplacement, m_FFTSampler);
@@ -246,12 +246,23 @@ void OceanHeightField::RecordDispatch(IDevice* device, CommandList* cl,
         m_Readback.Unmap(device);
         // This thread is the cache's only writer, so the scan reads it without
         // holding the lock the buoyancy queries wait on.
-        float maxVertical = 0.0f;
-        for (const DisplacementSample& s : m_CPUDisplacements)
-            maxVertical = std::max(maxVertical, std::abs(s.Dy));
+        const float maxVertical = MeasureMaxVerticalDisplacement();
         std::lock_guard<std::mutex> lock(m_Mutex);
         m_RecentMaxVertical.Add(maxVertical, OceanRecentMaximum::Clock::now());
     }
+}
+
+float OceanHeightField::MeasureMaxVerticalDisplacement() const
+{
+    // Independent maxima break the serial dependency across all 65,536 samples.
+    // Keep the sample second so a NaN cannot replace a valid maximum.
+    constexpr size_t kLanes = 8;
+    static_assert(kResolution % kLanes == 0);
+    std::array<float, kLanes> maxima{};
+    for (size_t i = 0; i < m_CPUDisplacements.size(); i += kLanes)
+        for (size_t lane = 0; lane < kLanes; ++lane)
+            maxima[lane] = std::max(maxima[lane], std::abs(m_CPUDisplacements[i + lane].Dy));
+    return *std::max_element(maxima.begin(), maxima.end());
 }
 
 bool OceanHeightField::GetRecentMaxVerticalDisplacement(float& outMeters) const

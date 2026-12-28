@@ -1,0 +1,22 @@
+<!-- BoneSocketAuthoringPose (Apps/Editor/Source/Inspectors/BoneSocket/BoneSocketAuthoringPose.h): the pose that a
+     socket's character shows while the scene is edited, and the time of a held clip. The rows use the shared
+     inspector classes (theme/inspector.css, theme/slider.css). The ids are the contract with BoneSocketAuthoringPose.cpp. -->
+<BoneSocketAuthoringPose class="bone-socket-pose">
+  <UIElement class="inspector-row">
+    <UIElement class="inspector-label-cell">
+      <Label id="bone-socket-pose-label" class="inspector-label" text="Preview Pose" />
+    </UIElement>
+    <UIElement class="inspector-field">
+      <Dropdown id="bone-socket-pose-dropdown" class="inspector-dropdown" />
+    </UIElement>
+  </UIElement>
+  <UIElement id="bone-socket-pose-time-row" class="inspector-row">
+    <UIElement class="inspector-label-cell">
+      <Label id="bone-socket-pose-time-label" class="inspector-label" text="Clip Time" />
+    </UIElement>
+    <UIElement class="inspector-field inspector-slider-with-value inspector-slider-row">
+      <Slider id="bone-socket-pose-time" class="property-slider" />
+      <Label id="bone-socket-pose-time-value" class="inspector-slider-unit inspector-slider-row-trailing" text="0.00 s" />
+    </UIElement>
+  </UIElement>
+</BoneSocketAuthoringPose>

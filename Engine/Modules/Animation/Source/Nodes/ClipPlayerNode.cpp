@@ -2,12 +2,15 @@
 
 #include "Animation/AnimationEvent.h"
 #include "Animation/AnimationPose.h"
+#include "Animation/ClipSampling.h"
 #include "Animation/EvaluationContext.h"
+#include "Animation/RootMotion.h"
 #include "Assets/AnimationClip.h"
-#include "Mathematics/Interpolation.h"
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
+#include <optional>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -20,110 +23,200 @@ namespace Animation
 namespace
 {
 
-// Hermite spline evaluation matching the engine's existing cubic spline sampling.
-float EvalCubicHermite(float v0, float outTangent, float outWeight,
-                       float v1, float inTangent, float inWeight,
-                       float dt, float alpha)
+// The bone that each channel of a clip writes: the bones found on a skeleton, or the stored bones without a skeleton.
+struct ChannelTargets
 {
-    float c0dt = dt * glm::clamp(outWeight, 0.05f, 0.49f);
-    float c1dt = dt * glm::clamp(inWeight, 0.05f, 0.49f);
-    float c0 = v0 + outTangent * c0dt;
-    float c1 = v1 - inTangent * c1dt;
-    float u2 = alpha * alpha;
-    float u3 = u2 * alpha;
-    float inv = 1.0f - alpha;
-    float inv2 = inv * inv;
-    float inv3 = inv2 * inv;
-    return inv3 * v0 + 3.0f * inv2 * alpha * c0 + 3.0f * inv * u2 * c1 + u3 * v1;
+    const std::vector<AnimChannel>& Channels;
+    const ClipChannelBones* Bones;
+
+    uint32 BoneOf(size_t channel) const { return Bones ? Bones->Bones[channel] : Channels[channel].boneIndex; }
+};
+
+// Writes the value of `channel` at `time` to `boneIndex`. A bone past the pose, as UINT32_MAX is, writes nothing.
+void SampleChannel(const AnimChannel& channel, uint32_t boneIndex, float time, AnimationPose& pose)
+{
+    if (channel.path == AnimPath::MorphWeight || boneIndex >= pose.BoneCount || channel.keys.empty())
+        return;
+
+    PoseSampleWorkspace::TRS local;
+    SampleBoneChannel(channel, time, local);
+    if (channel.path == AnimPath::Translation)
+        pose.Positions[boneIndex] = Mathematics::Vector3(local.t.x, local.t.y, local.t.z);
+    else if (channel.path == AnimPath::Scale)
+        pose.Scales[boneIndex] = Mathematics::Vector3(local.s.x, local.s.y, local.s.z);
+    else
+        pose.Rotations[boneIndex] = Mathematics::Quaternion(local.r);
 }
 
-void SampleChannel(const AnimChannel& channel, float time, AnimationPose& pose)
+// The place of `time` in a lap of a looping clip.
+float WrapToLap(float time, float duration)
 {
-    uint32_t boneIndex = channel.boneIndex;
-    if (channel.path == AnimPath::MorphWeight)
-        return;
-    if (boneIndex >= pose.BoneCount || channel.keys.empty())
-        return;
+    const float wrapped = std::fmod(time, duration);
+    return wrapped < 0.0f ? wrapped + duration : wrapped;
+}
 
-    const auto& keys = channel.keys;
+constexpr float kFullTurn = 2.0f * std::numbers::pi_v<float>;
 
-    size_t hi = 0;
-    while (hi < keys.size() && keys[hi].time < time)
-        ++hi;
-    size_t lo = (hi == 0) ? 0 : (hi - 1);
-    if (hi >= keys.size())
-        hi = keys.size() - 1;
+// The way and the turn about up of a root bone in one evaluation.
+struct RootStep
+{
+    // In the root's facing at the start of the evaluation.
+    Mathematics::Vector3 Travel;
+    // In radians.
+    float Turn = 0.0f;
+};
 
-    const AnimKeyframe& k0 = keys[lo];
-    const AnimKeyframe& k1 = keys[hi];
-    float dt = k1.time - k0.time;
-    float alpha = (dt > 0.0f) ? Math::Clamp01((time - k0.time) / dt) : 0.0f;
-    bool useStep = (channel.interp == AnimInterp::Step) || (dt <= 0.0f);
-
-    if (channel.path == AnimPath::Translation)
+// The last channel that writes `bone` on `path` and has keys, as the last one sampled wins; null when there is none.
+const AnimChannel* FindChannel(const ChannelTargets& targets, uint32_t bone, AnimPath path)
+{
+    const AnimChannel* found = nullptr;
+    for (size_t i = 0; i < targets.Channels.size(); ++i)
     {
-        glm::vec3 v0(k0.translation[0], k0.translation[1], k0.translation[2]);
-        if (useStep)
+        const AnimChannel& channel = targets.Channels[i];
+        if (targets.BoneOf(i) == bone && channel.path == path && !channel.keys.empty())
+            found = &channel;
+    }
+    return found;
+}
+
+// The channels of a root bone, read in the model space: the rest of the bones above the root takes its places and turns
+// there, so the root turns about the character's up whatever its parents' rests are.
+struct RootChannels
+{
+    uint32_t Bone = 0;
+    // Null when the clip has no such channel, or its file turns that part of the root motion off.
+    const AnimChannel* Places = nullptr;
+    const AnimChannel* Turns = nullptr;
+    // The rest turn of the root in the model space.
+    Mathematics::Quaternion Rest;
+    // Null when the root's parent space is the model space.
+    const ParentRest* Above = nullptr;
+};
+
+// A turn of the root's own space in the model space.
+Mathematics::Quaternion InModel(const RootChannels& root, const Mathematics::Quaternion& turn)
+{
+    return root.Above ? root.Above->Turn * turn : turn;
+}
+
+// The place of the root at `time` in the model space, sampled through `scratch`; the origin with no channel.
+Mathematics::Vector3 PlaceAt(const RootChannels& root, float time, AnimationPose& scratch)
+{
+    if (!root.Places)
+        return Mathematics::Vector3();
+    SampleChannel(*root.Places, root.Bone, time, scratch);
+    const Mathematics::Vector3& place = scratch.Positions[root.Bone];
+    return root.Above ? root.Above->Linear.Transform(place) : place;
+}
+
+Mathematics::Quaternion TurnOfKey(const AnimKeyframe& key)
+{
+    return Mathematics::Quaternion(key.rotation[3], key.rotation[0], key.rotation[1], key.rotation[2]);
+}
+
+// The turn about up of the root over its rest at `time`, sampled through `scratch`; 0 with no channel.
+float FacingAt(const RootChannels& root, float time, AnimationPose& scratch)
+{
+    if (!root.Turns)
+        return 0.0f;
+    SampleChannel(*root.Turns, root.Bone, time, scratch);
+    return TurnAboutUpOverRest(InModel(root, scratch.Rotations[root.Bone]), root.Rest);
+}
+
+// The turn from facing `from` to facing `to`, the short way round.
+float TurnBetween(float from, float to)
+{
+    return std::remainder(to - from, kFullTurn);
+}
+
+// The turn about up of the root from `from`, where it faces `facingFrom`, to `to`, where it faces `facingTo`, inside one
+// lap. It goes from key to key the short way round, so a span that turns more than half a circle keeps all of it.
+float TurnOverKeys(const RootChannels& root, float from, float to, float facingFrom, float facingTo)
+{
+    float turn = 0.0f;
+    float previous = facingFrom;
+    if (root.Turns)
+    {
+        for (const AnimKeyframe& key : root.Turns->keys)
         {
-            pose.Positions[boneIndex] = Mathematics::Vector3(v0.x, v0.y, v0.z);
-        }
-        else if (channel.interp == AnimInterp::CubicSpline)
-        {
-            pose.Positions[boneIndex] = Mathematics::Vector3(
-                EvalCubicHermite(v0.x, k0.outTangent[0], k0.outWeight[0], k1.translation[0], k1.inTangent[0], k1.inWeight[0], dt, alpha),
-                EvalCubicHermite(v0.y, k0.outTangent[1], k0.outWeight[1], k1.translation[1], k1.inTangent[1], k1.inWeight[1], dt, alpha),
-                EvalCubicHermite(v0.z, k0.outTangent[2], k0.outWeight[2], k1.translation[2], k1.inTangent[2], k1.inWeight[2], dt, alpha));
-        }
-        else
-        {
-            glm::vec3 v1(k1.translation[0], k1.translation[1], k1.translation[2]);
-            glm::vec3 result = glm::mix(v0, v1, alpha);
-            pose.Positions[boneIndex] = Mathematics::Vector3(result.x, result.y, result.z);
+            if (key.time <= from || key.time >= to)
+                continue;
+            const float facing = TurnAboutUpOverRest(InModel(root, TurnOfKey(key)), root.Rest);
+            turn += TurnBetween(previous, facing);
+            previous = facing;
         }
     }
-    else if (channel.path == AnimPath::Scale)
+    return turn + TurnBetween(previous, facingTo);
+}
+
+// `travel` turned by `angle` about up.
+Mathematics::Vector3 TurnedTravel(float angle, const Mathematics::Vector3& travel)
+{
+    if (angle == 0.0f)
+        return travel;
+    return TurnAboutUp(angle).Rotate(travel);
+}
+
+// The sum of `count` laps of `lapTravel`, each lap turned by `lapTurn` more than the lap before it and the first by
+// none. The flat part of the sum of turned copies is one copy, turned by half the spread and scaled by a ratio of sines.
+Mathematics::Vector3 TravelOfLaps(const Mathematics::Vector3& lapTravel, float lapTurn, float count)
+{
+    const float halfTurn = 0.5f * lapTurn;
+    const float sineOfHalfTurn = std::sin(halfTurn);
+    if (std::abs(sineOfHalfTurn) < 1.0e-6f)
+        return lapTravel * count;
+    const Mathematics::Vector3 flat(lapTravel.x, 0.0f, lapTravel.z);
+    const float scale = std::sin(count * halfTurn) / sineOfHalfTurn;
+    return TurnedTravel((count - 1.0f) * halfTurn, flat) * scale + Mathematics::Vector3(0.0f, lapTravel.y * count, 0.0f);
+}
+
+// The way and the turn of the root from `before` to `now` in the clip, over `laps` lap ends between them. Each part of
+// the way is turned into the facing at `before` by the turn up to its own start. It samples through `scratch`, which has
+// a row for each bone that a channel writes.
+RootStep StepOfRoot(const AnimationClip& clip, const RootChannels& root, float before, float now, float laps,
+                    AnimationPose& scratch)
+{
+    RootStep step;
+    const float facingBefore = FacingAt(root, before, scratch);
+    const float facingNow = FacingAt(root, now, scratch);
+    const Mathematics::Vector3 placeBefore = PlaceAt(root, before, scratch);
+    const Mathematics::Vector3 placeNow = PlaceAt(root, now, scratch);
+    if (laps == 0.0f)
     {
-        glm::vec3 v0(k0.scale[0], k0.scale[1], k0.scale[2]);
-        if (useStep)
-        {
-            pose.Scales[boneIndex] = Mathematics::Vector3(v0.x, v0.y, v0.z);
-        }
-        else if (channel.interp == AnimInterp::CubicSpline)
-        {
-            pose.Scales[boneIndex] = Mathematics::Vector3(
-                EvalCubicHermite(v0.x, k0.outTangent[0], k0.outWeight[0], k1.scale[0], k1.inTangent[0], k1.inWeight[0], dt, alpha),
-                EvalCubicHermite(v0.y, k0.outTangent[1], k0.outWeight[1], k1.scale[1], k1.inTangent[1], k1.inWeight[1], dt, alpha),
-                EvalCubicHermite(v0.z, k0.outTangent[2], k0.outWeight[2], k1.scale[2], k1.inTangent[2], k1.inWeight[2], dt, alpha));
-        }
-        else
-        {
-            glm::vec3 v1(k1.scale[0], k1.scale[1], k1.scale[2]);
-            glm::vec3 result = glm::mix(v0, v1, alpha);
-            pose.Scales[boneIndex] = Mathematics::Vector3(result.x, result.y, result.z);
-        }
+        step.Travel = TurnedTravel(-facingBefore, placeNow - placeBefore);
+        step.Turn = TurnOverKeys(root, before, now, facingBefore, facingNow);
+        return step;
     }
-    else // Rotation
+
+    const float duration = clip.GetDuration();
+    const float facingAtStart = FacingAt(root, 0.0f, scratch);
+    const float facingAtEnd = FacingAt(root, duration, scratch);
+    const float lapTurn = TurnOverKeys(root, 0.0f, duration, facingAtStart, facingAtEnd);
+    const Mathematics::Vector3 start = PlaceAt(root, 0.0f, scratch);
+    const Mathematics::Vector3 end = PlaceAt(root, duration, scratch);
+    if (facingBefore == 0.0f && facingNow == 0.0f && facingAtStart == 0.0f && lapTurn == 0.0f)
     {
-        glm::quat q0(k0.rotation[3], k0.rotation[0], k0.rotation[1], k0.rotation[2]);
-        if (useStep)
-        {
-            pose.Rotations[boneIndex] = Mathematics::Quaternion(q0);
-        }
-        else if (channel.interp == AnimInterp::CubicSpline)
-        {
-            glm::quat q(
-                EvalCubicHermite(q0.w, k0.outTangent[3], k0.outWeight[3], k1.rotation[3], k1.inTangent[3], k1.inWeight[3], dt, alpha),
-                EvalCubicHermite(q0.x, k0.outTangent[0], k0.outWeight[0], k1.rotation[0], k1.inTangent[0], k1.inWeight[0], dt, alpha),
-                EvalCubicHermite(q0.y, k0.outTangent[1], k0.outWeight[1], k1.rotation[1], k1.inTangent[1], k1.inWeight[1], dt, alpha),
-                EvalCubicHermite(q0.z, k0.outTangent[2], k0.outWeight[2], k1.rotation[2], k1.inTangent[2], k1.inWeight[2], dt, alpha));
-            pose.Rotations[boneIndex] = Mathematics::Quaternion(glm::normalize(q));
-        }
-        else
-        {
-            glm::quat q1(k1.rotation[3], k1.rotation[0], k1.rotation[1], k1.rotation[2]);
-            pose.Rotations[boneIndex] = Mathematics::Quaternion(glm::slerp(q0, q1, alpha));
-        }
+        step.Travel = (placeNow - placeBefore) + (end - start) * laps;
+        return step;
     }
+
+    // To the end of the lap, then the whole laps, then into the last lap; `turned` is the turn since `before`.
+    float turned = TurnOverKeys(root, before, duration, facingBefore, facingAtEnd);
+    step.Travel = TurnedTravel(-facingBefore, end - placeBefore);
+    step.Travel = step.Travel + TurnedTravel(turned - facingAtStart, TravelOfLaps(end - start, lapTurn, laps - 1.0f));
+    turned += (laps - 1.0f) * lapTurn;
+    step.Travel = step.Travel + TurnedTravel(turned - facingAtStart, placeNow - start);
+    step.Turn = turned + TurnOverKeys(root, 0.0f, now, facingAtStart, facingNow);
+    return step;
+}
+
+// The number of bones that the stored bones of `channels` need.
+uint32 StoredBoneCount(const std::vector<AnimChannel>& channels)
+{
+    uint32 count = 0;
+    for (const AnimChannel& channel : channels)
+        count = std::max(count, channel.boneIndex + 1u);
+    return count;
 }
 
 } // anonymous namespace
@@ -185,6 +278,16 @@ float ClipPlayerNode::GetSpeed() const { return m_Speed; }
 bool ClipPlayerNode::GetLooping() const { return m_Loop; }
 const std::shared_ptr<AnimationClip>& ClipPlayerNode::GetClip() const { return m_Clip; }
 
+void ClipPlayerNode::BindChannels(const EvaluationContext& ctx)
+{
+    if (ctx.TargetSkeletonStamp != 0 && m_BoundSkeletonId == ctx.TargetSkeletonId &&
+        m_ChannelBones.SkeletonStamp == ctx.TargetSkeletonStamp && m_ChannelBones.ClipStamp == m_Clip->GetChannelsStamp())
+        return;
+    m_ChannelBones = BindClipChannels(*ctx.TargetSkeleton, *m_Clip);
+    m_ChannelBones.SkeletonStamp = ctx.TargetSkeletonStamp;
+    m_BoundSkeletonId = ctx.TargetSkeletonId;
+}
+
 void ClipPlayerNode::Evaluate(EvaluationContext& ctx, AnimationPose& outPose)
 {
     if (!m_Clip)
@@ -203,6 +306,7 @@ void ClipPlayerNode::Evaluate(EvaluationContext& ctx, AnimationPose& outPose)
     if (!std::isfinite(m_Time))
         m_Time = 0.0f;
 
+    const float unwrappedTime = m_Time;
     float duration = m_Clip->GetDuration();
     PlaybackStepKind stepKind = PlaybackStepKind::Forward;
     if (duration > 0.0f)
@@ -213,9 +317,7 @@ void ClipPlayerNode::Evaluate(EvaluationContext& ctx, AnimationPose& outPose)
             if (m_Time >= duration && m_Time != previousTime)
                 stepKind = m_Time - std::max(previousTime, 0.0f) >= duration ? PlaybackStepKind::WholeLap
                                                                              : PlaybackStepKind::Wrapped;
-            m_Time = std::fmod(m_Time, duration);
-            if (m_Time < 0.0f)
-                m_Time += duration;
+            m_Time = WrapToLap(unwrappedTime, duration);
         }
         else if (m_Time > duration)
         {
@@ -229,19 +331,42 @@ void ClipPlayerNode::Evaluate(EvaluationContext& ctx, AnimationPose& outPose)
         CollectCrossedEvents(m_Clip->GetEventTrack(), step, *ctx.Events);
     }
 
-    // Determine bone count from clip channels
-    uint32_t maxBone = 0;
-    for (const auto& channel : m_Clip->GetChannels())
+    const SkeletonData* skeleton = ctx.TargetSkeleton;
+    if (skeleton)
+        BindChannels(ctx);
+    const ChannelTargets targets{m_Clip->GetChannels(), skeleton ? &m_ChannelBones : nullptr};
+
+    // Every bone starts at the rest of the skeleton that the clip is played on, so a bone that the clip does not key
+    // stands at rest, not where another clip or character left it. With no skeleton it starts at the identity. A blend
+    // then gets poses of one length.
+    outPose.Resize(skeleton ? skeleton->BoneCount : StoredBoneCount(targets.Channels));
+    outPose.SetToRest(ctx.StartAtRest ? skeleton : nullptr);
+    outPose.RootTravel = Mathematics::Vector3();
+    outPose.RootTurn = 0.0f;
+    if (ctx.RootBone != EvaluationContext::kNoRootBone && ctx.RootBone < outPose.BoneCount)
     {
-        if (channel.boneIndex >= maxBone)
-            maxBone = channel.boneIndex + 1;
+        const bool wraps = m_Loop && duration > 0.0f;
+        const float travelStart = wraps ? WrapToLap(previousTime, duration) : previousTime;
+        const float lapsEnded =
+            wraps ? std::round(((unwrappedTime - m_Time) - (previousTime - travelStart)) / duration) : 0.0f;
+        // A file that turns a part of the root motion off gives none of that part to the entity. The extractor still
+        // takes the root's place and its turn about up out of the pose.
+        const std::optional<ClipRootMotion>& declared = m_Clip->GetSettings().RootMotion;
+        RootChannels root;
+        root.Bone = ctx.RootBone;
+        root.Above = ctx.RootParentRest;
+        if (!declared || declared->Translation)
+            root.Places = FindChannel(targets, root.Bone, AnimPath::Translation);
+        if (!declared || declared->Rotation)
+            root.Turns = FindChannel(targets, root.Bone, AnimPath::Rotation);
+        root.Rest = InModel(root, outPose.Rotations[root.Bone]);
+        const RootStep step = StepOfRoot(*m_Clip, root, travelStart, m_Time, lapsEnded, outPose);
+        outPose.RootTravel = step.Travel;
+        outPose.RootTurn = step.Turn;
     }
 
-    outPose.Resize(maxBone);
-
-    // Sample each channel into the pose
-    for (const auto& channel : m_Clip->GetChannels())
-        SampleChannel(channel, m_Time, outPose);
+    for (size_t i = 0; i < targets.Channels.size(); ++i)
+        SampleChannel(targets.Channels[i], targets.BoneOf(i), m_Time, outPose);
 }
 
 } // namespace Animation

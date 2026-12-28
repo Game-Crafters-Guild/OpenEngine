@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <type_traits>
 
 namespace GameEngine {
 
@@ -45,10 +46,25 @@ UIElement* FindDocumentRoot(uint64_t entityId);
 // An empty id is never registered; FindElementById(0) returns nullptr.
 UIElement* FindElementById(StringId id, uint64_t* outOwnerEntityId = nullptr);
 
+// Element `id` as a control of type T: FindElementById<Label>("score"_sid). nullptr when no element has the id, or when
+// the element is not a T. Needs the header of the control. Look the element up at each use: a reload of its document or
+// the end of play can destroy it.
+template <typename T>
+T* FindElementById(StringId id)
+{
+    static_assert(std::is_base_of_v<UIElement, T>, "FindElementById<T>: T must be a UIElement");
+    return dynamic_cast<T*>(FindElementById(id));
+}
+
 // The topmost element of the game UI at `position` that takes the pointer, by the rule of the hover
 // and the clicks, or nullptr (also over open screen, or with no host). `position` is in UI pixels from the top-left
 // corner of the game UI (the space of GetWindowRect), read against the last layout.
 UIElement* FindPointerTargetAt(Mathematics::Vector2 position);
+
+// True when a primary press at `surfacePoint` (units of Input::GetMousePosition) goes to the game UI (UI::TakesPointerPressAt).
+// False with no host, and before the host has the play surface. `outReceiver` gets the receiving element, or null.
+// The element is valid for this call only, because a change of the UI tree can destroy it: keep its id, not the pointer.
+bool TakesPointerPressAt(Mathematics::Vector2 surfacePoint, UIElement** outReceiver = nullptr);
 
 // Bumps when a document layout binds, a subtree is removed, or a .uxml hot
 // reload reconciles a bound subtree. A bump does not imply the old elements

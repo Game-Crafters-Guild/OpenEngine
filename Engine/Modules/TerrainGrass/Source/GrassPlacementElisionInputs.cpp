@@ -1,5 +1,9 @@
 #include "TerrainGrass/GrassPlacementElisionInputs.h"
 
+#include "Terrain/TerrainTypes.h"
+
+#include <cstddef>
+
 namespace GameEngine::TerrainGrass
 {
 
@@ -12,6 +16,34 @@ void AppendSpan(Rendering::ElisionInputBlob& blob, std::span<const uint8> bytes)
 {
     blob.Append(static_cast<uint64>(bytes.size()));
     blob.AppendBytes(bytes.data(), bytes.size());
+}
+
+// The wind pass reads the current parameters even when the view keeps its placement.
+// Skip just the wind strength and the three consecutive response fields in each uploaded row.
+void AppendPlacementRows(Rendering::ElisionInputBlob& blob, std::span<const uint8> rows)
+{
+    using Row = Terrain::TerrainGPUParams;
+    constexpr size_t kStrength = offsetof(Row, GrassWindStrength);
+    constexpr size_t kLayer = offsetof(Row, GrassLayerIndex);
+    constexpr size_t kRestingLean = offsetof(Row, GrassWindRestingLean);
+    constexpr size_t kSegments = offsetof(Row, GrassBladeSegments);
+    static_assert(kLayer - kStrength == sizeof(float32));
+    static_assert(kSegments - kRestingLean == 3u * sizeof(float32));
+
+    if (rows.size() % sizeof(Row) != 0)
+    {
+        AppendSpan(blob, rows);
+        return;
+    }
+
+    blob.Append(static_cast<uint64>(rows.size()));
+    while (!rows.empty())
+    {
+        blob.AppendBytes(rows.data(), kStrength);
+        blob.AppendBytes(rows.data() + kLayer, kRestingLean - kLayer);
+        blob.AppendBytes(rows.data() + kSegments, sizeof(Row) - kSegments);
+        rows = rows.subspan(sizeof(Row));
+    }
 }
 
 } // namespace
@@ -33,7 +65,7 @@ void BuildGrassPlacementElisionBlob(const GrassPlacementElisionInputs& inputs,
     blob.Append(inputs.Plan.Lod1StartDistance);
     blob.Append(static_cast<uint8>(inputs.Plan.RangeReduced ? 1u : 0u));
 
-    AppendSpan(blob, inputs.TerrainParams);
+    AppendPlacementRows(blob, inputs.TerrainParams);
     AppendSpan(blob, inputs.TerrainMaterials);
     blob.Append(inputs.TerrainContentEpoch);
 

@@ -304,7 +304,10 @@ TEST(VertexDeformationClock, ShippedWindModifierReadsTheClockFromItsEndpointOnly
 {
     const std::string wind = StripComments(
         ReadSourceText(fs::path(EZTREE_PACKAGE_SHADERS_DIR) / "VertexModifiers" / "ez_tree_wind.glsl"));
-    ASSERT_GT(wind.size(), 200u) << "ez_tree_wind.glsl read back empty or stripped to nothing";
+    const std::string shared = StripComments(
+        ReadSourceText(fs::path(RENDERING_SOURCE_DIR) / "Shaders" / "Includes" / "tree_wind.glsl"));
+    ASSERT_NE(shared.find("TreeWindPosition("), std::string::npos);
+    EXPECT_EQ(shared.find(kGlobalClock), std::string::npos);
     ASSERT_NE(wind.find("ModifyVertex("), std::string::npos)
         << "ez_tree_wind.glsl no longer declares a vertex modifier - this contract's premise has changed";
 
@@ -313,4 +316,32 @@ TEST(VertexDeformationClock, ShippedWindModifierReadsTheClockFromItsEndpointOnly
     EXPECT_EQ(wind.find(kGlobalClock), std::string::npos)
         << "the wind modifier still reads the per-view global clock, which cannot be evaluated at a "
            "second endpoint";
+}
+
+// A leaf card has one seed in UV1.x. The mask and the material must use that seed and the
+// same local position function. A per-corner hash makes the selection edge leave the leaf.
+TEST(VertexDeformationClock, TreeMasksUseTheSameWindInputsAsTheMaterial)
+{
+    const fs::path shaders = fs::path(RENDERING_SOURCE_DIR) / "Shaders";
+    const auto modifier = StripComments(
+        ReadSourceText(fs::path(EZTREE_PACKAGE_SHADERS_DIR) / "VertexModifiers" / "ez_tree_wind.glsl"));
+    const auto mask = StripComments(ReadSourceText(shaders / "Includes" / "selection_mask_vertex.glsl"));
+    const auto leaf = StripComments(ReadSourceText(shaders / "selection_mask_alpha_uv1.vert"));
+
+    const auto shared = StripComments(ReadSourceText(shaders / "Includes" / "tree_wind.glsl"));
+    EXPECT_NE(shared.find("fract(aUV1.x + instanceIndex"), std::string::npos);
+    EXPECT_NE(shared.find("fract(aUV0)"), std::string::npos);
+    EXPECT_NE(modifier.find("Includes/tree_wind.glsl"), std::string::npos);
+    EXPECT_NE(mask.find("Includes/tree_wind.glsl"), std::string::npos);
+    EXPECT_NE(modifier.find("TreeWindPosition(position, Mat.uParams1, Mat.uParams2"), std::string::npos);
+    EXPECT_NE(modifier.find("inst.deformationTimeSeconds, float(inst.instanceIndex)"), std::string::npos);
+    EXPECT_NE(mask.find("TreeWindPosition(aPos, pc.uWindStrength, pc.uWindParams"), std::string::npos);
+    EXPECT_NE(mask.find("pc.uMaskExtra.z, pc.uMaskExtra.w"), std::string::npos);
+    EXPECT_NE(mask.find("layout(location = 5) in vec2 aUV1"), std::string::npos);
+    EXPECT_NE(leaf.find("#define HAS_UV1"), std::string::npos);
+    for (const char* vertex : {"selection_mask.vert", "selection_mask_alpha.vert", "selection_mask_alpha_uv1.vert"})
+    {
+        const auto shader = StripComments(ReadSourceText(shaders / vertex));
+        EXPECT_NE(shader.find("Includes/selection_mask_vertex.glsl"), std::string::npos) << vertex;
+    }
 }

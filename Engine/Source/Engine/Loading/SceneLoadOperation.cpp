@@ -19,6 +19,20 @@ Event<Args...>& NeverRaised()
 
 SceneLoadOperation::SceneLoadOperation(std::shared_ptr<SceneLoadState> state) : m_State(std::move(state)) {}
 
+SceneLoadOperation::State SceneLoadOperation::GetState() const
+{
+    if (!m_State)
+        return State::None;
+    switch (m_State->Current)
+    {
+        case SceneLoadState::Step::WaitingForReveal: return State::Ready;
+        case SceneLoadState::Step::Revealed: return State::Revealed;
+        case SceneLoadState::Step::Failed: return State::Failed;
+        case SceneLoadState::Step::Cancelled: return State::Cancelled;
+        default: return State::Loading;
+    }
+}
+
 float SceneLoadOperation::Progress() const
 {
     return m_State ? static_cast<float>(m_State->Progress.Progress()) : 0.0f;

@@ -1,6 +1,7 @@
 #include "ECSModules/Rendering/Systems/HLODSelectSystem.h"
 
 #include "Assets/HlodSelect.h"
+#include "Components/OneOfMany.h"
 #include "Components/Rendering/HLODVolume.h"
 #include "Components/Rendering/MeshGPUData.h"
 #include "Components/Rendering/MeshRenderer.h"
@@ -149,19 +150,12 @@ void HLODSelectSystem::Update(ECS::World& world, float32 /*deltaTime*/) {
     }
     view.LodBiasGlobal = m_RenderServices->GetViewLodPolicy().GetGlobalBias();
 
-    // Switch thresholds from the first enabled HLODVolume (v1: one applies
-    // globally); default when none is present.
+    // Switch thresholds from the HLODVolume that the bake reads too (ResolveHlodVolumeConfig); default when none is
+    // present.
     Hlod::SwitchConfig switchConfig;
-    {
-        bool found = false;
-        world.Query<ECS::Read<Components::HLODVolume>>().Each(
-            [&](const Components::HLODVolume& volume) {
-                if (found)
-                    return;
-                found = true;
-                switchConfig = Hlod::MakeSwitchConfig(volume.SwitchCoverage, volume.SwitchHysteresis);
-            });
-    }
+    if (const auto* volume = world.GetComponent<Components::HLODVolume>(
+            Components::FindOneOfMany<Components::HLODVolume>(world).Entity()))
+        switchConfig = Hlod::MakeSwitchConfig(volume->SwitchCoverage, volume->SwitchHysteresis);
 
     // Gate the (bounded) per-member staleness scan behind an actual edit so idle
     // frames pay only the coverage math.

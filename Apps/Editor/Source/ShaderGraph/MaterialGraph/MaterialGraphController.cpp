@@ -3,6 +3,7 @@
 #include "Graph/GraphCanvas.h"
 #include "Assets/MaterialAsset.h"
 #include "Core/Engine.h"
+#include "Editor/Materials/MaterialFile.h"
 #include "Engine/Rendering/MaterialCompiler.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ShaderCompileErrorLog.h"
@@ -681,7 +682,8 @@ void MaterialGraphController::SyncPublicVariablesToMaterials(const Graph::Model&
     if (syncDisk)
     {
         const std::vector<GUID> updated =
-            rs->Materials().Compiler().SyncMaterialDocumentsFromShaderGraph(path, &properties);
+            rs->Materials().Compiler().SyncMaterialDocumentsFromShaderGraph(
+                path, &Editor::MaterialRows::WriteMaterialEdit, &properties);
         for (const GUID& materialGuid : updated)
         {
             if (auto asset = EngineCore::GetInstance().GetAssetManager().GetAsset(materialGuid))

@@ -1,8 +1,8 @@
 #if defined(_WIN32)
 
 #include "Platform/WebView.h"
+#include "Platform/WideText.h"
 #include "Platform/Window.h"
-#include "Utf8ToWide_Win32.h"
 #include "WebViewEnvironment_Win32.h"
 #include "WebViewState.h"
 

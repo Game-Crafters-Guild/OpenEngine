@@ -1,11 +1,50 @@
 #pragma once
 
+#include "Types/StringUtils.h"
+
+#include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace GameEngine::Platform
 {
+
+// The kind of OS face a CSS generic family asks for.
+enum class GenericFontKind : uint8_t
+{
+    SansSerif,
+    Serif,
+    Monospace
+};
+
+// The kind of `family` when it is one of the CSS generic families the engine knows (spaces trimmed, case
+// ignored); empty otherwise. TryResolveSystemFontFile maps each to the platform's face of its kind, so a
+// family list that names one never needs a project font.
+inline std::optional<GenericFontKind> FindGenericFontKind(std::string_view family)
+{
+    struct GenericFontFamily
+    {
+        std::string_view Name; // lower case
+        GenericFontKind Kind;
+    };
+    static constexpr GenericFontFamily kGenericFontFamilies[] = {
+        {"sans-serif", GenericFontKind::SansSerif},
+        {"sansserif", GenericFontKind::SansSerif},
+        {"system-ui", GenericFontKind::SansSerif},
+        {"serif", GenericFontKind::Serif},
+        {"monospace", GenericFontKind::Monospace},
+        {"ui-monospace", GenericFontKind::Monospace},
+    };
+    const std::string_view key = TrimWhitespaceView(family);
+    for (const GenericFontFamily& generic : kGenericFontFamilies)
+    {
+        if (EqualsIgnoreCase(key, generic.Name))
+            return generic.Kind;
+    }
+    return std::nullopt;
+}
 
 // Requested system font style (subset).
 enum class SystemFontStyle : uint8_t

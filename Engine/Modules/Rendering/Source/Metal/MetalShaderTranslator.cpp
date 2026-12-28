@@ -18,6 +18,7 @@
 #include <format>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 #include <unordered_set>
 
 namespace GameEngine::Rendering
@@ -31,7 +32,7 @@ namespace
 // editor); macOS's automatic shader cache only covers the Metal compiler
 // stages after it. Keyed by a content hash of every translation input.
 // GE_METAL_NO_MSL_CACHE=1 disables it when bisecting translator changes.
-constexpr uint32_t kMslCacheVersion = 2; // bump when a translator change alters the MSL or the error it gives
+constexpr uint32_t kMslCacheVersion = 3; // bump when a translator change alters the MSL or the error it gives
 
 uint64_t Fnv1a(const void* data, size_t size, uint64_t hash)
 {
@@ -451,6 +452,59 @@ std::string LeaveOutUnnamedResources(spirv_cross::CompilerMSL& compiler,
     return {};
 }
 
+// Mark helpers whose prototype takes `raytracing::intersection_query` as `noinline`.
+// Leaving them `always_inline` (or unmarked) lets Apple Silicon AGX spill loop-carried
+// registers across ray-query traversal, intermittently zeroing SIMDgroup channels.
+void MarkRayQueryHelpersNoInline(std::string& msl)
+{
+    constexpr std::string_view kRayQueryType = "raytracing::intersection_query";
+    if (msl.find(kRayQueryType) == std::string::npos)
+    {
+        return;
+    }
+    constexpr std::string_view kAlwaysInline = "static inline __attribute__((always_inline))";
+    constexpr std::string_view kNoInline = "static __attribute__((noinline))";
+
+    std::string rewritten;
+    rewritten.reserve(msl.size());
+    size_t cursor = 0;
+    bool changed = false;
+    while (cursor < msl.size())
+    {
+        const size_t pos = msl.find(kAlwaysInline, cursor);
+        if (pos == std::string::npos)
+        {
+            rewritten.append(msl, cursor, std::string::npos);
+            break;
+        }
+        const bool atLineStart = (pos == 0 || msl[pos - 1] == '\n');
+        const size_t afterAttr = pos + kAlwaysInline.size();
+        const size_t declEnd = msl.find_first_of("{;", afterAttr);
+        if (declEnd == std::string::npos)
+        {
+            rewritten.append(msl, cursor, std::string::npos);
+            break;
+        }
+        const std::string_view prototype(msl.data() + afterAttr, declEnd - afterAttr);
+        if (atLineStart && prototype.find(kRayQueryType) != std::string_view::npos)
+        {
+            rewritten.append(msl, cursor, pos - cursor);
+            rewritten.append(kNoInline);
+            cursor = afterAttr;
+            changed = true;
+        }
+        else
+        {
+            rewritten.append(msl, cursor, afterAttr - cursor);
+            cursor = afterAttr;
+        }
+    }
+    if (changed)
+    {
+        msl = std::move(rewritten);
+    }
+}
+
 } // namespace
 
 MetalShaderTranslation TranslateSpirvToMsl(const std::vector<uint8_t>& spirv,
@@ -530,6 +584,7 @@ MetalShaderTranslation TranslateSpirvToMsl(const std::vector<uint8_t>& spirv,
         }
 
         result.Msl = compiler.compile();
+        MarkRayQueryHelpersNoInline(result.Msl);
         result.EntryPoint = "main0";
 
         if (stage == MetalShaderStage::Compute || stage == MetalShaderStage::Mesh ||

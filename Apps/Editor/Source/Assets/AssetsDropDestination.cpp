@@ -60,4 +60,9 @@ UI::Interaction::DropFeedback CanPlaceAssetPathsIn(const AssetPathsDragPayload& 
     return {true, {}};
 }
 
+FileSystem::Links LinksInDrop(bool copy)
+{
+    return copy ? FileSystem::Links::Follow : FileSystem::Links::Keep;
+}
+
 } // namespace GameEngine::Editor

@@ -1,4 +1,9 @@
 #include <gtest/gtest.h>
+#include "CrowdBypassSearch.h"
+#include "GroundDetail/NavGroundTriangles.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/ScratchScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "Pathfinding/DetourNavMap.h"
 #include "Pathfinding/ObstacleAvoidance.h"
 #include "Pathfinding/PathBuffer.h"
@@ -183,6 +188,70 @@ bool BuildAllTiles(DetourNavMap& navMap, const NavMeshSettings& settings, const 
 
 } // anonymous namespace
 } // namespace DetourTestHelpers
+
+TEST(NavGroundTrianglesTests, RebuildingAndQueryingAWarmGridAllocatesNothing)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+
+    const auto plane = DetourTestHelpers::BuildPlane();
+    const auto buildAndQuery = [&plane]()
+    {
+        Memory::ScratchScope scratch;
+        const NavGroundTriangles grid(scratch, plane.Vertices, plane.Indices, {-10.0f, 0.0f, -10.0f}, 1.0f, 20, 20);
+        NavGroundTriangles::Ground ground;
+        return grid.FindHighest(0.0f, 0.0f, -1.0f, 1.0f, ground);
+    };
+
+    ASSERT_TRUE(buildAndQuery());
+    Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+    const bool found = buildAndQuery();
+    EXPECT_EQ(scope.Count(), 0u);
+    EXPECT_TRUE(found);
+}
+
+TEST(NavGroundTrianglesTests, AnEmptyGridHasNoSurfaceInEitherQuery)
+{
+    Memory::ScratchScope scratch;
+    const NavGroundTriangles grid(scratch, {}, {}, {}, 1.0f, 2, 2);
+    NavGroundTriangles::Ground ground;
+    EXPECT_FALSE(grid.FindHighest(0.25f, 0.25f, -1.0f, 1.0f, ground));
+    float32 height = 0.0f;
+    EXPECT_FALSE(grid.FindNearest({0.25f, 0.0f, 0.25f}, 1.0f, height));
+}
+
+TEST(NavGroundTrianglesTests, TheLastTriangleSurvivesEitherSideOfTheIndexWidthBoundary)
+{
+    const std::vector<float32> vertices{0.0f, 2.0f, 0.0f, 2.0f, 2.0f, 0.0f, 0.0f, 2.0f, 2.0f};
+    for (const uint32 last : {65535u, 65536u})
+    {
+        std::vector<uint32> indices(3 * last, 0u);
+        indices.insert(indices.end(), {0u, 1u, 2u});
+        Memory::ScratchScope scratch;
+        const NavGroundTriangles grid(scratch, vertices, indices, {}, 1.0f, 4, 4);
+        NavGroundTriangles::Ground ground;
+        ASSERT_TRUE(grid.FindHighest(1.25f, 0.25f, 1.0f, 3.0f, ground));
+        EXPECT_EQ(ground.Height, 2.0f);
+        EXPECT_FALSE(grid.FindHighest(3.25f, 3.25f, 1.0f, 3.0f, ground));
+    }
+}
+
+TEST(NavGroundTrianglesTests, EqualHeightsKeepTheFirstSlopeAndEqualDistancesKeepTheLastSurface)
+{
+    const std::vector<uint32> indices{0, 1, 2, 3, 4, 5};
+    const std::vector<float32> slopes{0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, -1, 1};
+    Memory::ScratchScope scratch;
+    const NavGroundTriangles crossing(scratch, slopes, indices, {}, 1.0f, 1, 1);
+    NavGroundTriangles::Ground ground;
+    ASSERT_TRUE(crossing.FindHighest(0.25f, 0.25f, -1.0f, 1.0f, ground));
+    EXPECT_EQ(ground.RiseX, 0.0f);
+
+    const std::vector<float32> layers{0, -1, 0, 1, -1, 0, 0, -1, 1, 0, 1, 0, 1, 1, 0, 0, 1, 1};
+    const NavGroundTriangles parallel(scratch, layers, indices, {}, 1.0f, 1, 1);
+    float32 height = 0.0f;
+    ASSERT_TRUE(parallel.FindNearest({0.25f, 0.0f, 0.25f}, 1.0f, height));
+    EXPECT_EQ(height, 1.0f);
+}
 
 // ---------------------------------------------------------------------------
 // Fixture: builds a navmesh once for tests that need it
@@ -614,6 +683,46 @@ TEST_F(DetourNavMapBuiltTest, PathCrossesTileBordersComplete)
     EXPECT_EQ(m_NavMap.FindPath(request, m_PathBuffer, outPath), PathStatus::Complete);
 }
 
+// The searches of one crowd step share its nodes: a search that gets fewer than its route has polygons ends out of
+// nodes, with no route and no node over its limit.
+TEST_F(DetourNavMapBuiltTest, ABypassSearchEndsOutOfNodesAtItsLimit)
+{
+    constexpr int32 kMaxNodes = 64;
+    const auto& mesh = *static_cast<const dtNavMesh*>(m_NavMap.GetDetourNavMesh());
+    const dtQueryFilter filter;
+    dtNavMeshQuery query;
+    ASSERT_TRUE(dtStatusSucceed(query.init(&mesh, kMaxNodes)));
+    const Mathematics::Vector3 extent{1.0f, 2.0f, 1.0f};
+    const Mathematics::Vector3 from = m_NavMap.GetChart().ToChart(Mathematics::WorldPosition{-8.0, 0.0, -8.0});
+    const Mathematics::Vector3 to = m_NavMap.GetChart().ToChart(Mathematics::WorldPosition{8.0, 0.0, 8.0});
+    dtPolyRef startPolygon = 0;
+    dtPolyRef endPolygon = 0;
+    Mathematics::Vector3 start;
+    Mathematics::Vector3 end;
+    ASSERT_TRUE(dtStatusSucceed(query.findNearestPoly(from.v, extent.v, &filter, &startPolygon, start.v)));
+    ASSERT_TRUE(dtStatusSucceed(query.findNearestPoly(to.v, extent.v, &filter, &endPolygon, end.v)));
+
+    CrowdBypassSearch search;
+    search.Initialize(kMaxNodes);
+    const HeldBody noBody;
+    std::array<dtPolyRef, kMaxNodes> route{};
+    int32 polygonCount = 0;
+    const BypassRouteSearch whole =
+        search.FindRoute(mesh, filter, startPolygon, start, endPolygon, end, noBody, kMaxNodes, route, polygonCount);
+    ASSERT_EQ(whole.Status, BypassRouteStatus::Found);
+    ASSERT_GE(polygonCount, 3) << "the route crosses the tiles of the plane";
+
+    for (int32 limit = 0; limit < polygonCount; ++limit)
+    {
+        int32 cutCount = 0;
+        const BypassRouteSearch cut =
+            search.FindRoute(mesh, filter, startPolygon, start, endPolygon, end, noBody, limit, route, cutCount);
+        EXPECT_EQ(cut.Status, BypassRouteStatus::OutOfNodes) << "limit " << limit;
+        EXPECT_EQ(cut.Nodes, limit);
+        EXPECT_EQ(cutCount, 0);
+    }
+}
+
 TEST_F(DetourNavMapBuiltTest, RemovedTileLeavesItsNeighboursPathable)
 {
     ASSERT_TRUE(m_NavMap.RemoveTile({0, 1, 1}));
@@ -940,10 +1049,10 @@ TEST_F(DetourNavMapBuiltTest, CrowdManagerCountsHeldOffTimeAtAvoidanceStandOff)
     ASSERT_NE(held, kInvalidCrowdAgent);
     crowd.SetAgentTarget(held, {4.0f, 0.0f, 0.0f});
 
-    // A stationary agent (MaxSpeed 0) standing beside the arrived one is not held off by avoidance.
+    // A stationary agent (MaxSpeed 0) beside the arrived one, off the second agent's line, is not held off by avoidance.
     CrowdAgentParams frozenParams = arrivedParams;
     frozenParams.MaxSpeed = 0.0f;
-    const CrowdAgentHandle frozen = crowd.AddAgent({2.9f, 0.0f, 0.0f}, frozenParams);
+    const CrowdAgentHandle frozen = crowd.AddAgent({4.0f, 0.0f, 2.0f}, frozenParams);
     ASSERT_NE(frozen, kInvalidCrowdAgent);
     crowd.SetAgentTarget(frozen, {4.0f, 0.0f, 0.0f});
 
@@ -961,6 +1070,88 @@ TEST_F(DetourNavMapBuiltTest, CrowdManagerCountsHeldOffTimeAtAvoidanceStandOff)
         << "second agent stood "
         << (crowd.GetAgentPosition(arrived) - crowd.GetAgentPosition(held)).Length()
         << " m from the arrived agent without accruing held-off time";
+
+    crowd.Shutdown();
+}
+
+// A separation push of weight 10 holds the agent about 4.8 m from an arrived agent whose body covers the agent's goal:
+// farther than the slow-down radius past touch, so that body does not hold it off its goal.
+TEST_F(DetourNavMapBuiltTest, CrowdManagerCountsNoHeldOffTimeFarFromABodyOnTheGoal)
+{
+    CrowdManager crowd;
+    ASSERT_TRUE(crowd.Initialize(m_NavMap, 16));
+
+    CrowdAgentParams params;
+    params.Radius = 0.5f;
+    params.Height = 2.0f;
+    params.MaxSpeed = 3.5f;
+    params.MaxAcceleration = 8.0f;
+    const CrowdAgentHandle arrived = crowd.AddAgent({4.0f, 0.0f, 0.0f}, params);
+    ASSERT_NE(arrived, kInvalidCrowdAgent);
+    crowd.SetAgentTarget(arrived, {4.0f, 0.0f, 0.0f});
+    crowd.Update(1.0f / 60.0f);
+    crowd.MarkAgentArrived(arrived);
+
+    CrowdAgentParams heldParams = params;
+    heldParams.SeparationWeight = 10.0f;
+    const CrowdAgentHandle held = crowd.AddAgent({-4.0f, 0.0f, 0.0f}, heldParams);
+    ASSERT_NE(held, kInvalidCrowdAgent);
+    crowd.SetAgentTarget(held, {4.0f, 0.0f, 0.3f});
+
+    float32 peakHeldOffSeconds = 0.0f;
+    float32 peakStalledSeconds = 0.0f;
+    for (int32 step = 0; step < 600; ++step)
+    {
+        crowd.Update(1.0f / 60.0f);
+        peakHeldOffSeconds = std::max(peakHeldOffSeconds, crowd.GetAgentHeldOffSeconds(held));
+        peakStalledSeconds = std::max(peakStalledSeconds, crowd.GetAgentStalledSeconds(held));
+    }
+
+    const float32 standOff = (crowd.GetAgentPosition(arrived) - crowd.GetAgentPosition(held)).Length();
+    EXPECT_GT(standOff, 2.25f) << "the separation push did not hold the agent off";
+    EXPECT_GE(peakStalledSeconds, 0.25f) << "the agent did not stand " << standOff << " m from the arrived agent";
+    EXPECT_EQ(peakHeldOffSeconds, 0.0f) << "the agent stood " << standOff << " m from the arrived agent";
+
+    crowd.Shutdown();
+}
+
+// An agent that cannot move (MaxSpeed 0) counts stalled time for each step, and an arrival ends it. A walker on open
+// ground counts stalled time only while it speeds up, and steers by corners whose last is its target.
+TEST_F(DetourNavMapBuiltTest, CrowdManagerCountsStalledTimeAndGivesTheCornersAnAgentSteersBy)
+{
+    CrowdManager crowd;
+    ASSERT_TRUE(crowd.Initialize(m_NavMap, 16));
+    CrowdAgentParams params;
+    params.Radius = 0.5f;
+    const CrowdAgentHandle walker = crowd.AddAgent({-2.0f, 0.0f, 0.0f}, params);
+    CrowdAgentParams frozenParams = params;
+    frozenParams.MaxSpeed = 0.0f;
+    const CrowdAgentHandle frozen = crowd.AddAgent({0.0f, 0.0f, 4.0f}, frozenParams);
+    ASSERT_NE(walker, kInvalidCrowdAgent);
+    ASSERT_NE(frozen, kInvalidCrowdAgent);
+    const Mathematics::WorldPosition target{4.0, 0.0, 0.0};
+    crowd.SetAgentTarget(walker, target);
+    crowd.SetAgentTarget(frozen, {4.0, 0.0, 4.0});
+
+    constexpr int32 kSteps = 60;
+    float32 peakWalkerStalledSeconds = 0.0f;
+    std::array<Mathematics::WorldPosition, 4> corners;
+    uint32 cornerCount = 0;
+    for (int32 step = 0; step < kSteps; ++step)
+    {
+        crowd.Update(1.0f / 60.0f);
+        peakWalkerStalledSeconds = std::max(peakWalkerStalledSeconds, crowd.GetAgentStalledSeconds(walker));
+        if (step == 0)
+            cornerCount = crowd.GetAgentCorners(walker, corners);
+    }
+
+    EXPECT_NEAR(crowd.GetAgentStalledSeconds(frozen), static_cast<float32>(kSteps) / 60.0f, 1.0e-3f);
+    EXPECT_LT(peakWalkerStalledSeconds, 0.25f);
+    ASSERT_GE(cornerCount, 1u);
+    EXPECT_LT((corners[cornerCount - 1] - target).Length(), 0.05f) << "the last corner is not the walker's target";
+    crowd.MarkAgentArrived(frozen);
+    EXPECT_EQ(crowd.GetAgentStalledSeconds(frozen), 0.0f);
+    EXPECT_EQ(crowd.GetAgentCorners(kInvalidCrowdAgent, corners), 0u);
 
     crowd.Shutdown();
 }
@@ -1138,4 +1329,66 @@ TEST(DetourNavMapTests, CopyTilesGivesEachTileInChartRowAndColumnOrder)
         EXPECT_EQ(tiles[index].ContentHash,
                   static_cast<uint64>(expected[index].Chart * 100 + expected[index].Z * 10 + expected[index].X));
     }
+}
+
+// Carves whose heights exceed the heightfield's span range are clamped before Recast's int cast;
+// carves entirely outside the span range or with non-finite bounds leave the ground uncut.
+TEST(DetourNavMapTests, BuildTileClampsOutOfRangeCarveHeights)
+{
+    const NavMeshSettings settings = DetourTestHelpers::MakeDetourSettings();
+    const NavMeshChart chart = DetourTestHelpers::MakePlaneChart(settings);
+    const DetourTestHelpers::PlaneGeometry plane = DetourTestHelpers::InChart(DetourTestHelpers::BuildPlane(), chart);
+    DetourNavMap navMap;
+    ASSERT_TRUE(navMap.Initialize(settings, chart));
+
+    const auto makeSquare = [&](float32 worldX, float32 worldZ, float32 halfSize) {
+        std::array<float32, 12> corners{};
+        const std::array<std::pair<float32, float32>, 4> offsets{{
+            {-halfSize, -halfSize}, {halfSize, -halfSize}, {halfSize, halfSize}, {-halfSize, halfSize},
+        }};
+        for (std::size_t i = 0; i < offsets.size(); ++i)
+        {
+            const Mathematics::Vector3 p =
+                chart.ToChart({worldX + offsets[i].first, 0.0, worldZ + offsets[i].second});
+            corners[i * 3 + 0] = p.x;
+            corners[i * 3 + 1] = p.y;
+            corners[i * 3 + 2] = p.z;
+        }
+        return corners;
+    };
+
+    const auto highMaxSquare = makeSquare(-4.0f, -4.0f, 1.5f);
+    const auto bothExtremeSquare = makeSquare(4.0f, -4.0f, 1.5f);
+    const auto belowGroundSquare = makeSquare(-4.0f, 4.0f, 1.5f);
+    const auto aboveSpanSquare = makeSquare(4.0f, 4.0f, 1.5f);
+    const auto nonFiniteSquare = makeSquare(0.0f, 0.0f, 1.5f);
+
+    const std::array<DetourNavMap::CarvePrism, 5> carves{{
+        {highMaxSquare.data(), 4u, 0.5f, 1.0e9f},
+        {bothExtremeSquare.data(), 4u, -1.0e9f, 1.0e9f},
+        {belowGroundSquare.data(), 4u, -1.0e9f, -10.0f},
+        {aboveSpanSquare.data(), 4u, 1.0e8f, 1.0e9f},
+        {nonFiniteSquare.data(), 4u, std::numeric_limits<float32>::quiet_NaN(), 10.0f},
+    }};
+
+    DetourNavMap::InputGeometry input = DetourTestHelpers::MakePlaneInput(plane);
+    input.Carves = carves.data();
+    input.CarveCount = static_cast<uint32>(carves.size());
+
+    for (int32 tz = 0; tz < 2; ++tz)
+    {
+        for (int32 tx = 0; tx < 2; ++tx)
+        {
+            NavMeshTileData tile;
+            std::string error;
+            ASSERT_TRUE(DetourNavMap::BuildTile(settings, {chart.Id, tx, tz}, input, tile, error)) << error;
+            ASSERT_TRUE(navMap.AddTile(tile));
+        }
+    }
+
+    EXPECT_FALSE(navMap.IsPointNavigable({-4.0, 0.0, -4.0}, 0.5f));
+    EXPECT_FALSE(navMap.IsPointNavigable({4.0, 0.0, -4.0}, 0.5f));
+    EXPECT_TRUE(navMap.IsPointNavigable({-4.0, 0.0, 4.0}, 0.5f));
+    EXPECT_TRUE(navMap.IsPointNavigable({4.0, 0.0, 4.0}, 0.5f));
+    EXPECT_TRUE(navMap.IsPointNavigable({0.0, 0.0, 0.0}, 0.5f));
 }

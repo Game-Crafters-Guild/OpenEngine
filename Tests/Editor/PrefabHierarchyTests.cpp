@@ -12,10 +12,14 @@
 #include "RecordingContextMenu.h"
 #include "Picking/PickRootResolver.h"
 #include "EditorChangeNotifications.h"
+#include "EditorContext.h"
+#include "EngineLogCapture.h"
+#include "MissingAssetTracker.h"
 #include "Prefabs/PrefabHierarchyRows.h"
 #include "Prefabs/PrefabService.h"
 
 #include "AssetCore/GUID.h"
+#include "AssetDatabase/IAssetStore.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Components/AssetRef.h"
@@ -23,12 +27,16 @@
 #include "Components/Name.h"
 #include "Components/PrefabInstance.h"
 #include "Components/Rendering/MeshRenderer.h"
+#include "Components/SceneLostPrefab.h"
 #include "Components/Transform.h"
+#include "Core/DeferredActionQueue.h"
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
 #include "Memory/AllocationCountScope.h"
+#include "Scene/SceneIO.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include "UI/Parsers/CSSParser.h"
 #include "UI/UIElement.h"
@@ -41,6 +49,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <memory>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -209,6 +218,29 @@ class PrefabHierarchyTests : public ::testing::Test
         std::ofstream(path, std::ios::binary) << text;
         EXPECT_TRUE(GameEngine::EngineCore::GetInstance().GetAssetManager().GetRegistry().RegisterAssetByPath(path).IsOk());
         return path;
+    }
+
+    // Tells the asset manager's listeners that `file` came or went, as the file watcher's report does. The asset table
+    // keeps the row of a file that went, as the table of a project with a history does.
+    static void ReportFile(const std::filesystem::path& file, bool isThere)
+    {
+        GameEngine::AssetManager& assets = GameEngine::EngineCore::GetInstance().GetAssetManager();
+        GameEngine::AssetRegistry& registry = assets.GetRegistry();
+        if (isThere)
+            EXPECT_TRUE(registry.RegisterAssetByPath(file).IsOk());
+        const GUID guid = registry.GetAssetGUID(file);
+        EXPECT_FALSE(guid.IsNull());
+        if (!isThere)
+        {
+            EXPECT_TRUE(registry.TryUnregisterAssetByPath(file));
+            GameEngine::AssetDatabase::AssetRecord row;
+            row.guid = guid;
+            row.path = GameEngine::PathToUtf8(file.lexically_relative(registry.GetAssetRoot()));
+            row.type = GameEngine::AssetType::Prefab;
+            row.missing = true;
+            EXPECT_TRUE(registry.ProjectSourcePinned()->Store->UpsertAsset(row));
+        }
+        assets.FilesChanged.Invoke(std::span(&guid, 1));
     }
 
     EntityHandle PlacePrefabAtOrigin(World& world, const std::filesystem::path& file)
@@ -459,23 +491,26 @@ TEST(PrefabHierarchyGlyphTint, UnderTwentyPixelsAMemberRowShowsNoBadge)
     EXPECT_TRUE(ShowsMemberBadge(*member.Title)) << "the badge shows from 20 px up";
 }
 
+// The Hierarchy menu of `entity`, with the entries of the prefabs alone.
+void BuildPrefabMenu(GameEngine::ECS::World& world, EntityHandle entity, EditorTesting::RecordingContextMenu& menu)
+{
+    GameEngine::ContextMenuBuilder builder;
+    for (GameEngine::Editor::IEditorPlugin* plugin : GameEngine::Editor::EditorPluginRegistry::Get().GetPlugins())
+    {
+        if (std::string_view(plugin->GetDescriptor().Id) == "prefabs")
+            plugin->BuildHierarchyContextMenu(builder, {&world, entity, true, nullptr});
+    }
+    builder.Build(&menu);
+}
+
 } // namespace
 
 // The menu on an instance offers Create Prefab, disabled there with the reason, and no entry without a command.
 TEST_F(PrefabHierarchyTests, TheMenuOnAnInstanceListsCreatePrefabAndNoUnimplementedEntry)
 {
     const EntityHandle root = CreateInstanceRoot(GUID::Generate(), {});
-    GameEngine::Editor::IEditorPlugin* prefabs = nullptr;
-    for (GameEngine::Editor::IEditorPlugin* plugin : GameEngine::Editor::EditorPluginRegistry::Get().GetPlugins())
-    {
-        if (std::string_view(plugin->GetDescriptor().Id) == "prefabs")
-            prefabs = plugin;
-    }
-    ASSERT_NE(prefabs, nullptr);
-    GameEngine::ContextMenuBuilder builder;
-    prefabs->BuildHierarchyContextMenu(builder, {&m_World, root, true, nullptr});
     EditorTesting::RecordingContextMenu menu;
-    builder.Build(&menu);
+    BuildPrefabMenu(m_World, root, menu);
 
     std::vector<std::string> titles;
     for (const auto& row : menu.Rows)
@@ -495,10 +530,8 @@ TEST_F(PrefabHierarchyTests, TheMenuOnAnInstanceListsCreatePrefabAndNoUnimplemen
               GameEngine::Editor::CatalogShortcutLabel("Hierarchy", "Create Prefab"));
 
     const EntityHandle member = CreateModelEntity(GUID::Generate(), root);
-    GameEngine::ContextMenuBuilder memberBuilder;
-    prefabs->BuildHierarchyContextMenu(memberBuilder, {&m_World, member, true, nullptr});
     EditorTesting::RecordingContextMenu memberMenu;
-    memberBuilder.Build(&memberMenu);
+    BuildPrefabMenu(m_World, member, memberMenu);
     EXPECT_FALSE(memberMenu.IsEnabled("Unpack")) << "a member is no instance root";
 }
 
@@ -522,6 +555,137 @@ TEST_F(PrefabHierarchyTests, DecoratingPrefabRowsCostDoesNotGrowWithUnrelatedPar
         MeasureDecorateAllocations(crateFile, kInstanceCount, kUnrelatedParentPairs);
     EXPECT_EQ(allocationsWithBystanders, allocationsAlone)
         << "unrelated parented entities added allocations to DecoratePrefabRow";
+}
+
+// A prefab file that goes, and one that comes back as it was, changes no instance. The panels hear of both, also for a
+// prefab that was renamed in this session. The row of a missing prefab names its last path, also when another one was
+// missing before.
+TEST_F(PrefabHierarchyTests, ARowFollowsItsPrefabFileThatGoesAndComesBack)
+{
+    constexpr std::string_view kText = "[prefab version=1]\n[entity id=\"root\"]\n";
+    GameEngine::EngineCore& engine = GameEngine::EngineCore::GetInstance();
+    World* world = engine.EnsurePrimaryWorld();
+    ASSERT_NE(world, nullptr);
+    const std::filesystem::path crate = WriteAsset("Props/Crate.prefab", kText);
+    const std::filesystem::path spokes = WriteAsset("Props/Spokes.prefab", kText);
+    const GUID crateGuid = engine.GetAssetManager().ResolveAssetGuid(crate);
+    const GUID wheelGuid = engine.GetAssetManager().ResolveAssetGuid(spokes);
+    const EntityHandle crateRoot = PlacePrefabAtOrigin(*world, crate);
+    const EntityHandle wheelRoot = PlacePrefabAtOrigin(*world, spokes);
+    ASSERT_TRUE(crateRoot.IsValid() && wheelRoot.IsValid());
+    const std::filesystem::path wheel = spokes.parent_path() / "Wheel.prefab";
+    std::filesystem::rename(spokes, wheel);
+    ASSERT_TRUE(engine.GetAssetManager().GetRegistry().TryRenameAssetPath(spokes, wheel));
+    GameEngine::UIElement crateRow;
+    GameEngine::UIElement crateTitle;
+    GameEngine::UIElement wheelRow;
+    GameEngine::UIElement wheelTitle;
+    int refreshes = 0;
+    // The Hierarchy panel decorates each of its rows again when it hears of a structure change.
+    const auto token = HierarchyNotifications().SubscribeWorldStructureChanged(
+        [&](const GameEngine::Editor::EditorChangeNotifications::WorldStructureChangedEvent& change)
+        {
+            if (change.world != world)
+                return;
+            ++refreshes;
+            GameEngine::Editor::HierarchyRowParts crateParts{crateRow, &crateTitle};
+            GameEngine::Editor::HierarchyRowParts wheelParts{wheelRow, &wheelTitle};
+            GameEngine::Editor::ApplyHierarchyRowDecorations(*world, crateRoot, crateParts);
+            GameEngine::Editor::ApplyHierarchyRowDecorations(*world, wheelRoot, wheelParts);
+        });
+
+    ReportFile(crate, /*isThere=*/false);
+    EXPECT_TRUE(crateRow.HasClass("hierarchy-prefab-missing"));
+    EXPECT_TRUE(wheelRow.HasClass("hierarchy-prefab-root"));
+    ReportFile(wheel, /*isThere=*/false);
+    EXPECT_TRUE(wheelRow.HasClass("hierarchy-prefab-missing"));
+    const std::string wheelText = "/Wheel.prefab (" + wheelGuid.ToString() + ")";
+    EXPECT_NE(wheelTitle.GetTooltip().find(wheelText), std::string::npos)
+        << wheelTitle.GetTooltip();
+    ReportFile(wheel, /*isThere=*/true);
+    EXPECT_FALSE(wheelRow.HasClass("hierarchy-prefab-missing"));
+    EXPECT_TRUE(wheelRow.HasClass("hierarchy-prefab-root"));
+    EXPECT_EQ(wheelTitle.GetTooltip(), "");
+    const int before = refreshes;
+    ReportFile(WriteAsset("Props/Unused.prefab", kText), /*isThere=*/true);
+    EXPECT_EQ(refreshes, before) << "no instance uses that prefab";
+
+    HierarchyNotifications().Unsubscribe(token);
+    world->Clear();
+    EXPECT_TRUE(engine.GetAssetManager().GetRegistry().ProjectSourcePinned()->Store->RemoveAsset(crateGuid));
+}
+
+// The row of an instance whose prefab did not load says why, and so does Create Prefab, which is off there. An object
+// under it is no part of a prefab.
+TEST_F(PrefabHierarchyTests, TheRowOfAnInstanceWithoutItsPrefabSaysWhy)
+{
+    GameEngine::Components::SceneLostPrefab lost;
+    lost.SourcePath = GameEngine::Memory::ProcessLifetimeText("Props/Crate.prefab");
+    lost.Reason = GameEngine::Memory::ProcessLifetimeText("Main.scene:3: Prefab file not found at Props/Crate.prefab.");
+    const EntityHandle root = m_World.CreateEntity();
+    m_World.AddComponentImmediate(root, lost);
+    const EntityHandle child = m_World.CreateEntity();
+    m_World.AddComponentImmediate(child, Parent{root});
+
+    GameEngine::UIElement row;
+    GameEngine::UIElement title;
+    GameEngine::Editor::HierarchyRowParts parts{row, &title};
+    GameEngine::Editor::ApplyHierarchyRowDecorations(m_World, root, parts);
+    EXPECT_TRUE(row.HasClass("hierarchy-prefab-missing"));
+    EXPECT_EQ(title.GetTooltip(), GameEngine::Scene::DescribeLostPrefab(m_World, root));
+    EXPECT_NE(title.GetTooltip().find("Prefab file not found at Props/Crate.prefab."), std::string::npos);
+    EditorTesting::RecordingContextMenu menu;
+    BuildPrefabMenu(m_World, root, menu);
+    EXPECT_FALSE(menu.IsEnabled("Create Prefab\xe2\x80\xa6"));
+    EXPECT_EQ(menu.TooltipOf("Create Prefab\xe2\x80\xa6"), title.GetTooltip());
+    GameEngine::Editor::ApplyHierarchyRowDecorations(m_World, child, parts);
+    EXPECT_FALSE(row.HasClass("hierarchy-prefab-missing"));
+    EXPECT_FALSE(row.HasClass("hierarchy-prefab-member"));
+    EXPECT_EQ(title.GetTooltip(), "");
+}
+
+// One batch of changed files has a prefab of the scene and a material. The refresh of the prefab's rows does not scan
+// the scene, so the log names the two assets that are gone.
+TEST_F(PrefabHierarchyTests, AnAssetThatGoesWithAPrefabFileIsNamedInTheLog)
+{
+    GameEngine::EngineCore& engine = GameEngine::EngineCore::GetInstance();
+    GameEngine::AssetManager& assets = engine.GetAssetManager();
+    World* world = engine.EnsurePrimaryWorld();
+    ASSERT_NE(world, nullptr);
+    const std::filesystem::path crate = WriteAsset("Props/Crate.prefab", "[prefab version=1]\n[entity id=\"root\"]\n");
+    const std::filesystem::path bronze = WriteAsset("Materials/Bronze.material", "{}");
+    ASSERT_TRUE(PlacePrefabAtOrigin(*world, crate).IsValid());
+    ASSERT_TRUE(assets.GetRegistry().RegisterAssetByPath(bronze).IsOk());
+    const GUID gone[] = {assets.ResolveAssetGuid(crate), assets.GetRegistry().GetAssetGUID(bronze)};
+    GameEngine::Components::MeshRenderer renderer;
+    renderer.materialAssetGuid = GameEngine::Components::MaterialRef(gone[1]);
+    world->AddComponentImmediate(world->CreateEntity(), renderer);
+    GameEngine::EditorContext context{};
+    context.World = world;
+    context.Assets = &assets;
+    context.ChangeNotifications = &HierarchyNotifications();
+    GameEngine::DeferredActionQueue preUiActions;
+    GameEngine::MissingAssetTracker tracker;
+    tracker.Bind(&context, &preUiActions);
+    tracker.RescanActive();
+    ASSERT_EQ(tracker.GetMissingCount(), 0u);
+    const uint32_t version = tracker.GetVersion();
+
+    std::vector<std::string> lines;
+    GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+    for (const std::filesystem::path& file : {crate, bronze})
+    {
+        EXPECT_TRUE(std::filesystem::remove(file));
+        EXPECT_TRUE(assets.GetRegistry().TryUnregisterAssetByPath(file));
+    }
+    assets.FilesChanged.Invoke(gone);
+    preUiActions.FlushOnce();
+
+    Logger::Log::Flush();
+    EXPECT_EQ(tracker.GetVersion(), version + 1) << "one batch of files scans the scene once";
+    for (const char* const line : {"Crate.prefab' is gone", "Bronze.material' is gone"})
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, line), 1u) << line;
+    world->Clear();
 }
 
 // Nested prefabs, added entities, reparenting, member destruction, overrides and world switches all

@@ -754,7 +754,7 @@ TEST(AttachDetachEventTests, ReconcilePreservedElementsGetNoPairAndNewOnesAttach
              "</UIElement>\n";
     }
     assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetModified, guid, AssetType::UILayout, path.string()));
+        AssetEvent(AssetEventType::AssetModified, guid, AssetType::UILayout, path));
     ui.Update(0.0f, /*interactive=*/false);
     DriveUiRender(ui, rg);
 
@@ -828,7 +828,7 @@ TEST(AttachDetachEventTests, ReconcileAnnouncesTheElementItReplaces)
              "</UIElement>\n";
     }
     assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetModified, guid, AssetType::UILayout, path.string()));
+        AssetEvent(AssetEventType::AssetModified, guid, AssetType::UILayout, path));
     ui.Update(0.0f, /*interactive=*/false);
     DriveUiRender(ui, rg);
 
@@ -854,12 +854,11 @@ TEST(AttachDetachEventTests, ReconcileAnnouncesTheElementItReplaces)
 }
 
 // ---------------------------------------------------------------------------------------
-// Arms derived from the adversarial review of PR #1097. The first two are the blockers it
-// found; the rest are properties it attacked and that hold. Re-derived here rather than
-// carried as a separate probe file, so they gate every future change to the settle.
+// Properties of the settle: a handler that changes the tree during the walk, and an element
+// that outlives its manager.
 // ---------------------------------------------------------------------------------------
 
-// REVIEW BLOCKER 1. The walk must not lose a sibling when a handler INSERTS during it.
+// The walk must not lose a sibling when a handler INSERTS during it.
 //
 // AddChild/InsertChild are not deferred during dispatch (only removal is), and an insert
 // at a low index shifts every later sibling along. A walk that read the live child vector
@@ -905,7 +904,7 @@ TEST(AttachDetachEventTests, InsertChildFromAnAttachHandlerDoesNotSkipASibling)
     EXPECT_EQ(log.CountOf("attach:inserted"), 1u);
 }
 
-// REVIEW BLOCKER 2. An element that outlives its manager must be announceable again.
+// An element that outlives its manager must be announceable again.
 //
 // A manager's death dispatches nothing — subscribers of a dying tree have no safe way to
 // touch it — but the dispatched-state bit records what subscribers were TOLD. Left true on
@@ -1117,9 +1116,8 @@ TEST(AttachDetachEventTests, OrderHoldsAcrossAMountPortalEdge)
 }
 
 // ---------------------------------------------------------------------------------------
-// Arms derived from the round-2 delta review. The first pair is the blocker that the
-// snapshot walk introduced and the one-variable control that isolated its cause; the
-// second pair attacks the snapshot's liveness contract directly.
+// The snapshot walk: one owner slot per reference kind, with the control that isolates it,
+// and then the liveness contract of the snapshot.
 // ---------------------------------------------------------------------------------------
 // D1. ONE OWNER SLOT PER REFERENCE KIND.
 //
@@ -1351,8 +1349,8 @@ TEST(AttachDetachEventTests, DetachingAnAncestorMidWalkSelfCorrectsNextFrame)
 }
 
 // ---------------------------------------------------------------------------------------
-// Arms derived from the round-5 delta review of the destruction contract: the iterator held
-// across a dispatch, and the three destroyed-or-cleared-while-attached paths that bypassed
+// The destruction contract: the iterator held
+// across a dispatch, and the three destroyed-or-cleared-while-attached paths that bypass
 // the decision points. Two of them are the isolating controls, kept because they pin what
 // must stay ALLOWED.
 // ---------------------------------------------------------------------------------------
@@ -1515,7 +1513,7 @@ TEST(AttachDetachEventTests, ReconcileTypeChangeAnnouncesTheElementItReplaces)
         f << "<UIElement id=\"root\">\n  <Label id=\"slot\"/>\n</UIElement>\n";
     }
     assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetModified, guid, AssetType::UILayout, path.string()));
+        AssetEvent(AssetEventType::AssetModified, guid, AssetType::UILayout, path));
     ui.Update(0.0f, false);
     DriveUiRender(ui, rg);
 

@@ -1,0 +1,74 @@
+#version 460
+
+// Builds one mip (0..7) of the 9-layer 128x128 RG32_FLOAT min/max pyramid (GI after-release survey, trace scene).
+// Mip 0 reduces a 3x3 toroidal base footprint for strict bilinear bounds; mips 1..7 reduce 2x2 children.
+// Empty blocks store (1e20, -1e20) so minH > maxH skips them in one step.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform GITerrainClipmapMinMaxParams
+{
+    uvec4 uParams; // x = mipIndex (0..7), y = dirtyLevelMask (bits 0..8), z = dstDim, w = 0
+};
+
+layout(set = 0, binding = 1, rg32ui) uniform readonly uimage2DArray uBaseClipmap;
+layout(set = 0, binding = 2, rg32f) uniform readonly image2DArray uSrcMinMax;
+layout(set = 0, binding = 3, rg32f) uniform writeonly image2DArray uDstMinMax;
+
+const float kInvalidMinH = 1.0e20;
+const float kInvalidMaxH = -1.0e20;
+
+void main()
+{
+    uint layer = gl_GlobalInvocationID.z;
+    if (layer >= 9u || ((uParams.y >> layer) & 1u) == 0u)
+        return;
+
+    uint dstDim = uParams.z;
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= dstDim || y >= dstDim)
+        return;
+
+    float minH = kInvalidMinH;
+    float maxH = kInvalidMaxH;
+
+    if (uParams.x == 0u)
+    {
+        uint baseX = x * 2u;
+        uint baseZ = y * 2u;
+        for (uint dz = 0u; dz < 3u; ++dz)
+        {
+            for (uint dx = 0u; dx < 3u; ++dx)
+            {
+                ivec3 coord = ivec3(int((baseX + dx) & 255u), int((baseZ + dz) & 255u), int(layer));
+                uvec2 raw = imageLoad(uBaseClipmap, coord).xy;
+                vec4 cv = unpackUnorm4x8(raw.y);
+                if (cv.w >= 0.5)
+                {
+                    float h = uintBitsToFloat(raw.x);
+                    minH = min(minH, h);
+                    maxH = max(maxH, h);
+                }
+            }
+        }
+    }
+    else
+    {
+        ivec2 base = ivec2(int(x * 2u), int(y * 2u));
+        for (int dz = 0; dz < 2; ++dz)
+        {
+            for (int dx = 0; dx < 2; ++dx)
+            {
+                vec2 child = imageLoad(uSrcMinMax, ivec3(base.x + dx, base.y + dz, int(layer))).xy;
+                if (child.x <= child.y)
+                {
+                    minH = min(minH, child.x);
+                    maxH = max(maxH, child.y);
+                }
+            }
+        }
+    }
+
+    imageStore(uDstMinMax, ivec3(int(x), int(y), int(layer)), vec4(minH, maxH, 0.0, 0.0));
+}

@@ -19,6 +19,7 @@
 #include "UI/Controls/Button.h"
 #include "UI/Internal/LayoutAccess.h"
 #include "UI/UIManager.h"
+#include "VideoEncodeTestChannel.h"
 
 #include <memory>
 #include <utility>
@@ -57,7 +58,8 @@ class GameViewControllerInputTests : public testing::Test
 {
   protected:
     GameUIHost OtherHost{nullptr, nullptr, nullptr};
-    GameViewController Controller{nullptr, nullptr};
+    Video::Tests::TestEncodeChannel Encode;
+    GameViewController Controller{nullptr, Encode.Channel, nullptr};
     GameUIHost* Host = nullptr;
     ECS::World* World = nullptr;
     Button* Target = nullptr;
@@ -254,7 +256,8 @@ TEST_F(GameViewControllerInputTests, PressBeforeValidExtentCannotArmOnLaterHeldM
 TEST(GameViewControllerProjectSwitchTests, AProjectSwitchReleasesTheHudHost)
 {
     Editor::EditorChangeNotifications notifications;
-    GameViewController controller{nullptr, &notifications};
+    Video::Tests::TestEncodeChannel encode;
+    GameViewController controller{nullptr, encode.Channel, &notifications};
     GameUIHost& host = GameViewControllerTestAccess::InstallHost(controller);
     GameUI::SetHost(&host);
 
@@ -271,7 +274,8 @@ class GameViewControllerReadbackTests : public testing::Test
     std::unique_ptr<Rendering::IDevice> Device;
     Engine::Renderer::RenderServices Services;
     ECS::World World;
-    GameViewController Controller{nullptr, nullptr};
+    Video::Tests::TestEncodeChannel Encode;
+    GameViewController Controller{nullptr, Encode.Channel, nullptr};
     ECS::EntityHandle CameraEntity;
     std::unique_ptr<Rendering::RenderGraph::RGResourcePool> Persistent;
     std::unique_ptr<Rendering::RenderGraph::RGTransientPool> Transient;

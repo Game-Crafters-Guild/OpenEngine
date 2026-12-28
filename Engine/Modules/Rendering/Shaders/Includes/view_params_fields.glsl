@@ -39,7 +39,11 @@ GE_VP_VEC4(ge_mipBiasParams) // 256 x=material mip bias: log2(renderW/outputW), 
                              //     is not upscaling. y=the view's jitter phase (0 to the sequence
                              //     length - 1) when TAA or temporal FXAA drives the view, else 0.
                              //     The far form's coverage test reads it. A shadow view binds a
-                             //     copy whose y is 0 (ShadowViewParams). zw reserved.
+                             //     copy whose y is 0 (ShadowViewParams). z=the farthest a sample
+                             //     lies from the pixel's centre along x or y, pixels, when
+                             //     the view's depth is multisampled, else 0; a shadow view's
+                             //     block keeps the camera's z, which the cascade path does
+                             //     not read. w reserved.
 GE_VP_MAT4(ge_invViewRel)      // 272 view->origin-relative (inverse of ge_viewRel): rebuild a
                                //     position without a per-pixel matrix inverse.
 GE_VP_MAT4(ge_prevViewProjRel) // 336 previous rendered frame's UNJITTERED origin-relative->clip,

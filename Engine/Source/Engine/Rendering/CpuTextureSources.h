@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Engine/Rendering/CpuTextureSource.h"
+#include "Rendering/Utils/TextureUploadHelpers.h"
 #include <mutex>
 #include <vector>
 
@@ -26,7 +27,7 @@ class CpuTextureSources
     {
         CpuTextureSourceDesc Desc{};
         std::weak_ptr<CpuTextureSourceState> Source;
-        std::shared_ptr<const CpuTextureRevision> Uploaded;
+        std::shared_ptr<CpuTextureRevision> Uploaded;
         Rendering::TextureHandle Texture{};
         // A newly created lease is unusable until the world-owning render loop
         // observes its exact reset generation. This also gates stale creation.
@@ -34,6 +35,7 @@ class CpuTextureSources
     };
     mutable std::mutex m_Mutex;
     std::vector<Entry> m_Entries;
+    Rendering::TextureUploadCommands m_UploadCommands;
     bool m_Open = false;
 };
 } // namespace GameEngine::Engine::Renderer

@@ -26,6 +26,8 @@ class IDevice;
 namespace GameEngine::Engine::Renderer::Pipeline
 {
 struct ViewDeclare;
+struct ViewPipelinesAhead;
+enum class PipelineNeed : uint8_t;
 } // namespace GameEngine::Engine::Renderer::Pipeline
 
 namespace GameEngine::Ocean
@@ -101,7 +103,10 @@ public:
                         const OceanUnderwaterSettings& settings,
                         const OceanUnderwaterPortalData* portalData = nullptr);
 
-    bool IsReady() const { return m_PipelineId.IsValid(); }
+    // Asks for the pipelines of DeclareForView: the copy of the scene and the two overlay variants, of which
+    // the frame's cascades pick one. Loads the programs for a paused view only, so no live frame compiles them.
+    void RequestPipelines(const Engine::Renderer::Pipeline::ViewPipelinesAhead& ahead,
+                          Engine::Renderer::Pipeline::PipelineNeed need);
 
 private:
     // Lazily compile the fullscreen vs+fs program (runtime ShaderCompileService,

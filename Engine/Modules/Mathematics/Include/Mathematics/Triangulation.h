@@ -85,20 +85,17 @@ inline void Relink(std::span<const std::array<std::uint32_t, 3>> triangles,
         neighbors[triangle][SideToward(triangles[triangle], neighbors[triangle], from, p, q)] = to;
 }
 
-} // namespace TriangleLinkDetail
-
-// The triangle across each side of `triangles` (index triples): neighbors[t][k] lies across side k
-// of triangle t, from its corner k to the next; else kNoTriangle or kManyTriangles.
-inline std::vector<std::array<std::uint32_t, 3>>
-LinkTriangles(std::span<const std::array<std::uint32_t, 3>> triangles)
+struct SideRecord
 {
-    struct SideRecord
-    {
-        std::uint64_t Key = 0;
-        std::uint32_t Triangle = 0;
-        std::uint32_t Side = 0;
-    };
-    std::vector<SideRecord> records;
+    std::uint64_t Key = 0;
+    std::uint32_t Triangle = 0;
+    std::uint32_t Side = 0;
+};
+
+inline void Link(std::span<const std::array<std::uint32_t, 3>> triangles,
+                 std::vector<std::array<std::uint32_t, 3>>& neighbors, std::vector<SideRecord>& records)
+{
+    records.clear();
     records.reserve(triangles.size() * 3u);
     for (std::uint32_t t = 0; t < triangles.size(); ++t)
     {
@@ -111,7 +108,7 @@ LinkTriangles(std::span<const std::array<std::uint32_t, 3>> triangles)
     }
     std::sort(records.begin(), records.end(),
               [](const SideRecord& a, const SideRecord& b) { return a.Key < b.Key; });
-    std::vector<std::array<std::uint32_t, 3>> neighbors(triangles.size(), {kNoTriangle, kNoTriangle, kNoTriangle});
+    neighbors.assign(triangles.size(), {kNoTriangle, kNoTriangle, kNoTriangle});
     for (std::size_t first = 0, end = 0; first < records.size(); first = end)
     {
         end = first + 1u;
@@ -132,6 +129,18 @@ LinkTriangles(std::span<const std::array<std::uint32_t, 3>> triangles)
         for (std::size_t r = first; r < end; ++r)
             neighbors[records[r].Triangle][records[r].Side] = kManyTriangles;
     }
+}
+
+} // namespace TriangleLinkDetail
+
+// The triangle across each side of `triangles` (index triples): neighbors[t][k] lies across side k
+// of triangle t, from its corner k to the next; else kNoTriangle or kManyTriangles.
+inline std::vector<std::array<std::uint32_t, 3>>
+LinkTriangles(std::span<const std::array<std::uint32_t, 3>> triangles)
+{
+    std::vector<TriangleLinkDetail::SideRecord> records;
+    std::vector<std::array<std::uint32_t, 3>> neighbors;
+    TriangleLinkDetail::Link(triangles, neighbors, records);
     return neighbors;
 }
 
@@ -172,6 +181,38 @@ inline void FlipToDelaunay(std::span<const Vector2> points, std::span<std::array
         pending.insert(pending.end(), {{triangle, 0u}, {triangle, 2u}, {neighbor, 0u}, {neighbor, 1u}});
     }
 }
+
+// Splits `triangle` (a, b, c) at `point`, the index of a point inside it, into (a, b, point), which
+// stays at `triangle`, and (b, c, point) and (c, a, point), which go to the ends of `triangles` and
+// `neighbors`. Appends the three sides across from `point` to `pending`, for FlipToDelaunay.
+inline void SplitTriangleAtPoint(std::vector<std::array<std::uint32_t, 3>>& triangles,
+                                 std::vector<std::array<std::uint32_t, 3>>& neighbors, std::uint32_t triangle,
+                                 std::uint32_t point, std::vector<std::pair<std::uint32_t, std::uint32_t>>& pending)
+{
+    const std::array<std::uint32_t, 3> corners = triangles[triangle];
+    const std::array<std::uint32_t, 3> across = neighbors[triangle];
+    const std::uint32_t second = static_cast<std::uint32_t>(triangles.size());
+    const std::uint32_t third = second + 1u;
+    triangles[triangle] = {corners[0], corners[1], point};
+    triangles.push_back({corners[1], corners[2], point});
+    triangles.push_back({corners[2], corners[0], point});
+    neighbors[triangle] = {across[0], second, third};
+    neighbors.push_back({across[1], third, triangle});
+    neighbors.push_back({across[2], triangle, second});
+    TriangleLinkDetail::Relink(triangles, neighbors, across[1], triangle, corners[1], corners[2], second);
+    TriangleLinkDetail::Relink(triangles, neighbors, across[2], triangle, corners[2], corners[0], third);
+    pending.insert(pending.end(), {{triangle, 0u}, {second, 0u}, {third, 0u}});
+}
+
+// The triangles and their side neighbors, with storage reused between polygons.
+struct EarClipMesh
+{
+    std::vector<std::array<std::uint32_t, 3>> Triangles;
+    std::vector<std::array<std::uint32_t, 3>> Neighbors;
+    // Scratch for linking sides and flipping them to the Delaunay rule.
+    std::vector<TriangleLinkDetail::SideRecord> Sides;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> Pending;
+};
 
 namespace EarClipDetail
 {
@@ -227,37 +268,32 @@ inline bool IsEar(std::span<const Vector2> points, const std::vector<std::uint32
     return true;
 }
 
-// Flips every inner side of the index triples `triangles` to the Delaunay rule.
-inline void FlipAllToDelaunay(std::span<const Vector2> points, std::span<std::uint32_t> triangles,
-                              float minDoubledArea)
+// Flip each interior edge to satisfy the Delaunay criterion. FlipToDelaunay maintains both links after each flip.
+inline void FlipAllToDelaunay(std::span<const Vector2> points, EarClipMesh& mesh, float minDoubledArea)
 {
-    std::vector<std::array<std::uint32_t, 3>> corners(triangles.size() / 3u);
-    for (std::size_t t = 0; t < corners.size(); ++t)
-        corners[t] = {triangles[3u * t], triangles[3u * t + 1u], triangles[3u * t + 2u]};
-    std::vector<std::array<std::uint32_t, 3>> neighbors = LinkTriangles(corners);
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> pending;
-    for (std::uint32_t t = 0; t < corners.size(); ++t)
+    TriangleLinkDetail::Link(mesh.Triangles, mesh.Neighbors, mesh.Sides);
+    mesh.Pending.clear();
+    for (std::uint32_t t = 0; t < mesh.Triangles.size(); ++t)
     {
         for (std::uint32_t k = 0; k < 3u; ++k)
         {
-            if (neighbors[t][k] < kManyTriangles && t < neighbors[t][k])
-                pending.emplace_back(t, k);
+            if (mesh.Neighbors[t][k] < kManyTriangles && t < mesh.Neighbors[t][k])
+                mesh.Pending.emplace_back(t, k);
         }
     }
-    FlipToDelaunay(points, corners, neighbors, pending, minDoubledArea);
-    for (std::size_t t = 0; t < corners.size(); ++t)
-        std::copy(corners[t].begin(), corners[t].end(), triangles.begin() + static_cast<std::ptrdiff_t>(3u * t));
+    FlipToDelaunay(points, mesh.Triangles, mesh.Neighbors, mesh.Pending, minDoubledArea);
 }
 
 } // namespace EarClipDetail
 
-// Ear-clips the counter-clockwise polygon `polygon` (indices into `points`, +y up, holes bridged in
-// by BridgeHole) into n - 2 counter-clockwise triangles appended to `out`, flipped to Delaunay. A
-// straight-on corner stays a flat triangle, so every outline side stays. O(n^3) at worst.
-inline void EarClip(std::span<const Vector2> points, std::vector<std::uint32_t> polygon,
-                    std::vector<std::uint32_t>& out, const EarClipTolerances& tolerances = {})
+// Consumes the counter-clockwise outline as scratch. Replaces the mesh with the ear-clipped
+// triangles and their neighbors (same side numbering as LinkTriangles).
+inline void EarClipLinked(std::span<const Vector2> points, std::vector<std::uint32_t>& polygon, EarClipMesh& mesh,
+                          const EarClipTolerances& tolerances = {})
 {
-    const std::size_t first = out.size();
+    mesh.Triangles.clear();
+    if (polygon.size() > 2u)
+        mesh.Triangles.reserve(polygon.size() - 2u);
     while (polygon.size() > 3u)
     {
         const std::size_t count = polygon.size();
@@ -275,13 +311,24 @@ inline void EarClip(std::span<const Vector2> points, std::vector<std::uint32_t> 
         // A folded outline has no ear: its first corner clips so that the loop ends.
         if (ear == count)
             ear = 0;
-        out.insert(out.end(), {polygon[(ear + count - 1u) % count], polygon[ear], polygon[(ear + 1u) % count]});
+        mesh.Triangles.push_back({polygon[(ear + count - 1u) % count], polygon[ear], polygon[(ear + 1u) % count]});
         polygon.erase(polygon.begin() + static_cast<std::ptrdiff_t>(ear));
     }
     if (polygon.size() == 3u)
-        out.insert(out.end(), {polygon[0], polygon[1], polygon[2]});
-    EarClipDetail::FlipAllToDelaunay(points, std::span<std::uint32_t>(out).subspan(first),
-                                     tolerances.MinDoubledArea);
+        mesh.Triangles.push_back({polygon[0], polygon[1], polygon[2]});
+    EarClipDetail::FlipAllToDelaunay(points, mesh, tolerances.MinDoubledArea);
+}
+
+// Ear-clips the counter-clockwise polygon `polygon` (indices into `points`, +y up, holes bridged in
+// by BridgeHole) into n - 2 counter-clockwise triangles appended to `out`, flipped to Delaunay. A
+// straight-on corner stays a flat triangle, so every outline side stays. O(n^3) at worst.
+inline void EarClip(std::span<const Vector2> points, std::vector<std::uint32_t> polygon,
+                    std::vector<std::uint32_t>& out, const EarClipTolerances& tolerances = {})
+{
+    EarClipMesh mesh;
+    EarClipLinked(points, polygon, mesh, tolerances);
+    for (const auto& triangle : mesh.Triangles)
+        out.insert(out.end(), triangle.begin(), triangle.end());
 }
 
 // Splices the clockwise `hole` (indices into `points`) into the counter-clockwise `outline` it

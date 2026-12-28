@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Assets/DocumentFile.h"
+#include "Assets/SourceAssetSaveFailure.h"
 #include "Events/Event.h"
 #include "Graph/GraphModel.h"
 #include "Graph/GraphCanvas.h"
@@ -8,12 +10,15 @@
 #include "Panels/GraphKindHooks.h"
 #include "InspectorRegistry.h"
 #include "UI/Controls/DockPanel.h"
+#include "UI/PeriodicRefreshHandle.h"
 #include "UI/UIElement.h"
 #include "UI/UiCoalescedPost.h"
+#include "UnsavedDocuments/UnsavedDocumentOwner.h"
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -48,7 +53,7 @@ class TextField;
  * Subclasses listen to GraphPanelEvent rather than GraphPanel deciding a
  * kind refresh inside MarkDirty.
  */
-class GraphPanel : public DockPanel {
+class GraphPanel : public DockPanel, public Editor::UnsavedDocumentOwner {
 public:
     /** A moment in the panel's life that a kind can react to. This is the home
         for anything the panel only announces: it carries no arguments and no
@@ -114,7 +119,9 @@ protected:
     const GraphCanvas* Canvas() const { return m_Canvas; }
     bool ExpandedNodesEnabled() const { return m_ExpandedNodes; }
     bool NodeDragInProgress() const { return m_NodeDragInProgress; }
-    const std::vector<GraphNestFrame>& NestStack() const { return m_Nest; }
+    /// The pointer is held in this window, such as in a drag of a node or a wire. A rebuild would end the gesture.
+    bool HasPointerGesture() const;
+    const std::deque<GraphNestFrame>& NestStack() const { return m_Nest; }
 
 public:
     static bool GetPanelScrollbarsPreference();
@@ -135,21 +142,28 @@ public:
     bool OpenGraph(const std::filesystem::path& path);
 
     /**
-     * Save the current graph to disk.
-     * @return true if saved successfully
+     * Save the current graph to disk. When its file changed on disk, the user answers first
+     * (Editor::AskAboutChangedFile), and a Replace saves it later.
+     * @param onSaved Runs when the graph has no unsaved changes: after the save, or after Reload from Disk
+     * @return true if saved before the call returns
      */
-    bool SaveGraph();
+    bool SaveGraph(const std::function<void()>& onSaved = {});
 
     /**
      * Check if there are unsaved changes.
      */
     bool HasUnsavedChanges() const { return m_Dirty; }
-    void PromptSaveBeforeQuit(std::function<void()> onProceed);
+
+    // The graph of this panel. The save of a graph without a file asks for one in the system's dialog.
+    std::vector<std::string> UnsavedDocumentNames() const override;
+    void SaveUnsavedDocuments(UIElement* questionRoot, Editor::DocumentsSaved onDone) override;
+    void DiscardUnsavedDocuments() override;
+    void TakeNewTexts() override;
 
     /**
      * Get the currently open graph path.
      */
-    const std::filesystem::path& GetCurrentGraphPath() const { return m_CurrentPath; }
+    std::filesystem::path GetCurrentGraphPath() const { return m_File.GetPath(); }
 
     /**
      * Set callback when graph is saved.
@@ -171,6 +185,10 @@ public:
     /** Set callback for node deselection — the canvas selection emptied or the
         model was swapped, so a node shown outside the panel (Inspector) is stale. */
     void SetOnNodeDeselected(std::function<void()> cb) { m_OnNodeDeselected = std::move(cb); }
+
+    /// Tells whether the Inspector shows a graph node. A graph that changed on disk refreshes the node there, and does not
+    /// take the Inspector from another object. Without it, the node counts as shown.
+    void SetIsNodeInspected(std::function<bool()> query) { m_IsNodeInspected = std::move(query); }
 
     using OnTransitionSelectedFn = std::function<void(const std::string& linkId,
                                                        const std::string& fromName,
@@ -198,6 +216,7 @@ public:
     void Update();
 
     void OnPostLayout() override;
+    void OnOwnerManagerChanged(UIManager* owner) override;
 
 private:
     class GraphSnapshotCommand;
@@ -222,8 +241,49 @@ private:
     void OnSaveButtonClicked();
     void OnNewGraphButtonClicked();
     void CreateNewGraph(const std::filesystem::path& path);
+    // The path that the save dialog offers for an untitled graph; empty when no project is open.
+    std::filesystem::path DefaultSavePath() const;
     std::filesystem::path PromptSaveAsPath();
+    // Writes the graph into its file, or an untitled graph into `file`, which is its file from then on. What stops the
+    // save (DocumentFile::FindWhatStopsASave) and a failure change nothing, and are not reported. After Failed,
+    // `outCause` and `outReason` are for the text about it (Editor::DescribeSourceAssetNotSaved).
+    Editor::DocumentSave WriteGraph(const std::filesystem::path& file, Editor::SourceAssetSave& outCause,
+                                    std::string& outReason);
+    // The model with the nested graphs and the view that the panel shows, as a save writes it.
+    void PrepareModelForSave();
+    // What the user chose for a graph whose file changed on disk.
+    enum class DiskAnswer : uint8
+    {
+        Replace,      // the next save writes over the file, also for a graph without unsaved changes
+        Reloaded,     // the graph is the one of the file, without unsaved changes
+        ReloadFailed, // the file does not open as a graph, so the graph is as it was
+    };
+    // Asks about the graph's file, which changed on disk. `onAnswer` does not run after Cancel.
+    void AskAboutDiskChange(UIElement& anchor, std::function<void(DiskAnswer answer)> onAnswer);
+    // Shows the graph that the file has now, without the unsaved changes, at the place where the user is, as far as the
+    // new graph has it. False when the file does not open: the panel then stays as it is.
+    bool ReloadGraph();
+    // Where the user is in the graph: the nodes whose nests are open, from the outside in, the node with the selection
+    // and the view of the innermost graph.
+    struct Place
+    {
+        std::vector<std::string> NestHosts;
+        std::string SelectedNode;
+        Graph::Viewport View;
+    };
+    Place CurrentPlace() const;
+    void ReturnTo(const Place& place);
+    // Writes the graph, which has no file, beside DefaultSavePath. Says where it is, or why it is not written.
+    std::string SaveToANewFile();
+    // Writes the graph into a new file beside its own, which another program changed, and shows the file's graph. Says
+    // where the edits are, or why they are not written.
+    std::string SaveBesideTheFile();
+    void SetCurrentPath(std::filesystem::path path);
+    // Replaces the graph with the one that the file has now. False, without a change, when the file does not open.
+    bool TakeGraphOfFile();
     void DiscardCurrentGraphChanges();
+    // The name of the graph's file, or the title of an untitled graph.
+    std::string DocumentName() const;
     void RefreshGraphViewAfterModelChange();
     std::string SaveChangesPromptPrefix() const;
     void EnsureUnsavedChangesModal();
@@ -287,6 +347,8 @@ private:
     std::uint64_t NextGraphVariableCreatedOrder() const;
     void AssignMissingVariableCreatedOrders();
     void OnLoadGraphButtonClicked();
+    // Shows another panel that has the graph of `path` open. False when there is none.
+    bool ShowInThePanelThatHasIt(const std::filesystem::path& path);
     bool ReorderGraphVariable(const std::string& name, size_t targetDisplayIndex);
     Graph::Variable* EnsureGraphVariable(const std::string& name);
     Graph::Variable* FindGraphVariable(const std::string& name);
@@ -345,6 +407,7 @@ private:
     std::string m_GraphVariableEditName;
     OnNodeSelectedFn m_OnNodeSelected;  // callback for node selection
     std::function<void()> m_OnNodeDeselected;
+    std::function<bool()> m_IsNodeInspected;
     OnTransitionSelectedFn m_OnTransitionSelected;
     Editor::UndoRedoService::InteractiveEdit m_GraphTransitionEdit{};
     std::string m_GraphTransitionEditLinkId;
@@ -356,8 +419,13 @@ private:
     std::string m_PanelKindId;
     RequestOpenGraphAssetFn m_RequestOpenGraphAsset;
     bool m_ForwardingOpenGraph = false;
-    std::vector<GraphNestFrame> m_Nest;
-    std::filesystem::path m_CurrentPath;
+    // The open nested graphs, the innermost at the back. The canvas keeps a pointer to the graph that it shows, also while a
+    // blend space hides it, so a frame must not move when another one is added: a deque, and not a vector.
+    std::deque<GraphNestFrame> m_Nest;
+    Editor::DocumentFile m_File{{}, nullptr}; // without a path for a graph without a file
+    std::function<void()> m_CancelDiskQuestion; // of the last AskAboutDiskChange
+    std::filesystem::path m_TitlePath; // GetCurrentGraphPath when the title was made
+    PeriodicRefreshHandle m_TitleRefresh;
     bool m_Dirty = false;
     std::array<std::vector<std::function<void()>>,
                static_cast<std::size_t>(GraphPanelEvent::Count)>
@@ -369,7 +437,6 @@ private:
     bool m_HasPendingLoadGraph = false;
     bool m_HasPendingNewGraph = false;
     std::filesystem::path m_PendingNewGraphPath;
-    std::function<void()> m_PendingQuitCallback;
     std::string m_PendingVariableTypeName;
     std::string m_PendingVariableTypeValue;
 

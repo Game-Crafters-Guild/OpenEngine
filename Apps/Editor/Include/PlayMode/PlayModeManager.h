@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PlayMode/PlayModeEntryGate.h"
+#include "PlayMode/PlayModeStageLog.h"
 #include "Scene/SceneWorldSnapshot.h"
 
 #include "ECS/ECS.h"
@@ -83,6 +84,13 @@ class PlayModeManager
     // it. The "Entering Play Mode" dialog presents it.
     PlayModeEntryGate& GetEntryGate() { return m_EntryGate; }
     const PlayModeEntryGate& GetEntryGate() const { return m_EntryGate; }
+    /// Why the latest EnterPlayMode stayed in Edit: the one cause, then its fix. Call it after an entry
+    /// that left the editor in Edit. Empty while the gate holds an entry for a script build, because play
+    /// starts when the build ends. Otherwise a refusal of that call comes first, then a failed script build.
+    std::string DescribeEntryNotStarted() const;
+    /// The times of the latest Play start or Stop. The editor tells it when a frame starts and when the panel work
+    /// that the transition posted runs.
+    PlayModeStageLog& GetStageLog() { return m_StageLog; }
 
     PlayModeState GetState() const { return m_State; }
     bool IsPlayingOrPaused() const { return m_State == PlayModeState::Play || m_State == PlayModeState::Paused; }
@@ -107,6 +115,10 @@ class PlayModeManager
     std::vector<std::string> GetPendingChangeNames() const;
     void ApplyPendingChanges(const std::vector<bool>& keep);
     void DiscardPendingChanges();
+    /// ExitPlayMode for an editor that shows nothing: the scene is as before Play, and the edits made while Play ran
+    /// are dropped, because an edit can hold values that the game wrote and only the user can tell. Returns the names
+    /// of these edits. Does nothing in Edit.
+    std::vector<std::string> ExitPlayModeWithoutReview();
 
     // Returns true if the entity was created during play mode
     // (i.e., not present in the pre-play snapshot). Only meaningful while playing/paused.
@@ -151,9 +163,12 @@ class PlayModeManager
         float64 FixedDeltaSeconds = 0.0;
         uint32 MaxStepsPerFrame = 0;
         float64 TimeScale = 0.0;
+        float64 DriftDilation = 1.0;
     };
 
     void SetState(PlayModeState s);
+    // Keeps `reason` as the entry refusal and writes it to the log as a warning.
+    void RefuseEntry(std::string reason);
     // Pauses the world clock for the editor, which stops gameplay time. The time scale stays.
     void PauseSimulationClock();
     // Removes the editor's pause. A pause that the game asked for stays.
@@ -179,6 +194,7 @@ class PlayModeManager
     UndoRedoService* m_UndoRedo = nullptr; // not owned
     EditorChangeNotifications* m_Notifications = nullptr; // not owned
     PlayModeEntryGate m_EntryGate;
+    std::string m_EntryRefusal;
     ManagedHookResolver m_ResolveManagedHooks;
 
     std::optional<Snapshot> m_EnteredSnapshot;
@@ -186,14 +202,14 @@ class PlayModeManager
     ClockSettings m_EnteredClockSettings;
     FastHashSet<ECS::EntityHandle, ECS::EntityHandleHash> m_PrePlayEntities; // entities present before play
     std::unique_ptr<UndoHistoryStash> m_UndoStash;
-    // The mark-ups' notes as play began. The exit restore keeps the run of handles they
-    // belong to when the world is still in it, but what play wrote to them would stay; after
-    // a scene opened during play the restore starts a new run, which reads as having no
-    // notes. Restoring them ends the session with the notes as it began, like the rest of
-    // the world.
+    // The mark-ups' notes as play began. The exit restore brings back the run of handles they
+    // belong to, but what play wrote to them would stay, and a note that play wrote in a scene
+    // it opened drops them. Restoring them ends the session with the notes as it began, like
+    // the rest of the world.
     std::unique_ptr<MarkupECS::MarkupWorldNotes> m_EnteredMarkupNotes;
     std::vector<PendingChange> m_PendingChanges;
     ManagedPlayModeCallbacks m_ManagedPlayMode;
+    PlayModeStageLog m_StageLog;
 
     std::function<void(PlayModeState)> m_OnStateChanged;
 };

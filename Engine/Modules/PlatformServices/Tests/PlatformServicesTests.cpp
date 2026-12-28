@@ -3,6 +3,7 @@
 
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -269,7 +270,7 @@ TEST_F(PlatformServicesTest, InitializeRemovesTheTemporaryFileOfAStoppedWriter)
 {
     ASSERT_EQ(PS::Get().WriteFile("slot1", "save.bin", Bytes({1})), PS::Result::Ok);
     // No process has this id, so the writer of this file stopped before its rename.
-    const std::filesystem::path orphan = TestSaveRoot() / "slot1" / "save.bin.2147483600-77-0.tmp";
+    const std::filesystem::path orphan = TestSaveRoot() / "slot1" / "save.bin.ge-2147483600-77-0.tmp";
     std::ofstream(orphan, std::ios::binary) << "partial";
 
     PS::Get().Shutdown();
@@ -289,7 +290,7 @@ TEST_F(PlatformServicesTest, ListFilesSkipsTheTemporaryFileOfARunningWriter)
     ASSERT_EQ(PS::Get().WriteFile("slot1", "save.bin", Bytes({1})), PS::Result::Ok);
     // The save root's name is this process's id, so this writer is still running.
     const std::string processId = TestSaveRoot().filename().string();
-    std::ofstream(TestSaveRoot() / "slot1" / ("save.bin." + processId + "-77-0.tmp"), std::ios::binary) << "partial";
+    std::ofstream(TestSaveRoot() / "slot1" / ("save.bin.ge-" + processId + "-77-0.tmp"), std::ios::binary) << "partial";
 
     std::vector<std::string> files;
     ASSERT_EQ(PS::Get().ListFiles("slot1", files), PS::Result::Ok);
@@ -298,7 +299,9 @@ TEST_F(PlatformServicesTest, ListFilesSkipsTheTemporaryFileOfARunningWriter)
 
 TEST_F(PlatformServicesTest, TemporaryFileNamesAreRejected)
 {
-    EXPECT_EQ(PS::Get().WriteFile("slot1", "level.2147483600-3.tmp", Bytes({1})), PS::Result::InvalidArgument);
+    EXPECT_EQ(PS::Get().WriteFile("slot1", "level.ge-2147483600-77-0.tmp", Bytes({1})), PS::Result::InvalidArgument);
+    // A date has the numbers but not the mark of the engine, so this is a name like any other.
+    EXPECT_EQ(PS::Get().WriteFile("slot1", "level.2026-12-26.tmp", Bytes({1})), PS::Result::Ok);
 }
 
 TEST_F(PlatformServicesTest, SavesPersistAcrossReinitialize)
@@ -532,7 +535,8 @@ TEST_F(PlatformServicesTest, AFailedAchievementsWriteIsReportedWithTheStoreFile)
     // A file in the place of the save folder makes the temporary write fail.
     std::filesystem::remove_all(TestSaveRoot());
     { std::ofstream(TestSaveRoot(), std::ios::binary) << "not a folder"; }
-    WarningCounter storeWarnings("achievements.state");
+    WarningCounter storeWarnings("could not save the achievements to '" +
+                                 GameEngine::PathToUtf8(AchievementsStorePath()) + "'");
 
     EXPECT_EQ(PS::Get().UnlockAchievement("ach-first"), PS::Result::IOError);
     EXPECT_EQ(storeWarnings.Count(), 1);

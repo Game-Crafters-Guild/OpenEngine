@@ -29,6 +29,7 @@ namespace GameEngine {
 struct Mesh;
 class AssetManager;
 class AssetRegistry;
+namespace Animation { struct SkeletonData; }
 
 // --- Slice 1: `_LOD<N>` name-suffix consumption -------------------------------
 
@@ -38,9 +39,10 @@ class AssetRegistry;
 // vertices (LOD-local), ExtraLODs[k-1] = the sibling's indices, and the sibling
 // submesh is removed from `meshes`. A suffixless member (or X_LOD0) is LOD0; an
 // X_LOD0 base is renamed to X so the submesh-by-name resolver binds the bare name.
-// A gap ends a chain (levels past it stay standalone + warn); a family whose base
-// or any consumed sibling carries optional parallel vertex streams
-// (uv1/skin/morph/extra-uv) is refused wholesale (left standalone + warn).
+// A gap ends a chain (levels past it stay standalone + warn); a family with a level
+// whose skin, uv1 or extra-uv streams differ from the base's, or with shapes, is
+// refused wholesale (left standalone + warn). A level with four influences joins a
+// base with eight; ExtraLODStreams follows each absorbed vertex block.
 // RGBA is supported when every level of the matched material chain has a full
 // finite Color0 stream, or every level has none. ExtraLODColor0 follows each
 // absorbed vertex block. Sets the default
@@ -81,10 +83,13 @@ bool SaveLodSlotRef(AssetRegistry& registry, const std::filesystem::path& assetP
 // live HasAuthoredLODs() check cannot tell an in-file chain from one a prior slot
 // level just built). A submesh is otherwise skipped when it has no name match,
 // when its slot-built chain is not contiguous to `level-1`, or when it or its match
-// carries unsupported vertex streams or inconsistent RGBA (warned). Returns levels appended.
+// carries unsupported vertex streams or inconsistent RGBA (warned). `leftOut[j]` (parallel
+// to `slotMeshes`, empty = all-false) flags a slot mesh that the caller left out and warned:
+// a submesh that matches it gets no level and no second warning. A lone slot mesh maps to a
+// lone submesh by any name only when the slot file has one mesh. Returns levels appended.
 uint32 AppendSlotLevelByName(Vector<Mesh>& target, const Vector<Mesh>& slotMeshes,
                              uint32 level, const Vector<uint8>& inFileAuthored,
-                             std::string_view context);
+                             std::string_view context, const Vector<uint8>& leftOut = {});
 
 // Fold one referenced slot's identity into a running source-content hash: the
 // slot GUID always, plus its source-content hash when the asset was loadable (0
@@ -105,9 +110,16 @@ struct LodSlotResolution {
 // or unloadable slot ends the chain (later slots warn). Worker-safe: reuses an
 // already-loaded slot via AssetManager::GetAsset and direct-loads the rest on the
 // calling thread (no async job dispatch). `selfGuid` slots are skipped (self-ref).
+// A skinned slot mesh joins only when MapJointsByName puts its joints on `skeleton`, the model's own.
 LodSlotResolution ResolveExplicitLodSlots(Vector<Mesh>& meshes, AssetManager* assetManager,
                                           const std::filesystem::path& assetPath,
-                                          const GUID& selfGuid);
+                                          const GUID& selfGuid,
+                                          const Animation::SkeletonData* skeleton);
+
+// Moves the joints of skinned `mesh` from the skin of `from` to the joints of `to` that read bones of the same name.
+// Returns false, and leaves `mesh` partly changed, when a joint with weight has no such joint, that bone has another
+// inverse bind, or the two skeletons have another MeshRootWorld.
+bool MapJointsByName(Mesh& mesh, const Animation::SkeletonData& from, const Animation::SkeletonData& to);
 
 // --- Slice 3 (C2b): glTF MSFT_lod --------------------------------------------
 //
@@ -121,7 +133,7 @@ LodSlotResolution ResolveExplicitLodSlots(Vector<Mesh>& meshes, AssetManager* as
 // A parsed MSFT_lod group: the LOD0 node index (which carries the extension), the
 // ordered lower-detail node indices from the extension's {"ids":[...]}, and the
 // optional switch coverages from the LOD0 node's extras {"MSFT_screencoverage":[...]}.
-// Node indices are matched against Mesh::SourceNodeIndex at assembly.
+// Node indices are matched against the nodes that draw each Mesh at assembly.
 struct MsftLodGroup {
     int32 Lod0Node = -1;
     Vector<int32> LowerNodes;  // LOD1..N node indices, in order
@@ -131,7 +143,7 @@ struct MsftLodGroup {
 // Parse the MSFT_lod extension blob `{"ids":[n,...]}` into node indices. Returns
 // false (leaving outIds untouched) on malformed JSON, a missing/non-array "ids",
 // a non-integer element, or an empty array. Values are not range-checked here;
-// AssembleMsftLodChains resolves each against Mesh::SourceNodeIndex and warns on a
+// AssembleMsftLodChains resolves each against the nodes that draw each Mesh and warns on a
 // node that owns no submeshes (out-of-range / empty).
 bool ParseMsftLodIds(std::string_view extensionJson, Vector<int32>& outIds);
 
@@ -140,17 +152,20 @@ bool ParseMsftLodIds(std::string_view extensionJson, Vector<int32>& outIds);
 // to the default descending table.
 bool ParseMsftScreenCoverage(std::string_view extrasJson, Vector<float>& outCoverage);
 
-// Assemble MSFT_lod chains into `meshes`, in place. For each group the LOD0 node's
-// submeshes (SourceNodeIndex == Lod0Node) absorb the lower-detail nodes' submeshes,
-// aligned per submesh by MaterialIndex, as authored LOD blocks (ExtraLODVertices /
-// ExtraLODs); a material with no aligned lower match keeps that submesh LOD0-only
-// (warn) and a chain stays contiguous from LOD1. EVERY lower-detail submesh is
-// removed so a LOD node never renders standalone. Switch coverages, when present
+// Assemble MSFT_lod chains into `meshes`, in place. For each group the submeshes drawn
+// at the LOD0 node (by SourceNodeIndex or an ExtraPlacements entry) absorb the
+// lower-detail nodes' submeshes, aligned per submesh by MaterialIndex, as authored LOD
+// blocks (ExtraLODVertices / ExtraLODs); a material with no aligned lower match keeps
+// that submesh LOD0-only (warn) and a chain stays contiguous from LOD1. A lower-detail
+// node never draws standalone: its submeshes stop drawing there, keep their other
+// nodes, and are removed when no node is left. A mesh carries one chain for all its
+// nodes: a second group for the same LOD0 submesh takes the first group's chain, and
+// warns when its levels or switches differ. Switch coverages, when present
 // and length-consistent (== lodCount or lodCount-1; amendment #13: coverage[0]
 // governs LOD0->LOD1), seed ExtraLODCoverage; absent/wrong-length falls back to the
 // default table via the sloppy-flag path. A member whose name also carries a _LOD
 // suffix warns once (dual-tag; MSFT wins). Refuses a chain carrying optional vertex
-// streams other than consistent per-material RGBA. Returns submeshes consumed (removed).
+// streams other than consistent per-material RGBA. Returns the submeshes removed.
 uint32 AssembleMsftLodChains(Vector<Mesh>& meshes, const Vector<MsftLodGroup>& groups,
                              std::string_view context);
 
@@ -179,7 +194,7 @@ float FbxLodSwitchCoverage(float switchDistance, bool relative, float worldRadiu
 
 // A resolved FBX LOD group: the LOD0 mesh node scene index, the ordered lower-detail
 // mesh node indices, and the per-lower-level switch distance (lod_levels[k+1].distance,
-// governing leaving LOD k). Node indices are matched against Mesh::SourceNodeIndex at
+// governing leaving LOD k). Node indices are matched against the nodes that draw each Mesh at
 // assembly, mirroring MsftLodGroup. LoadFBX fills these from scene->lod_groups.
 // One LOD group child as the FBX stores it: the level's entry from lod_levels
 // (parallel to ufbx_node.children) and that child node's name.
@@ -227,17 +242,17 @@ struct FbxLodGroup {
     float UnitScale = 1.0f;        // FBX->engine unit scale (world-distance conversion)
 };
 
-// Assemble FBX LOD-group chains into `meshes`, in place. For each group the LOD0
-// node's submeshes (SourceNodeIndex == Lod0Node) absorb the lower nodes' submeshes,
-// aligned per submesh by MaterialIndex, as authored LOD blocks; a material with no
-// aligned lower match keeps that submesh LOD0-only (warn) and the chain stays
-// contiguous from LOD1. EVERY lower-detail submesh is removed so a LOD node never
-// renders standalone. Switch distances convert to ExtraLODCoverage per the LOD0 bound
-// radius (FbxLodSwitchCoverage); a non-positive distance drops that group's coverage
-// to the default table. Refuses (LOD0-only, lowers still removed) a chain carrying
+// Assemble FBX LOD-group chains into `meshes`, in place, finding and placing each
+// group's submeshes as AssembleMsftLodChains does. For each group the submeshes drawn
+// at the LOD0 node absorb the lower nodes' submeshes, aligned per submesh by
+// MaterialIndex, as authored LOD blocks; a material with no aligned lower match keeps
+// that submesh LOD0-only (warn) and the chain stays contiguous from LOD1. A lower node
+// never draws standalone. Switch distances convert to ExtraLODCoverage per the LOD0
+// bound radius (FbxLodSwitchCoverage); a non-positive distance drops that group's
+// coverage to the default table. Refuses (LOD0-only, lowers still removed) a chain carrying
 // unsupported vertex streams, inconsistent RGBA or mixed / non-triangle topology. A member whose name
-// also carries a _LOD suffix warns once (dual-tag; the group wins). Returns submeshes
-// consumed (removed).
+// also carries a _LOD suffix warns once (dual-tag; the group wins). Returns the
+// submeshes removed.
 uint32 AssembleFbxLodGroupChains(Vector<Mesh>& meshes, const Vector<FbxLodGroup>& groups,
                                  std::string_view context);
 

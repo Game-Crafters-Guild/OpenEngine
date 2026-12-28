@@ -66,12 +66,9 @@ TEST(AssetDatabase, NormalizesLegacyAssetsPrefixedPathsWhenAssetRootIsAssetsDir)
 
     AssetMetadata md{};
     EXPECT_TRUE(reg.TryGetAssetMetadata(guid, md));
-    // The registry lowercases paths on Windows for case-insensitive lookup,
-    // so md.Path may differ in case from the input. Compare filesystem
-    // identity rather than exact string equality.
     std::error_code ec2;
     EXPECT_TRUE(fs::equivalent(md.Path, fs::absolute(iconPath), ec2))
-        << "md.Path=" << md.Path.string()
+        << "md.Path=" << md.Path.OnDisk().string()
         << " iconPath=" << fs::absolute(iconPath).string();
 
     // Saving should persist the normalized canonical path (no leading "Assets/").

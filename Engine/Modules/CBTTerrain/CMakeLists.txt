@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(CBTTerrain LANGUAGES CXX)
+ge_run_custom_commands_side_by_side()
 
 # ---------------------------------------------------------------------------
 # Library
@@ -9,11 +10,14 @@ add_library(CBTTerrain OBJECT
     Source/CBTKernelSet.cpp
     Source/CBTResources.cpp
     Source/CBTInstance.cpp
+    Source/TerrainHorizonGrid.cpp
     Source/CBTUpdateNode.cpp
     Source/CBTUpdateRestGate.cpp
     Source/CBTActivityReadback.cpp
     Source/CBTTreeAudit.cpp
     Source/TerrainShadowGrid.cpp
+    Source/GITerrainClipmap.cpp
+    Source/GIWaterPlaneList.cpp
     Source/CBTPlanetRelief.cpp
 )
 
@@ -49,7 +53,8 @@ target_link_libraries(CBTTerrain
 # and every resolver — runtime and offline cook alike — joins a root with that whole
 # path. A flat Shaders/ resolved at runtime only because staging reshaped it.
 set(CBT_SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/Shaders/CBT)
-# The renderer's shared includes (Includes/frustum_tests.glsl), as the runtime and the web cook resolve them.
+# The renderer's shared includes (Includes/frustum_tests.glsl, Ocean/ocean_seabed_cover.glsl), as the runtime and the
+# web cook resolve them.
 set(CBT_RENDERING_SHADER_DIR ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders)
 set(CBT_SHADER_OUTPUT_DIR ${CMAKE_BINARY_DIR}/Shaders)
 file(MAKE_DIRECTORY ${CBT_SHADER_OUTPUT_DIR})
@@ -61,7 +66,9 @@ if(GLSLC_EXECUTABLE)
         ${CBT_SHADER_DIR}/cbt_atlas.glsl ${CBT_SHADER_DIR}/cbt_deep_decode.glsl
         ${CBT_SHADER_DIR}/cbt_page.glsl ${CBT_SHADER_DIR}/cbt_height_chain.glsl
         ${CBT_SHADER_DIR}/cbt_planar_demand.glsl ${CBT_SHADER_DIR}/cbt_world_frame.glsl
-        ${CBT_RENDERING_SHADER_DIR}/Includes/frustum_tests.glsl)
+        ${CBT_RENDERING_SHADER_DIR}/Includes/frustum_tests.glsl
+        ${CBT_RENDERING_SHADER_DIR}/Includes/page_table_entry.glsl
+        ${CBT_RENDERING_SHADER_DIR}/Ocean/ocean_seabed_cover.glsl)
 
     set(_CBT_COMPILE_COMMANDS
         COMMAND ${GLSLC_EXECUTABLE} --target-env=vulkan1.3 --target-spv=spv1.6
@@ -103,16 +110,19 @@ if(GLSLC_EXECUTABLE)
     )
     add_custom_target(CBTCompileShaders ALL DEPENDS ${CBT_KERNELS_SPV} ${CBT_KERNELS_HEAP32_SPV})
     add_dependencies(CBTTerrain CBTCompileShaders)
-    # The CBT terrain declare tests stage these kernels next to their executable (Engine/CMakeLists.txt).
+    # The CBT terrain declare and GI reference tests stage these kernels next to their executables.
     if(TARGET RenderPipelineDeclareTests)
         add_dependencies(RenderPipelineDeclareTests CBTCompileShaders)
+    endif()
+    if(TARGET EngineRenderServicesTests)
+        add_dependencies(EngineRenderServicesTests CBTCompileShaders)
     endif()
 else()
     message(WARNING "CBTTerrain: glslc not found - CBT kernels will not be compiled")
 endif()
 
 # ---------------------------------------------------------------------------
-# Tests (real Vulkan device)
+# Tests
 # ---------------------------------------------------------------------------
 if(BUILD_TESTING)
     find_package(GTest CONFIG QUIET)
@@ -120,10 +130,9 @@ if(BUILD_TESTING)
         set(GTest_FOUND TRUE)
     endif()
     if(GTest_FOUND OR TARGET GTest::gtest)
-        # Marked blocks of the shipped terrain shaders are EXTRACTED and compiled into this suite as
-        # C++ (Tests/GlslShim.h), so the tests execute the shipped shader code rather than a copy of
-        # it that can drift. A missing or reordered marker is a hard error in the extraction step:
-        # extracting nothing would leave the suite green with no shader in it.
+        # The test executables below compile marked blocks of the shipped terrain shaders
+        # as C++ (Tests/GlslShim.h). A missing or reordered marker fails extraction so a
+        # test cannot pass without exercising the shipped shader code.
         # Extracted from the SHARED albedo include rather than from cbt_surface.glsl: the ground
         # surface and the grass surface both include it, so this is the one copy either of them
         # executes — the same reason the blend selection below is extracted from its include.
@@ -140,6 +149,18 @@ if(BUILD_TESTING)
             DEPENDS ${TERRAIN_MATERIAL_ALBEDO_GLSL}
                     ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             COMMENT "Extracting the shared hex lattice from terrain_material_albedo.glsl"
+            VERBATIM)
+        set(CBT_VARIATION_CELL_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/CBTVariationCellExtracted.h)
+        add_custom_command(
+            OUTPUT ${CBT_VARIATION_CELL_HEADER}
+            COMMAND ${CMAKE_COMMAND} -DSRC=${TERRAIN_MATERIAL_ALBEDO_GLSL}
+                                     -DOUT=${CBT_VARIATION_CELL_HEADER}
+                                     "-DBEGIN_MARKER=// GE_SHARED_VARIATION_CELL_BEGIN"
+                                     "-DEND_MARKER=// GE_SHARED_VARIATION_CELL_END"
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            DEPENDS ${TERRAIN_MATERIAL_ALBEDO_GLSL}
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            COMMENT "Extracting the shared variation cell from terrain_material_albedo.glsl"
             VERBATIM)
 
         # The per-fragment material selection: the weight floor, the duplicate-role fold and the
@@ -197,6 +218,34 @@ if(BUILD_TESTING)
             COMMENT "Extracting the projection normal decode from cbt_surface.glsl"
             VERBATIM)
 
+        # The shading normal of a steep face: the map normal against the height normal.
+        set(CBT_STEEP_FACE_NORMAL_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/CBTSteepFaceNormalExtracted.h)
+        add_custom_command(
+            OUTPUT ${CBT_STEEP_FACE_NORMAL_HEADER}
+            COMMAND ${CMAKE_COMMAND} -DSRC=${CBT_SHADER_DIR}/cbt_surface.glsl
+                                     -DOUT=${CBT_STEEP_FACE_NORMAL_HEADER}
+                                     "-DBEGIN_MARKER=// GE_SHARED_STEEP_FACE_NORMAL_BEGIN"
+                                     "-DEND_MARKER=// GE_SHARED_STEEP_FACE_NORMAL_END"
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            DEPENDS ${CBT_SHADER_DIR}/cbt_surface.glsl
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            COMMENT "Extracting the steep-face normal from cbt_surface.glsl"
+            VERBATIM)
+
+        # The texel of the level-0 terrain normal maps and the normal a filtered read of it gives (cbt_atlas.glsl).
+        set(CBT_TERRAIN_NORMAL_TEXEL_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/CBTTerrainNormalTexelExtracted.h)
+        add_custom_command(
+            OUTPUT ${CBT_TERRAIN_NORMAL_TEXEL_HEADER}
+            COMMAND ${CMAKE_COMMAND} -DSRC=${CBT_SHADER_DIR}/cbt_atlas.glsl
+                                     -DOUT=${CBT_TERRAIN_NORMAL_TEXEL_HEADER}
+                                     "-DBEGIN_MARKER=// GE_SHARED_TERRAIN_NORMAL_TEXEL_BEGIN"
+                                     "-DEND_MARKER=// GE_SHARED_TERRAIN_NORMAL_TEXEL_END"
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            DEPENDS ${CBT_SHADER_DIR}/cbt_atlas.glsl
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            COMMENT "Extracting the terrain normal texel from cbt_atlas.glsl"
+            VERBATIM)
+
         # The instance flags the terrain draw hands the fragment's receive-shadows gate.
         set(CBT_INSTANCE_FLAGS_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/CBTInstanceFlagsExtracted.h)
         add_custom_command(
@@ -242,6 +291,22 @@ if(BUILD_TESTING)
             COMMENT "Extracting the terrain shadow block from terrain_shadow.glsl"
             VERBATIM)
 
+        # Nested terrain horizon sky-visibility block shared by CPU tests and GPU shaders.
+        set(TERRAIN_SKY_VIS_GLSL
+            ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Includes/terrain_sky_visibility.glsl)
+        set(CBT_TERRAIN_SKY_VIS_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/TerrainSkyVisibilityExtracted.h)
+        add_custom_command(
+            OUTPUT ${CBT_TERRAIN_SKY_VIS_HEADER}
+            COMMAND ${CMAKE_COMMAND} -DSRC=${TERRAIN_SKY_VIS_GLSL}
+                                     -DOUT=${CBT_TERRAIN_SKY_VIS_HEADER}
+                                     "-DBEGIN_MARKER=// GE_SHARED_TERRAIN_SKY_VIS_BEGIN"
+                                     "-DEND_MARKER=// GE_SHARED_TERRAIN_SKY_VIS_END"
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            DEPENDS ${TERRAIN_SKY_VIS_GLSL}
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            COMMENT "Extracting the terrain sky visibility block from terrain_sky_visibility.glsl"
+            VERBATIM)
+
         # The draw's prefiltered height chain: its addressing, the level rule and the drawn height of a
         # vertex (cbt_height_chain.glsl), the block the vertex modifier and the chain build both run.
         set(CBT_HEIGHT_CHAIN_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/CBTHeightChainExtracted.h)
@@ -255,6 +320,21 @@ if(BUILD_TESTING)
             DEPENDS ${CBT_SHADER_DIR}/cbt_height_chain.glsl
                     ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             COMMENT "Extracting the height chain block from cbt_height_chain.glsl"
+            VERBATIM)
+
+        # The terrain shadow's receiver of a far terrain fragment (cbt_surface.glsl): the block both far arms
+        # of the planar surface call.
+        set(CBT_SHADOW_RECEIVER_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/CBTShadowReceiverExtracted.h)
+        add_custom_command(
+            OUTPUT ${CBT_SHADOW_RECEIVER_HEADER}
+            COMMAND ${CMAKE_COMMAND} -DSRC=${CBT_SHADER_DIR}/cbt_surface.glsl
+                                     -DOUT=${CBT_SHADOW_RECEIVER_HEADER}
+                                     "-DBEGIN_MARKER=// GE_SHARED_SHADOW_RECEIVER_BEGIN"
+                                     "-DEND_MARKER=// GE_SHARED_SHADOW_RECEIVER_END"
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            DEPENDS ${CBT_SHADER_DIR}/cbt_surface.glsl
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            COMMENT "Extracting the terrain shadow receiver from cbt_surface.glsl"
             VERBATIM)
 
         # The planar split demand (cbt_planar_demand.glsl): the box's depth bound, the demand and the flat
@@ -272,21 +352,54 @@ if(BUILD_TESTING)
             COMMENT "Extracting the planar split demand block from cbt_planar_demand.glsl"
             VERBATIM)
 
+        # Form 1 GI terrain clipmap hierarchical height march (Includes/gi_terrain_march.glsl).
+        set(GI_TERRAIN_MARCH_GLSL
+            ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Includes/gi_terrain_march.glsl)
+        set(GI_TERRAIN_MARCH_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/GITerrainMarchExtracted.h)
+        add_custom_command(
+            OUTPUT ${GI_TERRAIN_MARCH_HEADER}
+            COMMAND ${CMAKE_COMMAND} -DSRC=${GI_TERRAIN_MARCH_GLSL}
+                                     -DOUT=${GI_TERRAIN_MARCH_HEADER}
+                                     "-DBEGIN_MARKER=// GE_SHARED_GI_TERRAIN_MARCH_BEGIN"
+                                     "-DEND_MARKER=// GE_SHARED_GI_TERRAIN_MARCH_END"
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            DEPENDS ${GI_TERRAIN_MARCH_GLSL}
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            COMMENT "Extracting the GI terrain march block from gi_terrain_march.glsl"
+            VERBATIM)
+
+        # Analytic GI water plane trace (Includes/gi_water_trace.glsl).
+        set(GI_WATER_TRACE_GLSL
+            ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Includes/gi_water_trace.glsl)
+        set(GI_WATER_TRACE_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/GIWaterTraceExtracted.h)
+        add_custom_command(
+            OUTPUT ${GI_WATER_TRACE_HEADER}
+            COMMAND ${CMAKE_COMMAND} -DSRC=${GI_WATER_TRACE_GLSL}
+                                     -DOUT=${GI_WATER_TRACE_HEADER}
+                                     "-DBEGIN_MARKER=// GE_SHARED_GI_WATER_TRACE_BEGIN"
+                                     "-DEND_MARKER=// GE_SHARED_GI_WATER_TRACE_END"
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            DEPENDS ${GI_WATER_TRACE_GLSL}
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            COMMENT "Extracting the GI water trace block from gi_water_trace.glsl"
+            VERBATIM)
+
         add_executable(CBTTerrainTests
+            ${GI_TERRAIN_MARCH_HEADER}
+            ${GI_WATER_TRACE_HEADER}
             ${CBT_PLANAR_DEMAND_HEADER}
             ${CBT_HEIGHT_CHAIN_HEADER}
+            ${CBT_SHADOW_RECEIVER_HEADER}
             ${CBT_TERRAIN_SHADOW_HEADER}
-            ${CBT_HEX_LATTICE_HEADER}
-            ${CBT_BLEND_SELECTION_HEADER}
-            ${CBT_TANGENT_DECODE_HEADER}
-            ${CBT_PROJ_NORMAL_HEADER}
+            ${CBT_STEEP_FACE_NORMAL_HEADER}
+            ${CBT_TERRAIN_NORMAL_TEXEL_HEADER}
             ${CBT_INSTANCE_FLAGS_HEADER}
             ${CBT_DRAWN_CORNER_HEADER}
+            ${CBT_TERRAIN_SKY_VIS_HEADER}
             Tests/CBTDrawFacingTests.cpp
-            Tests/CBTMaterialBlendTests.cpp
-            Tests/CBTProjNormalSignTests.cpp
+            Tests/CBTSteepFaceNormalTests.cpp
             Tests/CBTInstanceFlagsTests.cpp
-            Tests/CBTLayoutTests.cpp
+            Tests/TerrainSkyVisibilityTests.cpp
             Tests/CBTPushConstantsMirrorTests.cpp
             Tests/CBTNearBiasTests.cpp
             Tests/CBTScreenTargetTests.cpp
@@ -299,7 +412,6 @@ if(BUILD_TESTING)
             Tests/CBTUpdateRestGateTests.cpp
             Tests/CBTRestSettleTests.cpp
             Tests/CBTScreenSpaceTests.cpp
-            Tests/CBTHexTilingTests.cpp
             Tests/CBTDecodeGoldenTests.cpp
             Tests/CBTDeepDecodeTests.cpp
             Tests/CBTSphereRootsTests.cpp
@@ -323,13 +435,9 @@ if(BUILD_TESTING)
             Tests/CBTHeightChainTests.cpp
             Tests/CBTPlanarDemandTests.cpp
             Tests/TerrainShadowMapTests.cpp
+            Tests/GITerrainClipmapTests.cpp
+            Tests/GIWaterTraceTests.cpp
         )
-        set_target_properties(CBTTerrainTests PROPERTIES FOLDER "CBTTerrain/Tests")
-        if(MSVC)
-            # Silence C6326 (/analyze) "constant compared with constant" noise from
-            # GTest EXPECT_EQ on literal expectations (same as RenderGraphTests).
-            target_compile_options(CBTTerrainTests PRIVATE /wd6326)
-        endif()
         target_link_libraries(CBTTerrainTests PRIVATE
             CBTTerrain
             GameEngineRendering
@@ -346,30 +454,60 @@ if(BUILD_TESTING)
         # in directly, as the Rendering tests do.
         target_sources(CBTTerrainTests PRIVATE $<TARGET_OBJECTS:Logger> $<TARGET_OBJECTS:Memory>
             $<TARGET_OBJECTS:Image>)
-        target_compile_definitions(CBTTerrainTests PRIVATE
-            CBT_SHADER_OUTPUT_DIR="${CBT_SHADER_OUTPUT_DIR}"
-            CBT_SHADER_SOURCE_DIR="${CBT_SHADER_DIR}"
-            # TerrainParamsEntry is re-declared in four shaders against one std430
-            # buffer; the grass three live in another module, so the drift lock needs
-            # to read their source too.
+        # Source, layout and material math checks use headers and the extracted GLSL.
+        # Keep them independent of the device and mesh simulation.
+        add_executable(CBTLayoutTests
+            ${CBT_HEX_LATTICE_HEADER}
+            ${CBT_VARIATION_CELL_HEADER}
+            ${CBT_BLEND_SELECTION_HEADER}
+            ${CBT_TANGENT_DECODE_HEADER}
+            ${CBT_PROJ_NORMAL_HEADER}
+            Tests/CBTMaterialBlendTests.cpp
+            Tests/CBTProjNormalSignTests.cpp
+            Tests/CBTHexTilingTests.cpp
+            Tests/CBTVariationCellTests.cpp
+            Tests/CBTLayoutTests.cpp
+            Tests/CBTTerrainNormalReaderContractTests.cpp
+        )
+        target_link_libraries(CBTLayoutTests PRIVATE GTest::gtest GTest::gtest_main)
+        target_include_directories(CBTLayoutTests PRIVATE
+            ${CMAKE_CURRENT_BINARY_DIR}/generated
+            $<TARGET_PROPERTY:CBTTerrain,INTERFACE_INCLUDE_DIRECTORIES>
+            ${CMAKE_SOURCE_DIR}/Engine/Modules/Terrain/Include)
+        target_compile_definitions(CBTLayoutTests PRIVATE
             TERRAIN_GRASS_SHADER_SOURCE_DIR="${CMAKE_SOURCE_DIR}/Engine/Modules/TerrainGrass/Shaders/TerrainGrass"
-            # Scanned to rediscover that set, so a mirror added in any module reds the
-            # completeness lock instead of going unguarded.
-            GE_ENGINE_MODULES_DIR="${CMAKE_SOURCE_DIR}/Engine/Modules"
-            # The shipped blend width and the resolve it parameterizes both live here, shared by
-            # the ground and grass surfaces — so the width pin reads this rather than a surface.
-            RENDERING_SHADER_INCLUDES_DIR="${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Includes")
+            # Discover new shader mirrors even when they live outside the terrain modules.
+            GE_ENGINE_MODULES_DIR="${CMAKE_SOURCE_DIR}/Engine/Modules")
+        foreach(suite IN ITEMS CBTTerrainTests CBTLayoutTests)
+            set_target_properties(${suite} PROPERTIES FOLDER "CBTTerrain/Tests")
+            if(MSVC)
+                # GTest compares literal expectations in both suites.
+                target_compile_options(${suite} PRIVATE /wd6326)
+            endif()
+            target_compile_definitions(${suite} PRIVATE
+                CBT_SHADER_SOURCE_DIR="${CBT_SHADER_DIR}"
+                RENDERING_SHADER_INCLUDES_DIR="${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Includes")
+        endforeach()
+        target_compile_definitions(CBTTerrainTests PRIVATE CBT_SHADER_OUTPUT_DIR="${CBT_SHADER_OUTPUT_DIR}")
         target_include_directories(CBTTerrainTests PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}
             ${CMAKE_CURRENT_BINARY_DIR}/generated
             # The SPIR-V reader (Source/Materials/Shader/SpirvInstructions.h, private to Rendering) by module path.
             ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering
             # TerrainGPUParams — the C++ twin those GLSL mirrors describe.
-            ${CMAKE_SOURCE_DIR}/Engine/Modules/Terrain/Include)
+            ${CMAKE_SOURCE_DIR}/Engine/Modules/Terrain/Include
+            # Shared TestLog::ScopedLogCapture helper (Engine/Tests/LogCapture.h).
+            ${CMAKE_SOURCE_DIR}/Engine/Tests)
+        ge_set_output_tests(CBTLayoutTests)
+        ge_stage_runtime_dependencies(CBTLayoutTests)
+        add_test(NAME CBTLayoutTests COMMAND CBTLayoutTests)
         ge_set_output_tests(CBTTerrainTests)
         ge_stage_runtime_dependencies(CBTTerrainTests)
         if(TARGET CBTCompileShaders)
             add_dependencies(CBTTerrainTests CBTCompileShaders)
+        endif()
+        if(TARGET CompileShaderPkgs)
+            add_dependencies(CBTTerrainTests CompileShaderPkgs)
         endif()
         add_test(NAME CBTTerrainTests COMMAND CBTTerrainTests)
     endif()

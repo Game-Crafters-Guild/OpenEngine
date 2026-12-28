@@ -11,14 +11,22 @@
 #include "Components/SceneEntityTag.h"
 #include "Components/Spline/SplineComponent.h"
 #include "Components/Transform.h"
+#include "ECS/Component/ComponentFieldRegistry.h"
+#include "ECS/Component/ComponentRegistry.h"
 #include "ECS/ECSTemplates.h"
+#include "ECS/ModuleRegistration.h"
 #include "ECS/Query.h"
 #include "ECS/World.h"
 #include "Engine/Build/AssetCollector.h"
+#include "Engine/Build/EditorOnlyComponentNames.h"
+#include "Engine/Build/SceneExportStrip.h"
 #include "Engine/Build/StagedAssetCook.h"
 #include "Engine/Build/TexturePackageCook.h"
 #include "Scene/SceneIO.h"
+#include "Scene/SceneSchemaRegistry.h"
+#include "ScopedGameModule.h"
 #include "SplineECS/SplineService.h"
+#include "TestTempDir.h"
 
 #include <gtest/gtest.h>
 
@@ -27,8 +35,10 @@
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 using namespace GameEngine;
 
@@ -77,6 +87,65 @@ std::string WithoutLines(const std::string& text, std::initializer_list<std::str
     return out;
 }
 
+struct SceneExportStripFallbackProbe
+{
+    int Value = 0;
+};
+
+class SceneExportStripFallbackSchema final : public Scene::ISceneComponentSchema
+{
+  public:
+    static constexpr std::string_view kToken = "SceneExportStripFallbackProbe";
+
+    std::string_view GetComponentName() const override { return kToken; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<SceneExportStripFallbackProbe>();
+    }
+
+    void Serialize(const ECS::World&, ECS::EntityHandle, const Scene::SceneWriteContext&,
+                   std::vector<std::string>&) const override
+    {
+    }
+
+    bool ApplyProperty(ECS::World&, ECS::EntityHandle, const Scene::SceneReadContext&, std::string_view,
+                       std::string_view, std::string*) const override
+    {
+        return true;
+    }
+};
+
+class ScopedSceneExportStripFallbackRegistration
+{
+  public:
+    ScopedSceneExportStripFallbackRegistration()
+        : m_TypeId(ECS::GetComponentTypeId<SceneExportStripFallbackProbe>())
+    {
+        ECS::ComponentRegistry::RegisterComponent<SceneExportStripFallbackProbe>(
+            std::string(ECS::ComponentTypeName<SceneExportStripFallbackProbe>()));
+        ECS::ComponentFieldRegistry::Register(m_TypeId, {});
+        ECS::ComponentFieldRegistry::SetComponentEditorOnly(m_TypeId);
+        const ECS::ActiveRegistrationModuleScope moduleScope(kModule, 1);
+        Scene::SceneSchemaRegistry::Register(std::make_unique<SceneExportStripFallbackSchema>());
+    }
+
+    ~ScopedSceneExportStripFallbackRegistration()
+    {
+        Scene::SceneSchemaRegistry::PurgeModuleSchemas(kModule, 1);
+        ECS::ComponentFieldRegistry::UnregisterForTests(m_TypeId);
+        ECS::ComponentRegistry::UnregisterComponentForTests(m_TypeId);
+    }
+
+    ScopedSceneExportStripFallbackRegistration(const ScopedSceneExportStripFallbackRegistration&) = delete;
+    ScopedSceneExportStripFallbackRegistration& operator=(const ScopedSceneExportStripFallbackRegistration&) = delete;
+
+    ECS::ComponentTypeId TypeId() const { return m_TypeId; }
+
+  private:
+    static constexpr std::string_view kModule = "SceneExportStripFallbackTestModule";
+    ECS::ComponentTypeId m_TypeId = 0;
+};
+
 } // namespace
 
 // A Measure marker a user dropped on a prop, saved by the editor's own writer: the export keeps
@@ -91,16 +160,16 @@ TEST(SceneExportStrip, ExportKeepsAPropAndItsChildWithoutTheMeasureOnIt)
     {
         ECS::World authoredWorld;
         const ECS::EntityHandle crate = authoredWorld.CreateEntity();
-        authoredWorld.AddComponentImmediate(crate, Components::SceneEntityTag{"crate"});
+        authoredWorld.AddComponentImmediate(crate, Components::MakeSceneEntityTag("crate"));
         authoredWorld.AddComponentImmediate(crate, Components::Name{"Crate"});
         Components::MeasureComponent measure{};
         measure.End = Mathematics::WorldPosition{2.0, 0.0, 0.0};
         authoredWorld.AddComponentImmediate(crate, measure);
         const ECS::EntityHandle lid = authoredWorld.CreateEntity();
-        authoredWorld.AddComponentImmediate(lid, Components::SceneEntityTag{"lid"});
+        authoredWorld.AddComponentImmediate(lid, Components::MakeSceneEntityTag("lid"));
         authoredWorld.AddComponentImmediate(lid, Components::Parent{crate});
         const ECS::EntityHandle lake = authoredWorld.CreateEntity();
-        authoredWorld.AddComponentImmediate(lake, Components::SceneEntityTag{"lake"});
+        authoredWorld.AddComponentImmediate(lake, Components::MakeSceneEntityTag("lake"));
         authoredWorld.AddComponentImmediate(lake, Components::Name{"Lake Shore"});
         authoredWorld.AddComponentImmediate(lake, Components::Markup{});
         authoredWorld.AddComponentImmediate(lake, Components::MarkupVolume{});
@@ -125,10 +194,11 @@ TEST(SceneExportStrip, ExportKeepsAPropAndItsChildWithoutTheMeasureOnIt)
     ASSERT_TRUE(parsers.Initialize());
     AssetRegistry registry;
     TexturePackageCookStats textureStats;
+    std::vector<std::filesystem::path> replacedTextureSources;
     std::string error;
-    ASSERT_TRUE(CookStagedContent(root, manifest, registry, parsers,
+    ASSERT_TRUE(CookStagedContent(root, manifest, registry, parsers, EditorOnlyComponentNames::OfRegisteredComponents(),
                                   /*textureWorkers=*/nullptr, /*manifestParsePool=*/nullptr,
-                                  NeverCancelled, textureStats, error))
+                                  NeverCancelled, textureStats, replacedTextureSources, error))
         << error;
     EXPECT_EQ(ReadText(root / relative),
               WithoutLines(authored, {"Measure.", "Markup.", "MarkupVolume.", "Name.value = \"Lake Shore\""}));
@@ -175,10 +245,12 @@ TEST(SceneExportStrip, ASceneEntryWithoutItsDependencyRecordFailsTheBuildAndName
     ASSERT_TRUE(parsers.Initialize());
     AssetRegistry registry;
     TexturePackageCookStats textureStats;
+    std::vector<std::filesystem::path> replacedTextureSources;
     std::string error;
     EXPECT_FALSE(CookStagedContent(root, manifest, registry, parsers,
+                                   EditorOnlyComponentNames::OfRegisteredComponents(),
                                    /*textureWorkers=*/nullptr, /*manifestParsePool=*/nullptr,
-                                   NeverCancelled, textureStats, error));
+                                   NeverCancelled, textureStats, replacedTextureSources, error));
     EXPECT_NE(error.find("Scenes/Bare.scene"), std::string::npos) << error;
 
     std::filesystem::remove_all(root);
@@ -286,11 +358,11 @@ TEST(SceneExportStrip, ARegionLeavesOnlyItsEntityAndTransform)
     {
         ECS::World authoredWorld;
         const ECS::EntityHandle lake = authoredWorld.CreateEntity();
-        authoredWorld.AddComponentImmediate(lake, Components::SceneEntityTag{"lake"});
+        authoredWorld.AddComponentImmediate(lake, Components::MakeSceneEntityTag("lake"));
         authoredWorld.AddComponentImmediate(lake, Components::Markup{});
         authoredWorld.AddComponentImmediate(lake, Components::MarkupVolume{Components::MarkupVolumeShape::Sphere, {}});
         const ECS::EntityHandle forest = authoredWorld.CreateEntity();
-        authoredWorld.AddComponentImmediate(forest, Components::SceneEntityTag{"forest"});
+        authoredWorld.AddComponentImmediate(forest, Components::MakeSceneEntityTag("forest"));
         authoredWorld.AddComponentImmediate(forest, Components::Name{"Forest"});
         authoredWorld.AddComponentImmediate(
             forest, Components::Transform::FromTRS(Mathematics::WorldPosition{45.0, 0.0, 30.0}, Mathematics::Quaternion::Identity(),
@@ -329,10 +401,11 @@ TEST(SceneExportStrip, ARegionLeavesOnlyItsEntityAndTransform)
     ASSERT_TRUE(parsers.Initialize());
     AssetRegistry registry;
     TexturePackageCookStats textureStats;
+    std::vector<std::filesystem::path> replacedTextureSources;
     std::string error;
-    ASSERT_TRUE(CookStagedContent(root, manifest, registry, parsers,
+    ASSERT_TRUE(CookStagedContent(root, manifest, registry, parsers, EditorOnlyComponentNames::OfRegisteredComponents(),
                                   /*textureWorkers=*/nullptr, /*manifestParsePool=*/nullptr,
-                                  NeverCancelled, textureStats, error))
+                                  NeverCancelled, textureStats, replacedTextureSources, error))
         << error;
     EXPECT_EQ(ReadText(root / relative),
               WithoutLines(authored, {"Markup.", "MarkupVolume.", "MarkupRegion.", "Spline.", "Name.value = \"Forest\""}));
@@ -344,4 +417,161 @@ TEST(SceneExportStrip, ARegionLeavesOnlyItsEntityAndTransform)
     std::filesystem::remove_all(root);
     if (ownsSplines)
         SplineECS::SplineService::Shutdown();
+}
+
+// In a [prefab] override section, markup-owned Name and Spline lines are stripped only for
+// addresses carrying Markup, leaving non-markup sibling overrides and -Markup targets intact.
+TEST(SceneExportStrip, APrefabOverrideSectionStripsMarkupOwnedLinesOnlyAtAddressesCarryingMarkup)
+{
+    const std::string authored =
+        "[prefab id=\"inst\" source=\"r_area\"]\n"
+        "+note/Markup\n"
+        "note/Name.value = \"Note\"\n"
+        "note/Spline.pointCount = 3\n"
+        "note/Transform.position = (1, 0, 0)\n"
+        "-removed/Markup\n"
+        "removed/Name.value = \"Kept After Removal\"\n"
+        "removed/Spline.pointCount = 4\n"
+        "spaced/Markup .status = \"Proposed\"\n"
+        "spaced/Name .value = \"Spaced Note\"\n"
+        "a.b/Markup. = 1\n"
+        "a.b/Name.value = \"Malformed Markup Ignored\"\n"
+        "road/Name.value = \"Road\"\n"
+        "road/Spline.pointCount = 5\n"
+        "Name.value = \"Root\"\n"
+        "\n"
+        "[prefab id=\"root_markup\" source=\"r_area\"]\n"
+        "+Markup\n"
+        "Name.value = \"Root Note\"\n"
+        "Spline.pointCount = 2\n"
+        "road/Name.value = \"Sibling Road\"\n"
+        "\n"
+        "[prefab id=\"many_markups\" source=\"r_area\"]\n"
+        "+m0/Markup\n"
+        "m0/Name.value = \"M0\"\n"
+        "+m1/Markup\n"
+        "m1/Name.value = \"M1\"\n"
+        "+m2/Markup\n"
+        "m2/Name.value = \"M2\"\n"
+        "+m3/Markup\n"
+        "m3/Name.value = \"M3\"\n"
+        "+m4/Markup\n"
+        "m4/Name.value = \"M4\"\n"
+        "keep/Name.value = \"Keep\"\n";
+
+    const std::string exported = SceneAssetParser::StripEditorOnlyComponents(
+        authored, [](std::string_view component) { return component == "Markup"; });
+
+    EXPECT_EQ(exported,
+              "[prefab id=\"inst\" source=\"r_area\"]\n"
+              "note/Transform.position = (1, 0, 0)\n"
+              "removed/Name.value = \"Kept After Removal\"\n"
+              "removed/Spline.pointCount = 4\n"
+              "a.b/Markup. = 1\n"
+              "a.b/Name.value = \"Malformed Markup Ignored\"\n"
+              "road/Name.value = \"Road\"\n"
+              "road/Spline.pointCount = 5\n"
+              "Name.value = \"Root\"\n"
+              "\n"
+              "[prefab id=\"root_markup\" source=\"r_area\"]\n"
+              "road/Name.value = \"Sibling Road\"\n"
+              "\n"
+              "[prefab id=\"many_markups\" source=\"r_area\"]\n"
+              "keep/Name.value = \"Keep\"\n");
+}
+
+// The field tables have no name for the component of the schema. The schema states its type, so export stripping
+// drops its lines and prefab overrides in any letter case while keeping Transform.
+TEST(SceneExportStrip, AHandWrittenSchemaWithoutAFieldNameIndexEntryIsStrippedWhenEditorOnly)
+{
+    {
+        const ScopedSceneExportStripFallbackRegistration registration;
+        const Scene::ISceneComponentSchema* schema =
+            Scene::SceneSchemaRegistry::Find(SceneExportStripFallbackSchema::kToken);
+        ASSERT_NE(schema, nullptr);
+        EXPECT_EQ(ECS::ComponentFieldRegistry::FindByName(schema->GetComponentName()), 0u);
+        EXPECT_TRUE(ECS::ComponentFieldRegistry::IsComponentEditorOnly(registration.TypeId()));
+
+        const TestUtils::ScopedTempDir root(
+            TestUtils::MakeUniqueTempDirectory("ge_scene_export_strip_fallback"));
+        const std::filesystem::path relative = "Assets/Scenes/Fallback.scene";
+        const std::filesystem::path stagedPath = root.Path() / relative;
+        std::filesystem::create_directories(stagedPath.parent_path());
+        {
+            std::ofstream out(stagedPath, std::ios::binary | std::ios::trunc);
+            out << "[scene name=\"Fallback\" version=1]\n"
+                   "[entity id=\"prop\"]\n"
+                   "SceneExportStripFallbackProbe.field = 1\n"
+                   "Transform.position = (1, 2, 3)\n"
+                   "\n"
+                   "[entity id=\"lower\"]\n"
+                   "sceneexportstripfallbackprobe.field = 2\n"
+                   "Transform.position = (4, 5, 6)\n"
+                   "\n"
+                   "[prefab id=\"inst\" source=\"r_prop\"]\n"
+                   "+SceneExportStripFallbackProbe\n"
+                   "SceneExportStripFallbackProbe.field = 1\n"
+                   "-child/sceneexportstripfallbackprobe\n"
+                   "child/sceneexportstripfallbackprobe.field = 3\n"
+                   "Transform.position = (7, 8, 9)\n";
+            ASSERT_TRUE(out.good());
+        }
+
+        AssetManifest manifest;
+        AssetManifestEntry entry;
+        entry.guid = GUID::Generate();
+        entry.type = AssetType::Scene;
+        entry.sourcePath = std::filesystem::path("Project") / relative;
+        entry.outputPath = relative;
+        manifest.entries.push_back(entry);
+
+        std::string error;
+        ASSERT_TRUE(StripEditorOnlyComponentsFromStagedScenes(
+            root.Path(), manifest, EditorOnlyComponentNames::OfRegisteredComponents(), NeverCancelled, error)) << error;
+        EXPECT_TRUE(error.empty());
+
+        const std::string expected =
+            "[scene name=\"Fallback\" version=1]\n"
+            "[entity id=\"prop\"]\n"
+            "Transform.position = (1, 2, 3)\n"
+            "\n"
+            "[entity id=\"lower\"]\n"
+            "Transform.position = (4, 5, 6)\n"
+            "\n"
+            "[prefab id=\"inst\" source=\"r_prop\"]\n"
+            "Transform.position = (7, 8, 9)\n";
+        EXPECT_EQ(ReadText(stagedPath), expected);
+    }
+    EXPECT_EQ(Scene::SceneSchemaRegistry::Find(SceneExportStripFallbackSchema::kToken), nullptr);
+}
+
+// Two components of a game have one short name, and one of them is editor-only. The export drops the lines with its full
+// name, and leaves the other component and the short name, which means neither of them. When both are editor-only, the
+// lines with the short name go too.
+TEST(SceneExportStrip, OfTwoComponentsWithOneShortNameOnlyTheEditorOnlyOneLeaves)
+{
+    const TestUtils::ScopedGameModule game;
+    ECS::ComponentFieldRegistry::SetComponentEditorOnly(game.AddComponent("StripNotes::StripShared").Id());
+    (void)game.AddComponent("StripCombat::StripShared");
+    ECS::ComponentFieldRegistry::SetComponentEditorOnly(game.AddComponent("StripNotes::StripBoth").Id());
+    ECS::ComponentFieldRegistry::SetComponentEditorOnly(game.AddComponent("StripPlans::StripBoth").Id());
+    const EditorOnlyComponentNames editorOnly = EditorOnlyComponentNames::OfRegisteredComponents();
+    const std::string exported = SceneAssetParser::StripEditorOnlyComponents(
+        "[scene name=\"Strip\" version=1]\n"
+        "[entity id=\"prop\"]\n"
+        "StripNotes::StripShared.Value = 1\n"
+        "StripCombat::StripShared.Value = 2\n"
+        "StripBoth.Value = 4\n"
+        "[prefab id=\"inst\" source=\"r_prop\"]\n"
+        "+lid/stripnotes::stripshared\n"
+        "-lid/StripNotes.StripShared\n"
+        "+lid/StripCombat::StripShared\n"
+        "StripShared.Value = 3\n",
+        [&editorOnly](std::string_view component) { return editorOnly.Contains(component); });
+    EXPECT_EQ(exported, "[scene name=\"Strip\" version=1]\n"
+                        "[entity id=\"prop\"]\n"
+                        "StripCombat::StripShared.Value = 2\n"
+                        "[prefab id=\"inst\" source=\"r_prop\"]\n"
+                        "+lid/StripCombat::StripShared\n"
+                        "StripShared.Value = 3\n");
 }

@@ -13,7 +13,10 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
 
 using GameEngine::UITesting::IsolatedUIFixture;
 
@@ -91,4 +94,116 @@ TEST(ReleaseFocusHandoff, ANonFocusableCaptureReleasedOverAFieldFocusesNothing)
 
     EXPECT_FALSE(field->IsFocusTargetForId(fx.Manager().GetFocusedElementId()))
         << "the release of the thumb's drag focused the field under the pointer";
+}
+
+// A menu row acts at the press. The dialog that it opens covers the pointer before the release, and it gives the
+// focus to its name field. The background of the dialog can have the focus too, so that its keys work.
+TEST(ReleaseFocusHandoff, AReleaseOverADialogThatThePressOpenedLeavesTheFocusInItsField)
+{
+    IsolatedUIFixture fx;
+    const bool built = fx.Build(1.0f, R"(<uielement id="root">
+  <uielement id="row"/>
+  <uielement id="dialog" class="closed" focusable="true"><textfield id="name"/></uielement>
+</uielement>)", R"(
+#root { width: 400px; height: 300px; }
+#row { width: 120px; height: 20px; }
+#dialog { position: absolute; left: 0px; top: 0px; width: 400px; height: 300px; padding-top: 100px; }
+#name { width: 120px; height: 40px; }
+.closed { display: none; }
+)");
+    if (!fx.DeviceAvailable())
+        GTEST_SKIP() << "No Vulkan device available";
+    ASSERT_TRUE(built) << fx.Diagnostic();
+    GameEngine::UIElement* const row = fx.Element("row");
+    GameEngine::UIElement* const dialog = fx.Element("dialog");
+    ASSERT_TRUE(row && dialog && fx.Element("name"));
+    row->RegisterEventHandler(GameEngine::kEventMouseDown, [&fx, dialog](GameEngine::UIEvent&) {
+        dialog->RemoveClass("closed");
+        dialog->PostSafeAction([&fx] { fx.Manager().SetFocusById("name"); });
+    });
+
+    fx.Manager().OnMouseMove(row->GetLayoutX() + 5.0f, row->GetLayoutY() + 5.0f);
+    fx.StepFrame();
+    fx.Manager().OnMouseButton(0, true);
+    fx.StepFrame();
+    fx.StepFrame();
+    ASSERT_EQ(fx.Manager().GetFocusedElementId(), "name") << "control: the dialog is open";
+    fx.Manager().OnMouseButton(0, false);
+    fx.StepFrame();
+
+    EXPECT_EQ(fx.Manager().GetFocusedElementId(), "name") << "the release gave the focus to the background";
+}
+
+TEST(ReleaseFocusHandoff, ADragThatNobodyCapturesFocusesNoFieldThatItEndsOver)
+{
+    IsolatedUIFixture fx;
+    const bool built = fx.Build(1.0f, R"(<uielement id="root">
+  <uielement id="picture"/>
+  <textfield id="field"/>
+</uielement>)", R"(
+#root { display: flex; flex-direction: column; width: 400px; height: 300px; padding: 40px; }
+#picture { width: 120px; height: 20px; }
+#field { width: 120px; height: 40px; }
+)");
+    if (!fx.DeviceAvailable())
+        GTEST_SKIP() << "No Vulkan device available";
+    ASSERT_TRUE(built) << fx.Diagnostic();
+    const GameEngine::UIElement* const picture = fx.Element("picture");
+    const GameEngine::UIElement* const field = fx.Element("field");
+    ASSERT_TRUE(picture && field);
+
+    fx.Manager().OnMouseMove(picture->GetLayoutX() + 5.0f, picture->GetLayoutY() + 5.0f);
+    fx.StepFrame();
+    fx.Manager().OnMouseButton(0, true);
+    fx.StepFrame();
+    ASSERT_FALSE(fx.Manager().IsMouseCaptured());
+    fx.Manager().OnMouseMove(field->GetLayoutX() + 5.0f, field->GetLayoutY() + 5.0f);
+    fx.StepFrame();
+    fx.Manager().OnMouseButton(0, false);
+    fx.StepFrame();
+
+    EXPECT_EQ(fx.Manager().GetFocusedElementId(), "") << "the field took the focus of a press that was not on it";
+}
+
+// The press gives no focus when its handler changes the tree. The release gives it to the row that replaced the pressed
+// one under the same ID.
+TEST(ReleaseFocusHandoff, ARowThatItsPressRebuildsHasTheFocusAfterTheRelease)
+{
+    IsolatedUIFixture fx;
+    const bool built = fx.Build(1.0f, R"(<uielement id="root"><uielement id="list"/></uielement>)", R"(
+#root { width: 400px; height: 300px; }
+#row { width: 120px; height: 20px; }
+)");
+    if (!fx.DeviceAvailable())
+        GTEST_SKIP() << "No Vulkan device available";
+    ASSERT_TRUE(built) << fx.Diagnostic();
+    GameEngine::UIElement* const list = fx.Element("list");
+    ASSERT_NE(list, nullptr);
+    const auto addRow = [list] {
+        auto row = std::make_unique<GameEngine::UIElement>();
+        row->SetId("row");
+        row->SetFocusable(true);
+        list->AddChild(std::move(row));
+    };
+    addRow();
+    GameEngine::UIElement* const pressed = list->GetChildren().front().get();
+    const uint64_t pressedInstance = pressed->GetInstanceId();
+    pressed->RegisterEventHandler(GameEngine::kEventMouseDown, [list, pressed, &addRow](GameEngine::UIEvent&) {
+        list->PostAction([list, pressed, &addRow] {
+            list->RemoveChild(pressed);
+            addRow();
+        });
+    });
+    fx.Settle();
+
+    fx.Manager().OnMouseMove(pressed->GetLayoutX() + 5.0f, pressed->GetLayoutY() + 5.0f);
+    fx.StepFrame();
+    fx.Manager().OnMouseButton(0, true);
+    fx.StepFrame();
+    fx.StepFrame();
+    ASSERT_NE(list->GetChildren().front()->GetInstanceId(), pressedInstance) << "control: the row is a new one";
+    fx.Manager().OnMouseButton(0, false);
+    fx.StepFrame();
+
+    EXPECT_EQ(fx.Manager().GetFocusedElementId(), "row") << "the rebuilt row lost the focus of its press";
 }

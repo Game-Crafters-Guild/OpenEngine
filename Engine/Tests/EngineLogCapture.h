@@ -36,12 +36,21 @@ class ScopedEngineLogCapture
     {
     }
 
+    // See ScopedLogCapture::Clear.
+    void Clear() const { m_Capture.Clear(); }
+
   private:
     // Adopts the engine's Logger state when constructed; declared before m_Capture, so the
-    // capture's level and sink are set on the engine's state.
+    // capture's level and sink are set on the engine's state. An executable that adopted it once
+    // keeps it: a second redirect asserts after a test registered a channel.
     struct EngineLoggerStateAdoption
     {
-        EngineLoggerStateAdoption() { Logger::Log::RedirectToSharedState(GameEngine::GetEngineLoggerState()); }
+        EngineLoggerStateAdoption()
+        {
+            Logger::Log::LoggerState* const engineState = GameEngine::GetEngineLoggerState();
+            if (Logger::Log::GetStateForSharing() != engineState)
+                Logger::Log::RedirectToSharedState(engineState);
+        }
     };
 
     EngineLoggerStateAdoption m_Adoption;

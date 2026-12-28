@@ -18,7 +18,11 @@
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/Query.h"
+#include "ECS/SystemScheduling.h"
+#include "ECS/Systems.h"
 #include "ECS/World.h"
+#include "ECSModules/Rendering/Systems/RegisterRenderingSystems.h"
+#include "Memory/AllocationCountScope.h"
 
 #include <cstdlib>
 
@@ -289,6 +293,64 @@ TEST(DisabledInHierarchyTests, AnIdleWorldWithDisabledEntitiesDerivesOnlyWhenSom
     system.Update(world, 0.0f);
     EXPECT_EQ(system.GetDerivationCount(), afterSpawn + 1);
     EXPECT_FALSE(ECS::Entity(&world, mover).IsEnabledInHierarchy());
+}
+
+// Stands in for the simulation scripts: turns its target off in the first step of a frame and on in the third one.
+class ToggleInStepSystem : public ECS::ISystem
+{
+  public:
+    static constexpr ECS::SystemCadence Cadence = ECS::SystemCadence::Simulation;
+    const char* GetName() const override { return "ToggleInStep"; }
+    void Update(ECS::World& world, float32) override
+    {
+        const uint32 step = world.GetSimulationClock().GetStepInFrame();
+        if (Target.IsValid() && step != 2u)
+            world.SetEntityEnabledImmediate(Target, step == 3u);
+    }
+    ECS::EntityHandle Target;
+};
+
+// The frame's pass and the step's pass share one derivation: a world at rest derives in no step, each switch is derived
+// once, and once warm neither asks the heap for anything.
+TEST(DisabledInHierarchyTests, TheFrameAndItsStepsDeriveEachChangeOnce)
+{
+    ECS::World world(nullptr);
+    ECS::SystemScheduleBuilder builder;
+    Engine::Renderer::AddEnableStateToSchedule(builder);
+    builder.Add<ToggleInStepSystem>("NativeSimulation", ECS::SystemPhase::Early, 20, {});
+    ECS::SystemManager systems;
+    builder.BuildAndRegisterWithWaves(systems);
+    const auto* pass = systems.GetSystem<ECS::DisabledInHierarchySystem>();
+    ASSERT_NE(pass, nullptr);
+
+    const ECS::EntityHandle door = MakeNode(world);
+    const ECS::EntityHandle wall = MakeNode(world, door);
+    const ECS::EntityHandle closet = MakeNode(world);
+    const ECS::EntityHandle coat = MakeNode(world, closet);
+    ECS::Entity(&world, closet).SetEnabled(false);
+
+    constexpr uint32 kFrames = 20;
+    const auto runFrames = [&] {
+        for (uint32 frame = 0; frame < kFrames; ++frame)
+        {
+            systems.Update(world, 3.0f / 60.0f);
+            ASSERT_EQ(world.GetSimulationClock().GetStepsThisFrame(), 3u);
+        }
+    };
+    const auto expectWarmRun = [&](std::size_t derivationsPerFrame) {
+        runFrames();
+        const std::size_t before = pass->GetDerivationCount();
+        const Memory::AllocationCountScope allocations(Memory::CountWindow::ThisThread);
+        runFrames();
+        EXPECT_EQ(allocations.Count(), 0u);
+        EXPECT_EQ(pass->GetDerivationCount() - before, derivationsPerFrame * kFrames);
+    };
+    expectWarmRun(0u);
+    EXPECT_TRUE(IsInactive(world, coat));
+
+    systems.GetSystem<ToggleInStepSystem>()->Target = door;
+    expectWarmRun(2u);
+    EXPECT_FALSE(IsInactive(world, wall));
 }
 
 #if !defined(NDEBUG)

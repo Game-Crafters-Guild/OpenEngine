@@ -220,9 +220,9 @@ private:
     bool TryGetCachedVcsStatus(const std::filesystem::path& path, VCSFileStatus& outStatus);
     void QueueVcsStatusRequest(const std::filesystem::path& path, const std::string& key);
     void ProcessPendingVcsStatus();
-    // Wake the active VCS integration's poll thread after an editor-initiated
+    // Wake the active VCS integration's status poll after an editor-initiated
     // file operation (drag-drop move/rename) so the panel reflects the new
-    // state on the next tick instead of waiting for the next polling interval.
+    // state after the next tick, not after the next polling interval.
     static void NotifyVcsStatusDirty();
 
     /// Let navigation settle before visible cells start thumbnail work.
@@ -251,6 +251,7 @@ private:
     Label* FindNameLabelForPath(const std::filesystem::path& assetPath) const;
     bool IsGridViewShowing() const;
     void OnAssetRenamed(const std::filesystem::path& renamedTo);
+    void OnAssetsMoved(std::span<const std::filesystem::path> paths);
 
     TreeView* m_Tree = nullptr; // not owned
     GridView* m_Grid = nullptr; // not owned
@@ -268,6 +269,8 @@ private:
     // - Grid/List share selection for the same dataset (same folder view).
     std::unique_ptr<UI::Interaction::SelectionModel> m_TreeSelection;
     std::unique_ptr<UI::Interaction::SelectionModel> m_ItemSelection;
+    // Whether m_ItemSelection held an item at its last change.
+    bool m_HadSelectedItem = false;
 
     // Watch for changes and refresh grid automatically. Its callback uses
     // members declared after it, so the destructor resets it first.
@@ -290,6 +293,8 @@ private:
     // applies on the UI thread unless a newer listing superseded it.
     uint64_t ScanDirectoryInBackground(const std::filesystem::path& dir);
     void ApplyScannedDirectory(AssetsGridDataProvider::DirectoryScan scan, uint64_t generation);
+    // Lists the shown folder again when a noted change makes its listing stale and no scan runs.
+    void ScanStaleListing();
     // Builds the project-wide search snapshot on a worker, so the first search
     // does not build it on the UI thread.
     void WarmSearchIndexInBackground();
@@ -325,6 +330,10 @@ private:
     UI::Interaction::DropFeedback CanDropOnFolder(const UI::Interaction::DropRequest& request,
                                                   const Editor::AssetsDropDestination& folder) const;
     void PerformDropOnFolder(const UI::Interaction::DropRequest& request, const Editor::AssetsDropDestination& folder);
+
+    // Shows the menu of the ghost tile of a missing asset. The scene can be cleared of the asset only when it places no
+    // instance of it: an instance has no field to clear.
+    void ShowPhantomMenu(const GUID& guid, const std::filesystem::path& path, float x, float y);
 
     // Phantom-row context-menu callback. Delegates the actual world walk +
     // schema-driven mutation to MissingAssetTracker (where ECS knowledge
@@ -425,6 +434,9 @@ private:
     // Runs the folder item registered under `commandId` on `folder` as one folder-menu action: a file it
     // creates is revealed, a failed create is reported. False when the id is not a registered folder item.
     bool RunRegisteredDirectoryItem(uint32_t commandId, const std::filesystem::path& folder);
+    // Runs the asset menu item registered under `commandId` on `files` in the same way. False when the id is not
+    // an asset menu item.
+    bool RunRegisteredAssetItem(uint32_t commandId, std::span<const std::filesystem::path> files);
     Editor::HistoryGraph::NodeId CurrentUndoRevision() const;
     // Lets the selection that the reveal of `created` makes join the create's step while the holder lives.
     std::shared_ptr<void> HoldRevealSelectionJoin(const std::filesystem::path& created);
@@ -478,7 +490,7 @@ private:
 
     // Helper to apply column widths to a list item cell
     // List view: store asset path per row for drag (replaces data-asset-path attribute)
-    FlatMap<UIElement*, std::string> m_ListRowPathMap;
+    FlatMap<UIElement*, std::filesystem::path> m_ListRowPathMap;
 };
 
 } // namespace GameEngine

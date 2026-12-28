@@ -1,6 +1,5 @@
 #include "Inspectors/ComponentIconClass.h"
 
-#include "Components/Animation/AnimatedNodeRef.h"
 #include "Components/Animation/Animator.h"
 #include "Components/Animation/ValueCurve.h"
 #include "Components/Audio/AudioEmitter.h"
@@ -114,7 +113,6 @@ std::string ComponentIconClass(ECS::World* world, ECS::EntityHandle entity, ECS:
     static const ECS::ComponentTypeId audioListenerId = ECS::GetComponentTypeId<AudioListener>();
     static const ECS::ComponentTypeId animatorId = ECS::GetComponentTypeId<Animator>();
     static const ECS::ComponentTypeId valueCurveId = ECS::GetComponentTypeId<ValueCurve>();
-    static const ECS::ComponentTypeId animatedNodeRefId = ECS::GetComponentTypeId<AnimatedNodeRef>();
     static const ECS::ComponentTypeId lodGroupId = ECS::GetComponentTypeId<LODGroup>();
 
     if (typeId == transformId)
@@ -201,8 +199,6 @@ std::string ComponentIconClass(ECS::World* world, ECS::EntityHandle entity, ECS:
         return "inspector-section-icon-animator";
     if (typeId == valueCurveId)
         return "inspector-section-icon-animator";
-    if (typeId == animatedNodeRefId)
-        return "inspector-section-icon-animated-node";
     if (typeId == lodGroupId)
         return "inspector-section-icon-lod-group";
     return kDefaultIconClass;

@@ -2,6 +2,7 @@
 
 #include "PageStreaming/Height/HeightPageLayer.h"
 #include "PageStreaming/PageResidency.h"
+#include "TerrainECS/AskedHeightPages.h"
 #include "TerrainECS/PackedPageTable.h"
 #include "TerrainECS/PageLevelRule.h"
 #include "TerrainECS/PageTable.h"
@@ -13,6 +14,7 @@
 #include "CBTTerrain/CBTSphereFaceMap.h"
 #include "CBTTerrain/HeightChangeCells.h"
 #include "ECS/ECS.h"
+#include "Mathematics/Rect.h"
 #include "Mathematics/Vector3.h"
 #include "Mathematics/WorldPosition.h"
 #include "Types/FlatMap.h"
@@ -245,6 +247,9 @@ struct PageStreamCounts
     uint32 FullDetailPages = 0;
     /// The pages the stream's loads made since it was configured (PageResidencyManager::PagesProduced).
     uint64 PagesProduced = 0;
+    /// A planet's height or surface stream: the pages its request walks visited since its first request
+    /// (PlanetPageRequester::PagesWalked). It stands while the cameras, the planet and its place stand.
+    uint64 PagesWalked = 0;
     std::vector<PageLevelCounts> Levels;
     /// A planet's table: whether the GPU draws it, its finest pinned level and that level's pages a face
     /// side, and each face.
@@ -300,10 +305,12 @@ public:
     /// frame's Requests.
     void SetGroundPoints(const GroundPointList& points);
 
-    /// Keeps a CPU window of finest pages around `center` at the next Update, as a camera's window
-    /// does, for every paged terrain: a reader that needs the finest height away from every camera
-    /// and body (a navigation bake waiting on a page) asks on each frame it waits.
-    void RequestReaderWindow(const Mathematics::WorldPosition& center);
+    /// Keeps the level-0 pages of the paged terrain drawn with render handle `terrain` under `area`, a rectangle in
+    /// meters from `anchor` on X and Z, on the CPU at the next Update. The pages load on workers. Returns whether a
+    /// reader has nothing to wait for: each page is on the CPU, is absent from the source or could not load. A
+    /// reader asks on each frame it waits, for all its pages, so that none is dropped before the last one lands.
+    bool RequestFinestPages(const TerrainHandle& terrain, const Mathematics::WorldPosition& anchor,
+                            const Mathematics::Rect& area);
 
     /// Fetches the level-0 page under `worldPoint` of the paged terrain drawn with render handle
     /// `terrain` now, on the main thread (PageResidencyManager::FetchCpuPage): a pick reads the
@@ -316,11 +323,25 @@ public:
     SurfaceHeightQuery SurfaceQuery(const TerrainHandle& terrain) const;
 
     /// The level-0 pages of every CPU window of the paged terrain drawn with render handle `terrain`,
-    /// each once: the cameras' windows, the readers', then the dynamic bodies' nearest a camera
-    /// first, then every other level-0 page when level 0 has at most one tile's pages (9 x 9) and
-    /// they fit a quarter of the CPU budget, as the last Update kept them. Empty when that terrain is
-    /// not paged. Valid until the next Update.
+    /// each once: the cameras' windows, then the dynamic bodies' nearest a camera first, then every
+    /// other level-0 page when level 0 has at most one tile's pages (9 x 9) and they fit a quarter of
+    /// the CPU budget, as the last Update kept them. Not a page that only a reader asks for
+    /// (RequestFinestPages): it gets no collider. Empty when that terrain is not paged. Valid until
+    /// the next Update.
     std::span<const PageStreaming::PageAddress> CpuWindowPages(const TerrainHandle& terrain) const;
+    /// Where the load of page `page` of that terrain stands (PageResidencyManager::LoadProgress).
+    PageStreaming::PageLoadProgress LoadProgress(const TerrainHandle& terrain,
+                                                 const PageStreaming::PageAddress& page) const;
+    /// The same for page `page` of planet `planet`.
+    PageStreaming::PageLoadProgress LoadProgress(ECS::EntityHandle planet,
+                                                 const PageStreaming::PageAddress& page) const;
+
+    /// Asks for page `page` of the paged terrain drawn with render handle `terrain` for a script: it loads on a worker
+    /// from the next Update on, and stays on the CPU for a time after the last question (AskedHeightPages). Returns
+    /// where its load stands.
+    PageStreaming::PageLoadProgress AskForPage(const TerrainHandle& terrain, const PageStreaming::PageAddress& page);
+    /// The same for page `page` of planet `planet`.
+    PageStreaming::PageLoadProgress AskForPage(ECS::EntityHandle planet, const PageStreaming::PageAddress& page);
 
     /// One frame: forgets the terrains not requested since the last Update, runs the residency,
     /// with the CPU windows' deadline-bounded fetch, brings each terrain's page table up to date and
@@ -381,8 +402,10 @@ public:
     /// Logs `refusal` (OverlayRefusal, OverlayGridRefusal) once for `terrain`
     /// until the terrain pages or its refusal changes: the terrain keeps its height texture meanwhile.
     void ReportRefusal(uint32 terrain, const std::string& refusal);
-    /// Logs `refusal` once for planet `planet` until its refusal changes.
+    /// Logs `refusal` once for planet `planet` until RequestPlanet takes the planet or its refusal changes.
     void ReportPlanetRefusal(ECS::EntityHandle planet, const std::string& refusal);
+    /// Whether planet `planet` streams no height pages because its request was refused (ReportPlanetRefusal).
+    bool IsPlanetRefused(ECS::EntityHandle planet) const;
 
     uint32 SlotCount() const { return m_SlotCount; }
     const HeightPageProfile& Profile() const { return m_Profile; }
@@ -408,6 +431,9 @@ public:
     uint64 WholeTableHash(uint32 terrain) const;
     /// Every terrain and planet the GPU draws from its pages (render handle indices), in no order.
     void PagedTerrains(std::vector<uint32>& out) const;
+    /// True when the published GPU height pages of `terrain` carry layer edits (sculpt overlay or modifiers)
+    /// on top of their base source.
+    bool HasHeightEdits(uint32 terrain) const;
     const PageStreaming::PageResidencyManager& Residency() const { return m_Residency; }
     /// Records the page pools' waits for a slot while `record` is true (PageResidencyManager::RecordWaits).
     void RecordPageWaits(bool record) { m_Residency.RecordWaits(record); }
@@ -417,8 +443,8 @@ public:
 
 private:
     // UpdateHeightPages drains the planets' dirty regions into the sphere dirty union.
-    friend void UpdateHeightPages(TerrainService& service, TerrainRenderFeature& terrainFeature,
-                                  TerrainPageFeature& pages, uint64 frameIndex, float32 deltaSeconds, bool teleport,
+    friend void UpdateHeightPages(TerrainService& service, TerrainRenderFeature* terrainFeature,
+                                  TerrainPageFeature* pages, uint64 frameIndex, float32 deltaSeconds, bool teleport,
                                   uint32 framesInFlight);
     friend struct TerrainHeightPagesTestAccess;
 
@@ -447,6 +473,7 @@ private:
         bool Requested = false;
         bool GpuPages = false;
         std::vector<PageStreaming::PageWant> WantedPages; ///< this frame's requests
+        std::vector<PageStreaming::PageAddress> ReaderPages; ///< RequestFinestPages's, until the next Update
         std::string LoggedResidency;       ///< GE_CBT_VALIDATE: the residency line last logged
         /// The counts of sources, and of bodies and characters, with no window that the log named last; 0
         /// while every one has its window.
@@ -552,7 +579,10 @@ private:
     static void MarkDirtyRewrite(const PagedTerrain& terrain, const PageStreaming::PageRewrite& rewrite,
                                  CBTTerrain::HeightChangeCells& cells);
 
+    PageStreaming::PageLoadProgress AskForPage(uint32 stream, const PageStreaming::PageAddress& page);
+
     PageStreaming::PageResidencyManager m_Residency;
+    AskedHeightPages m_AskedPages; // the pages scripts asked for, of every terrain
     HeightPageProfile m_Profile;
     uint32 m_SlotCount = 0;
     PageCacheGeometry m_Geometry;
@@ -573,7 +603,6 @@ private:
     std::vector<Mathematics::Vector3> m_DiscCenters;      // reused per source: its windows' centers
     // Reused per request: a copy of a planet's last view's cameras (RequestPlanet with no camera).
     std::vector<Mathematics::Vector3> m_LastViewCameras;
-    std::vector<Mathematics::WorldPosition> m_ReaderWindowCenters; // RequestReaderWindow's, until the next Update
     std::vector<PageStreaming::PageAddress> m_WindowPages; // reused per request
     std::vector<std::pair<float32, uint32>> m_PointOrder;  // reused per request: (squared distance, ground point)
     std::vector<PageStreaming::PageAddress> m_PointWindow; // reused per ground point: its window's pages

@@ -64,6 +64,7 @@ PlayModeEntryModal::PlayModeEntryModal(Editor::PlayModeEntryGate& gate)
         return;
     m_Backdrop = backdrop.get();
     m_Backdrop->SetFocusable(true);
+    m_Backdrop->SetTabIndex(-1);
     m_Title = dynamic_cast<Label*>(m_Backdrop->FindById("play-entry-title"_sid));
     m_Message = dynamic_cast<Label*>(m_Backdrop->FindById("play-entry-message"_sid));
     m_Activity = dynamic_cast<Label*>(m_Backdrop->FindById("play-entry-activity"_sid));

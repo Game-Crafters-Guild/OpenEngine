@@ -28,14 +28,17 @@
 #include "Engine/Rendering/SceneBuildPump.h"
 #include "Rendering/Core/Device.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 #include "TestTempDir.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <new>
 #include <string>
 
 namespace
@@ -78,7 +81,7 @@ class FarPlacementResultsTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
         m_Workspace = TestUtils::MakeUniqueTempDirectory("ge-far-placement-results");
@@ -480,6 +483,41 @@ TEST_F(FarPlacementResultsTest, TheSystemSharesItsResultsAgainAfterTheWorldIsCle
     EXPECT_EQ(again->Results, results);
 }
 
+// Destroying FarPlacementSystem after its RenderServices ends skips ForgetWorld and still clears
+// the live world's shared results singleton.
+TEST_F(FarPlacementResultsTest, TheSystemDestroysCleanlyAfterRenderServicesEnds)
+{
+    using Engine::Renderer::FarPlacementResultsState;
+    using Engine::Renderer::RenderServices;
+    struct alignas(RenderServices) PoisonedRenderServicesStorage
+    {
+        std::byte Bytes[sizeof(RenderServices)];
+    };
+    auto storage = std::make_unique<PoisonedRenderServicesStorage>();
+    auto* services = new (storage->Bytes) RenderServices();
+    if (!services->Initialize(m_Device.get()))
+    {
+        services->~RenderServices();
+        FAIL() << "RenderServices::Initialize failed";
+    }
+
+    auto system = std::make_unique<Engine::Renderer::FarPlacementSystem>(services);
+    system->Update(m_World, 0.0f);
+    const FarPlacementResultsState* shared = m_World.GetSingleton<FarPlacementResultsState>();
+    ASSERT_NE(shared, nullptr);
+    ASSERT_NE(shared->Results, nullptr);
+
+    m_Device->WaitForIdle();
+    services->Shutdown();
+    services->~RenderServices();
+    std::memset(storage->Bytes, 0xDD, sizeof(storage->Bytes));
+
+    system.reset();
+    const FarPlacementResultsState* released = m_World.GetSingleton<FarPlacementResultsState>();
+    ASSERT_NE(released, nullptr);
+    EXPECT_EQ(released->Results, nullptr);
+}
+
 // A results object made again for the same world gives out no version that the old object gave out, so a reader
 // that keeps the last version reads the new results.
 TEST_F(FarPlacementResultsTest, ANewResultsObjectGivesOutANewVersion)
@@ -493,6 +531,78 @@ TEST_F(FarPlacementResultsTest, ANewResultsObjectGivesOutANewVersion)
                                                       EngineCore::GetInstance().GetAssetManager());
     Frame();
     EXPECT_GT(m_Results->GetVersion(), old);
+}
+
+// A changed mesh of another model forms nothing again. A changed mesh of the placement's model forms it once.
+TEST_F(FarPlacementResultsTest, AChangedMeshFormsOnlyThePlacementsOfItsModel)
+{
+    PlaceTree(Material("bark"), Material("leaves"));
+    Rendering::MeshGPURegistry& meshes = m_Services->GetMeshGPURegistry();
+    const Rendering::MeshGPUKey elsewhere{Material("wall"), 0};
+    ASSERT_TRUE(meshes.RegisterSubmesh(elsewhere, Triangle("Wall")).IsValid());
+    Frame();
+    Frame();
+    const uint64 settled = m_Results->GetVersion();
+
+    Mesh taller = Triangle("Taller");
+    taller.Vertices[0].Position[1] += 1.0f;
+    meshes.RegisterSubmesh(elsewhere, taller);
+    Frame();
+    EXPECT_EQ(m_Results->GetVersion(), settled) << "replaced elsewhere";
+    ASSERT_TRUE(meshes.UnregisterSubmesh(elsewhere));
+    Frame();
+    EXPECT_EQ(m_Results->GetVersion(), settled) << "unregistered elsewhere";
+    meshes.RegisterSubmesh({m_ModelGuid, kBark}, taller);
+    Frame();
+    EXPECT_EQ(m_Results->GetVersion(), settled + 1) << "a mesh of the placement";
+    Frame();
+    EXPECT_EQ(m_Results->GetVersion(), settled + 1) << "the change is read once";
+}
+
+// With a lost log any mesh can have changed, so every placement is formed again.
+TEST_F(FarPlacementResultsTest, MoreMeshChangesThanTheRegistryKeepsFormThePlacementsOnce)
+{
+    PlaceTree(Material("bark"), Material("leaves"));
+    Rendering::MeshGPURegistry& meshes = m_Services->GetMeshGPURegistry();
+    const Rendering::MeshGPUKey elsewhere{Material("wall"), 0};
+    Mesh wall = Triangle("Wall");
+    ASSERT_TRUE(meshes.RegisterSubmesh(elsewhere, wall).IsValid());
+    Frame();
+    Frame();
+    const uint64 settled = m_Results->GetVersion();
+
+    for (uint64 change = 0; change <= Rendering::MeshGPURegistry::kRetainedChanges; ++change)
+    {
+        wall.Vertices[0].Position[1] += 1.0f;
+        meshes.RegisterSubmesh(elsewhere, wall);
+    }
+    Frame();
+    EXPECT_EQ(m_Results->GetVersion(), settled + 1);
+    Frame();
+    EXPECT_EQ(m_Results->GetVersion(), settled + 1) << "a lost log is read once";
+}
+
+TEST_F(FarPlacementResultsTest, AReloadThatAddsAMeshFormsThePlacementsOfTheModelAgain)
+{
+    const ECS::EntityHandle root = PlaceTree(Material("bark"), Material("leaves"));
+    Frame();
+    Frame();
+    const uint64 settled = m_Results->GetVersion();
+
+    Vector<Mesh> meshes;
+    meshes.push_back(Triangle("Bark"));
+    meshes.push_back(Triangle("Leaves"));
+    meshes.push_back(Triangle("Fruit"));
+    m_Model->SetMeshesForTest(std::move(meshes));
+    const Rendering::MeshGPUReloadReport report =
+        m_Services->GetMeshGPURegistry().ReloadModelMeshes(m_ModelGuid, *m_Model);
+    ASSERT_EQ(report.SubmeshesUnchanged, 2u) << "premise: only the new mesh changes the model";
+    Frame();
+    EXPECT_EQ(m_Results->GetVersion(), settled + 1);
+    const FarPlacementResult* result = m_Results->Find(root);
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->Placement.Combination, (FarCombination{{Material("bark"), Material("leaves"), GUID{}}}))
+        << "one material for each mesh that the model has now";
 }
 
 // With the switch off, a placement placed, turned off, turned on again, its mark turned off, and the placement
@@ -777,7 +887,7 @@ TEST_F(FarPlacementResultsDeathTest, ATearDownAfterASetUpThatStoppedAfterTheDevi
     EXPECT_EXIT(
         {
             TearDown();
-            m_Device = CreateVulkanDeviceFast();
+            m_Device = MakeHeadlessDevice();
             ASSERT_NE(m_Device, nullptr);
             m_PreviousDirectory.clear();
             TearDown();

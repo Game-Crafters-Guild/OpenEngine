@@ -28,19 +28,24 @@ namespace GameEngine.Scripting
     /// <list type="bullet">
     ///   <item><c>ref T</c> — read-write access to component T (required on entity)</item>
     ///   <item><c>in T</c> — read-only access to component T (required on entity)</item>
-    ///   <item><c>float deltaTime</c> — injected gameplay frame time: the frame delta, at most 0.25 s, times the time scale, 0 while the game is paused, in the editor's Play as in a built game</item>
+    ///   <item><c>float deltaTime</c> — injected gameplay frame time: the frame delta, at most 0.25 s, times the time scale and drift dilation, 0 while the game is paused, in the editor's Play as in a built game. In a <see cref="SimulationSystemAttribute"/> system it is the fixed step, and with a rate attribute it follows <see cref="SystemRate"/></item>
+    ///   <item><c>float fixedDeltaTime</c> — the same value, in a <see cref="SimulationSystemAttribute"/> system only</item>
     ///   <item><c>Entity</c> (any name) — injected: the current entity</item>
     /// </list>
     ///
     /// <para>All component types must be <c>unmanaged</c> structs implementing
     /// <see cref="IComponent"/> with <c>[StructLayout(LayoutKind.Sequential)]</c>.</para>
     ///
-    /// <para>Use <c>[Without(typeof(Static))]</c> on the struct to exclude entities
-    /// with specific components from the query.</para>
+    /// <para>Use <see cref="WithoutAttribute"/> on the struct to exclude entities with specific components
+    /// from the query, and <see cref="IncludeDisabledAttribute"/> to visit what is switched off.</para>
     ///
     /// <para><b>Important:</b> Do not perform structural changes (entity create/destroy,
-    /// component add/remove) inside <c>Execute</c>. Structural changes are deferred and
-    /// flushed after all systems complete for the frame.</para>
+    /// component add/remove) inside <c>Execute</c>. Structural changes are deferred: they apply after all C#
+    /// systems of the frame, or, from a <see cref="SimulationSystemAttribute"/> system, at the end of the step,
+    /// after the character controller and the physics step.</para>
+    /// <para>Use <see cref="SimulationSystemAttribute"/> to run on the fixed-step Simulation cadence,
+    /// and <see cref="UpdateEveryNRunsAttribute"/> or <see cref="UpdateRateHzAttribute"/> to control
+    /// execution rate.</para>
     /// </summary>
     /// <remarks>
     /// The source generator emits a companion partial struct with:

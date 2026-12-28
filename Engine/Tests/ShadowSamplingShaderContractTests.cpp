@@ -6,7 +6,7 @@
 // The defect this pins shipped for a long time and was invisible to every other
 // kind of test. The parameter is a dimensionless tangent, but it was clamped
 // against world-space constants (0.01/0.08 m) as though it were a length. Two
-// consequences, both measured on the 100 m / 4-cascade / 2048 default fit:
+// consequences, both measured on a 100 m, 4-cascade, 2048 fit:
 //   * on the shipped 0.53 degree sun, clamp(0.005, 0.01, 0.08) pinned the radius
 //     at the floor, so the authored value never reached the search at all;
 //   * the radius came out SUB-TEXEL in every cascade — 0.73 texels in cascade 0
@@ -177,6 +177,12 @@ std::string ClusteredLightingSource()
 #endif
 }
 
+// Each run of white space becomes one space, so a copy of a block compares equal at another indent.
+std::string CollapseWhiteSpace(const std::string& text)
+{
+    return std::regex_replace(text, std::regex("\\s+"), " ");
+}
+
 } // namespace
 
 TEST(PhysicalPenumbraShaderContract, SearchRadiusScalesWithAngularDiameter)
@@ -251,10 +257,7 @@ TEST(ShadowDitherBasisShaderContract, RotationSelectsOnTheBasisUniform)
     EXPECT_NE(src.find("ge_shadowFilterParams"), std::string::npos)
         << "the basis must come from the uniform block, not a compile-time define";
 
-    // All three inputs always passed, so no call site decides the basis for
-    // itself. Two call sites feed this (the blocker search and the PCF loop) and
-    // they must agree — a fragment whose search and filter disagree on the
-    // rotation samples two different kernels.
+    // Every filter passes both keys. The uniform selects the rotation basis.
     EXPECT_NE(src.find("GE_PoissonRotation(vec2 screenPos, vec2 shadowUV, vec2 texSize)"),
               std::string::npos)
         << "call sites must not select the basis themselves";
@@ -274,6 +277,19 @@ TEST(ShadowDitherBasisShaderContract, ShadowSpaceKeyingIsContinuousNotFloored)
         << "shadow-space keying must use the continuous product";
     EXPECT_EQ(src.find("floor(shadowUV"), std::string::npos)
         << "flooring the shadow coordinate blocks the noise under magnification";
+}
+
+// #3545: GE_PoissonRotation reads the CPU-gated phase in ge_shadowDebug.z
+// directly rather than hiding it behind an undefined GE_TAA_ENABLED macro.
+TEST(ShadowDitherBasisShaderContract, TemporalNoiseRotationIsCpuGatedNotDeadDefine)
+{
+    const std::string src = ShadowSamplingSource();
+    ASSERT_FALSE(src.empty()) << "shadow_sampling.glsl not found via GE_RENDERER_REPO_ROOT";
+
+    EXPECT_EQ(src.find("GE_TAA_ENABLED"), std::string::npos)
+        << "GE_TAA_ENABLED is never defined; temporal rotation must be gated by CPU-uploaded ge_shadowDebug.z";
+    EXPECT_NE(src.find("key += ge_shadowDebug.z * 5.083;"), std::string::npos)
+        << "GE_PoissonRotation must advance the key by ge_shadowDebug.z * 5.083";
 }
 
 // ── Penumbra width in world units, not texels ──
@@ -451,7 +467,7 @@ TEST(ShadowReceiverPlaneContract, CapturesDerivativesBeforeDivergentReceiverBran
 {
     const std::string src = ShadowSamplingSource();
     ASSERT_FALSE(src.empty());
-    const auto sampler = src.find("float GE_SampleShadow(");
+    const auto sampler = src.find("float GE_SampleSceneShadow(");
     const auto derivativeX = src.find("GE_DFDX(posWS)", sampler);
     const auto derivativeY = src.find("GE_DFDY(posWS)", sampler);
     const auto receiveGate = src.find("if (ge_ReceiveShadows", sampler);
@@ -466,6 +482,29 @@ TEST(ShadowReceiverPlaneContract, CapturesDerivativesBeforeDivergentReceiverBran
     EXPECT_EQ(src.substr(cascade, sampler - cascade).find("dFdy("), std::string::npos);
     EXPECT_EQ(src.substr(cascade, sampler - cascade).find("GE_DFDX("), std::string::npos);
     EXPECT_EQ(src.substr(cascade, sampler - cascade).find("GE_DFDY("), std::string::npos);
+}
+
+// A receiver with Receive Shadows off is lit in every mode: the gate returns before the split into the modes and
+// before every read of the terrain's own term, so a terrain with Receive Shadows off shows no shadow, its own included.
+TEST(ReceiveShadowsContract, OffReturnsLitBeforeTheTerrainsOwnShadow)
+{
+    const std::string src = ShadowSamplingSource();
+    ASSERT_FALSE(src.empty()) << "shadow_sampling.glsl not found via GE_RENDERER_REPO_ROOT";
+    const auto sampler = src.find("float GE_SampleSceneShadow(");
+    ASSERT_NE(sampler, std::string::npos);
+    const auto end = src.find("\n}\n", sampler);
+    ASSERT_NE(end, std::string::npos);
+    // Matched on tokens with the whitespace removed, so reformatting the shader does not fail this.
+    const std::string body = std::regex_replace(src.substr(sampler, end - sampler), std::regex(R"(\s+)"), "");
+    const auto gate = body.find("if(ge_ReceiveShadows<0.5)return1.0;");
+    ASSERT_NE(gate, std::string::npos) << "the receive gate must return lit";
+    const auto firstTerrainRead = body.find("GE_TerrainShadow(");
+    ASSERT_NE(firstTerrainRead, std::string::npos);
+    EXPECT_LT(gate, firstTerrainRead) << "Receive Shadows off must hide the terrain's own shadow too";
+    const auto modeSplit = body.find("#ifdefGE_RT_SHADOW_MASK_ENABLED", gate);
+    ASSERT_NE(modeSplit, std::string::npos) << "the gate must come before the split into the modes";
+    EXPECT_EQ(body.substr(gate, modeSplit - gate).find('#'), std::string::npos)
+        << "the gate must be outside every conditional block, so it covers every mode";
 }
 
 // PCSS leaves as lit only through the pyramid's proof that no tap of any kernel
@@ -506,7 +545,7 @@ TEST(PcssLitExitContract, LitOnlyFromTheKernelProof)
     ASSERT_NE(search, std::string::npos);
     EXPECT_GT(search, litReturns[0]) << "the search runs only once every proof failed";
     // The search a pixel quad shares runs where today's search runs: after both early returns.
-    const auto quadSearch = block.find("GE_QuadBlockerSearch(");
+    const auto quadSearch = block.find("GE_QuadSearchAverageBlocker(");
     ASSERT_NE(quadSearch, std::string::npos);
     EXPECT_GT(quadSearch, litReturns[0]) << "a lane with the lit verdict runs none of the shared search";
     EXPECT_GT(quadSearch, static_cast<size_t>(zero.position()))
@@ -525,17 +564,46 @@ TEST(PcssLitExitContract, LitOnlyFromTheKernelProof)
     EXPECT_EQ(verdict.find("return kPcssQueryLit;", lit + 1), std::string::npos) << "one lit verdict";
 }
 
-// The probe runs the shared search's loop, not the shipped call to it. A lane shares the search only with the
-// active lanes on its own cascade, at the PCSS rotation of its own pixel, and reads the cascade's raw depth.
+TEST(PcssLitExitContract, BlockerSetupFollowsBothExitsAndSharesTheFilterRotation)
+{
+    const std::string src = std::regex_replace(ShadowSamplingSource(), std::regex(R"(\s+)"), "");
+    const auto cascade = src.find("floatGE_SampleCascade(");
+    const auto quality = src.find("if(quality==4)", cascade);
+    const auto pcss = src.find("if(quality==3&&", quality);
+    const auto end = src.find("if(quality==2)", pcss);
+    ASSERT_NE(end, std::string::npos);
+    EXPECT_GE(src.find("GE_PoissonRotation(", cascade), quality);
+
+    const std::string path = src.substr(pcss, end - pcss);
+    const auto full = path.find("ge_lastPcssBranch=kPcssBranchFullPath;");
+    ASSERT_NE(full, std::string::npos);
+    const auto rotation = path.find("sc=GE_PoissonRotation(screenPos,shadowUV,vec2(shadowSize))");
+    ASSERT_NE(rotation, std::string::npos);
+    EXPECT_GT(rotation, full);
+    const auto searchDepth = path.find("floatsearchDepthWorld=");
+    ASSERT_NE(searchDepth, std::string::npos);
+    EXPECT_GT(searchDepth, full);
+    EXPECT_EQ(path.find("GE_PoissonRotation("), path.rfind("GE_PoissonRotation("));
+    EXPECT_NE(path.find("GE_BlockerSearch(shadowUV,refDepth,rpBias,rawSource,sc,shadowSize,", rotation),
+              std::string::npos);
+    const auto lanes = path.find("uintlanes=GE_QuadSearchLanes(uint(cascadeIdx));", rotation);
+    ASSERT_NE(lanes, std::string::npos);
+    EXPECT_NE(path.find("searchTexels<=pcfCapTexels+(kPcssPyramidQueryMargin-1.0)"), std::string::npos);
+    EXPECT_NE(path.find("boolminimum=GE_QuadSearchAtMinimum(lanes,covered,mmKernel.y,refDepth,depthSpanWorld,"
+                        "tanHalfAngle,worldPerTexel,effectiveCapWorld);"
+                        "floatavgBlocker=GE_QuadSearchAverageBlocker(lanes,sc,rawSource,shadowSize,shadowUV,"
+                        "refDepth,rpBias,searchTexels,minimum?0:searchTaps);", lanes),
+              std::string::npos);
+    EXPECT_NE(path.find("GE_VogelDisk(i,filterTaps,sc)", rotation), std::string::npos);
+}
+
+// The shared search reads the same raw depth as the per-pixel path and includes only active lanes on its cascade.
 TEST(PcssLitExitContract, QuadSearchSharesOnlyOneCascadeAtThePcssRotation)
 {
     const std::regex space(R"(\s+)");
     const std::string src = std::regex_replace(ShadowSamplingSource(), space, "");
     const std::string quad = std::regex_replace(ShadowQuadSearchSource(), space, "");
     ASSERT_FALSE(quad.empty());
-    EXPECT_NE(src.find("returnGE_QuadSearchAverageBlocker(GE_QuadSearchLanes(uint(cascadeIdx)),"
-                       "GE_PoissonRotation(screenPos,shadowUV,vec2(texSize)),rawSource,texSize,"),
-              std::string::npos);
     EXPECT_NE(src.find("GE_QuadSearchDepth(intdepthSource,ivec2texel){returnGE_PcssRawDepth(depthSource,texel);}"),
               std::string::npos);
     EXPECT_NE(quad.find("GE_QuadSearchLanes(uintsearchKey){"
@@ -619,7 +687,7 @@ TEST(ShadowDistanceFadeContract, CascadeTermFadesBeforeMaxShadowDistance)
 {
     const std::string src = ShadowSamplingSource();
     ASSERT_FALSE(src.empty()) << "shadow_sampling.glsl not found via GE_RENDERER_REPO_ROOT";
-    const auto sampler = src.find("float GE_SampleShadow(");
+    const auto sampler = src.find("float GE_SampleSceneShadow(");
     ASSERT_NE(sampler, std::string::npos);
     const auto cascadePath = src.find("int numCascades = int(ge_shadowParams.z);", sampler);
     ASSERT_NE(cascadePath, std::string::npos);
@@ -655,7 +723,7 @@ TEST(ShadowDistanceFadeContract, ContactTermSharesTheCascadeBand)
     const std::string src = ShadowSamplingSource();
     ASSERT_FALSE(src.empty()) << "shadow_sampling.glsl not found via GE_RENDERER_REPO_ROOT";
     const auto contact = src.find("float GE_ScreenSpaceShadow(");
-    const auto sampler = src.find("float GE_SampleShadow(");
+    const auto sampler = src.find("float GE_SampleSceneShadow(");
     ASSERT_NE(contact, std::string::npos);
     ASSERT_NE(sampler, std::string::npos);
     ASSERT_LT(contact, sampler);
@@ -720,9 +788,11 @@ TEST(ShadowReceiveInputsContract, OnlySurfacesLitAlongTheRayReadTheInputsAndThei
     ASSERT_FALSE(src.empty()) << "shadow_sampling.glsl not found via GE_RENDERER_REPO_ROOT";
     EXPECT_NE(src.find("float ge_shadowReceiverLift = 0.0;"), std::string::npos) << "the default is no lift";
     EXPECT_NE(src.find("vec3 ge_shadowReceiverOffset = vec3(0.0);"), std::string::npos) << "the default is no move";
+    EXPECT_NE(src.find("float ge_shadowReceiverDepthScale = 1.0;"), std::string::npos)
+        << "the default reads at the shaded point's depth";
     EXPECT_EQ(src.find("ge_shadowReceiverSelf"), std::string::npos) << "the shared receive has no self term";
     EXPECT_EQ(src.find("GE_JoinSelfAndTerrainAfterFade"), std::string::npos) << "the shared receive has no self join";
-    const std::regex input(R"(ge_shadowReceiver(Lift|Offset)\b)");
+    const std::regex input(R"(ge_shadowReceiver(Lift|Offset|DepthScale)\b)");
     std::size_t reads = 0;
     for (auto it = std::sregex_iterator(src.begin(), src.end(), input); it != std::sregex_iterator(); ++it, ++reads)
     {
@@ -731,11 +801,12 @@ TEST(ShadowReceiveInputsContract, OnlySurfacesLitAlongTheRayReadTheInputsAndThei
         EXPECT_EQ(InnermostCondition(src, at), "#ifdef GE_LIT_ALONG_RAY")
             << src.substr(lineStart, src.find('\n', at) - lineStart);
     }
-    EXPECT_GE(reads, 5u) << "two declarations, the lift's two reads and the move's one";
+    EXPECT_GE(reads, 7u) << "three declarations, the lift's two reads, the move's one and the depth scale's one";
 }
 
-// The forward adapter hands the surface's two outputs to the shadow receive after it moves vPosRel to the shaded point:
-// the lift as it is, and the move along the view ray as a world offset away from the eye (viewDirWS points to the eye).
+// The forward adapter hands the surface's receiver to the shadow receive after it moves vPosRel to the shaded point: the
+// lift as it is, the move along the view ray as a world offset away from the eye (viewDirWS points to the eye) and the
+// moved point's view depth as a ratio to the shaded point's.
 TEST(ShadowReceiveInputsContract, TheForwardAdapterHandsTheSurfacesReceiverToTheShadowReceive)
 {
     const std::string adapter = AdapterForwardSource();
@@ -743,20 +814,39 @@ TEST(ShadowReceiveInputsContract, TheForwardAdapterHandsTheSurfacesReceiverToThe
     const auto shaded = adapter.find("vPosRel -= si.viewDirWS * so.depthOffset;");
     const auto lift = adapter.find("ge_shadowReceiverLift = so.shadowReceiverLift;");
     const auto offset = adapter.find("ge_shadowReceiverOffset = -si.viewDirWS * so.shadowReceiverAlongRay;");
+    // View depth is linear along a ray from the eye: the moved receiver's depth is the shaded point's times this ratio.
+    const auto depthScale = adapter.find("ge_shadowReceiverDepthScale = 1.0 + so.shadowReceiverAlongRay / "
+                                         "max(length(eyeRel - vPosRel), 1e-4);");
     ASSERT_NE(shaded, std::string::npos);
     ASSERT_NE(lift, std::string::npos) << "the adapter does not hand the lift over";
     ASSERT_NE(offset, std::string::npos) << "the adapter does not hand the move along the view ray over";
-    EXPECT_LT(shaded, lift);
-    EXPECT_LT(shaded, offset);
-    for (const std::size_t at : {lift, offset})
+    ASSERT_NE(depthScale, std::string::npos) << "the adapter does not hand the moved receiver's depth over";
+    for (const std::size_t at : {lift, offset, depthScale})
+    {
+        EXPECT_LT(shaded, at);
         EXPECT_EQ(InnermostCondition(adapter, at), "#ifdef HAS_SHADOWS");
+    }
+}
+
+// Every pass takes the sun's shadow from GE_SampleShadow, so the volumetric clouds' shadow multiplies there, at the
+// shaded point. A receiver that takes no shadow takes the clouds' neither.
+TEST(CloudShadowContract, TheSunsShadowTakesTheCloudsAtTheShadedPoint)
+{
+    const std::string src = ShadowSamplingSource();
+    ASSERT_FALSE(src.empty()) << "shadow_sampling.glsl not found via GE_RENDERER_REPO_ROOT";
+    const auto sampler = src.find("float GE_SampleShadow(");
+    ASSERT_NE(sampler, std::string::npos);
+    const std::string body = src.substr(sampler, src.find("\n}\n", sampler) - sampler);
+    EXPECT_NE(body.find("bool receives = ge_ReceiveShadows >= 0.5"), std::string::npos);
+    EXPECT_NE(body.find("receives ? GE_CloudShadow(posWS) : 1.0;"), std::string::npos);
+    EXPECT_NE(body.find("return ge_lastSceneShadowResult * ge_lastCloudShadow;"), std::string::npos);
 }
 
 TEST(ShadowReceiveInputsContract, TheMovedAndLiftedReceiverReadsTheCascadesAndTheShadedPointKeepsTheRest)
 {
     const std::string src = ShadowSamplingSource();
     ASSERT_FALSE(src.empty()) << "shadow_sampling.glsl not found via GE_RENDERER_REPO_ROOT";
-    const auto sampler = src.find("float GE_SampleShadow(");
+    const auto sampler = src.find("float GE_SampleSceneShadow(");
     ASSERT_NE(sampler, std::string::npos);
     const std::string body = src.substr(sampler, src.find("bool GE_GetShadowDebugColor(", sampler) - sampler);
     const auto at = [&body](const char* text)
@@ -778,8 +868,13 @@ TEST(ShadowReceiveInputsContract, TheMovedAndLiftedReceiverReadsTheCascadesAndTh
     EXPECT_LT(moved, at("GE_SampleCascade(biasedPos, cascadeIdx, screenPos, receiverDx, receiverDy)"));
     EXPECT_LT(moved, at("GE_SampleCascadeTint(biasedPos, cascadeIdx)"));
 
-    // The cascade choice, the blend weight, the fade and the terrain term read the shaded point and its depth.
-    EXPECT_LT(at("if (linearDepth < ge_shadowSplits[i])"), moved);
+    // The moved receiver's view depth selects the cascade and its blend, as a mesh fragment's own depth does: it reads
+    // inside the slice that the cascade's caster cull keeps. The fade and the terrain term keep the shaded point.
+    const auto readDepth = at("float readDepth = linearDepth;\n#ifdef GE_LIT_ALONG_RAY\n    readDepth *= "
+                              "ge_shadowReceiverDepthScale;\n#endif");
+    const auto selection = at("int cascadeIdx = GE_ShadowCascadeAtDepth(readDepth, ge_shadowSplits, numCascades);");
+    EXPECT_LT(readDepth, selection);
+    EXPECT_LT(selection, at("float distToSplit = splitDist - readDepth;"));
     EXPECT_LT(at("cascadeWeight = smoothstep(0.0, 1.0, distToSplit / blendBand);"), moved);
     EXPECT_NE(body.find("float distanceFade = GE_ShadowDistanceFade(linearDepth, ge_shadowParams.w, "
                         "ge_shadowFilterParams.y);"),
@@ -800,6 +895,82 @@ TEST(ShadowReceiveInputsContract, TheMovedAndLiftedReceiverReadsTheCascadesAndTh
     EXPECT_EQ(body.find("GE_JoinTerrainAfterFade(", body.find('\n', join)), std::string::npos)
         << "one join for every surface";
     EXPECT_LT(join, at("shadow = GE_ScreenSpaceShadow(shadow, linearDepth, screenPos);"));
+}
+
+// The sun's shadow where light enters a thin surface keeps a copy of the front's cascade choice and blend, and of the
+// front's gate on the terrain read. The copies must stay equal to the front's text.
+TEST(SubsurfaceShadowContract, WhereLightEntersChoosesAndBlendsTheCascadesAndGatesTheTerrainAsTheFrontDoes)
+{
+    const std::string src = ShadowSamplingSource();
+    ASSERT_FALSE(src.empty()) << "shadow_sampling.glsl not found via GE_RENDERER_REPO_ROOT";
+    const auto bodyOf = [&src](const char* signature)
+    {
+        const auto start = src.find(signature);
+        return start == std::string::npos ? std::string() : src.substr(start, src.find("\n}\n", start) - start);
+    };
+    // The copy sits one block deeper than the front, so both compare with white space collapsed.
+    const std::string front = CollapseWhiteSpace(bodyOf("float GE_SampleSceneShadow("));
+    const std::string enter = CollapseWhiteSpace(bodyOf("float GE_SampleShadowWhereLightEnters("));
+    ASSERT_FALSE(front.empty());
+    ASSERT_FALSE(enter.empty());
+
+    // From the blend flag to the end of the blend band's block.
+    const auto blendBlock = [](const std::string& body)
+    {
+        const auto start = body.find("bool inBlendZone = false;");
+        const auto end = body.find("cascadeWeight); } }", start);
+        return start == std::string::npos || end == std::string::npos ? std::string() : body.substr(start, end - start);
+    };
+    EXPECT_FALSE(blendBlock(front).empty());
+    EXPECT_EQ(blendBlock(enter), blendBlock(front));
+
+    const char* const shared[] = {
+        "float readDepth = linearDepth;",
+        "int cascadeIdx = GE_ShadowCascadeAtDepth(readDepth, ge_shadowSplits, numCascades);",
+        "shadow = mix(nextShadow, shadow, cascadeWeight);",
+        "distanceFade = GE_ShadowDistanceFade(linearDepth, ge_shadowParams.w, ge_shadowFilterParams.y);",
+        "if (shadow > 0.0 || distanceFade > 0.0)",
+        "GE_JoinTerrainAfterFade(shadow, ",
+    };
+    std::size_t previous = 0;
+    for (const char* line : shared)
+    {
+        EXPECT_NE(front.find(line), std::string::npos) << "the front: " << line;
+        const auto at = enter.find(line);
+        EXPECT_NE(at, std::string::npos) << "the copy: " << line;
+        if (at != std::string::npos)
+        {
+            EXPECT_LE(previous, at) << "the copy's order: " << line;
+            previous = at;
+        }
+    }
+}
+
+// Point and spot lights read the light through at the entry point, with the normal toward the light. A far form takes
+// each light's front shadow and reads no entry point.
+TEST(SubsurfaceShadowContract, PointAndSpotLightsReadWhereLightEntersAndAFarFormTakesTheFrontsShadow)
+{
+    const std::string clustered = CollapseWhiteSpace(ClusteredLightingSource());
+    const std::string adapter = CollapseWhiteSpace(AdapterForwardSource());
+    ASSERT_FALSE(clustered.empty() || adapter.empty());
+    for (const char* line : {"vec3 enterPos = GE_WhereLightEnters(posRel, so.geometricNormalWS);",
+                             "through *= GE_SamplePointShadow(lp, lightIdx, enterPos, -so.geometricNormalWS);",
+                             "through *= GE_SampleSpotShadow(lp, lightIdx, enterPos, -so.geometricNormalWS);",
+                             "through *= localShadow;", "dirThrough *= ge_lastSceneShadowResult;"})
+        EXPECT_NE(clustered.find(line), std::string::npos) << line;
+    EXPECT_NE(adapter.find("sunThrough *= ge_lastSceneShadowResult;"), std::string::npos);
+}
+
+// An area light reads the light through, summed over its samples, at the entry point with the normal toward the light.
+// A far form takes the light's front shadow and reads no entry point.
+TEST(SubsurfaceShadowContract, AreaLightsReadWhereLightEntersAndAFarFormTakesTheFrontsShadow)
+{
+    const std::string clustered = CollapseWhiteSpace(ClusteredLightingSource());
+    ASSERT_FALSE(clustered.empty());
+    for (const char* line : {"vec3 areaThrough = ge_lastAreaLightThrough;",
+                             "areaThrough *= GE_SampleAreaShadow(lp, lightIdx, enterPos, -so.geometricNormalWS);",
+                             "areaThrough *= areaShadow;", "totalLight += areaThrough;"})
+        EXPECT_NE(clustered.find(line), std::string::npos) << line;
 }
 
 // ── Cross-cascade blend band ──
@@ -844,4 +1015,159 @@ TEST(CascadeBlendBandContract, BandIsTheShaderFractionOfEachCascadeRangeWithNoFl
         }
         EXPECT_EQ(ShadowMapRenderFeature::CascadeBlendBand(frame, 3), 0.0f) << "the last cascade blends into nothing";
     }
+}
+
+namespace
+{
+
+std::string ReadRepoShaderSource(const char* relativePath)
+{
+#ifndef GE_RENDERER_REPO_ROOT
+    (void)relativePath;
+    return {};
+#else
+    return StripLineComments(ReadTextFile(std::filesystem::path(GE_RENDERER_REPO_ROOT) / relativePath));
+#endif
+}
+
+} // namespace
+
+// Directional shadow bias uses the unperturbed geometric normal so normal maps cannot skew the sample offset.
+// Diffuse, specular, and caustic lighting keep so.normalWS.
+TEST(ShadowGeometricNormalContract, DirectionalShadowBiasUsesGeometricNormal)
+{
+    const std::string surfaceIo = ReadRepoShaderSource("Engine/Modules/Rendering/Shaders/Includes/surface_io.glsl");
+    const std::string adapter = ReadRepoShaderSource("Engine/Modules/Rendering/Shaders/Adapters/adapter_forward.glsl");
+    const std::string clustered =
+        ReadRepoShaderSource("Engine/Modules/Rendering/Shaders/Includes/clustered_lighting.glsl");
+    const std::string terrain = ReadRepoShaderSource("Engine/Modules/CBTTerrain/Shaders/CBT/cbt_surface.glsl");
+    const std::string water = ReadRepoShaderSource("Engine/Modules/Rendering/Shaders/Water/water_shading.glsl");
+    const std::string grass =
+        ReadRepoShaderSource("Engine/Modules/TerrainGrass/Shaders/TerrainGrass/terrain_grass_surface.glsl");
+    ASSERT_FALSE(surfaceIo.empty()) << "surface_io.glsl missing";
+    ASSERT_FALSE(adapter.empty()) << "adapter_forward.glsl missing";
+    ASSERT_FALSE(clustered.empty()) << "clustered_lighting.glsl missing";
+    ASSERT_FALSE(terrain.empty()) << "cbt_surface.glsl missing";
+    ASSERT_FALSE(water.empty()) << "water_shading.glsl missing";
+    ASSERT_FALSE(grass.empty()) << "terrain_grass_surface.glsl missing";
+
+    EXPECT_NE(surfaceIo.find("vec3 geometricNormalWS;"), std::string::npos)
+        << "SurfaceOutput must declare geometricNormalWS";
+    EXPECT_NE(surfaceIo.find("o.geometricNormalWS = ge_InterpolatedNormalWS;"), std::string::npos)
+        << "DefaultSurfaceOutput must initialize geometricNormalWS from ge_InterpolatedNormalWS";
+
+    EXPECT_NE(adapter.find("dot(so.geometricNormalWS, so.geometricNormalWS) > 1e-12"), std::string::npos)
+        << "adapter_forward.glsl must guard zero-length geometricNormalWS before normalizing";
+    EXPECT_NE(adapter.find("normalize(so.geometricNormalWS)"), std::string::npos)
+        << "adapter_forward.glsl must normalize geometricNormalWS on the shading path";
+    EXPECT_NE(adapter.find(": so.normalWS;"), std::string::npos)
+        << "adapter_forward.glsl must fall back to so.normalWS when geometricNormalWS is zero-length";
+    EXPECT_NE(adapter.find("so.geometricNormalWS = -so.geometricNormalWS;"), std::string::npos)
+        << "adapter_forward.glsl must flip geometricNormalWS on back faces";
+    EXPECT_EQ(adapter.find("GE_SampleShadow(vPosRel, so.normalWS,"), std::string::npos)
+        << "adapter_forward.glsl must not pass so.normalWS into GE_SampleShadow";
+    EXPECT_NE(adapter.find("GE_SampleShadow(vPosRel, so.geometricNormalWS, viewZ, L, gl_FragCoord.xy)"),
+              std::string::npos);
+    EXPECT_NE(adapter.find("GE_SampleShadow(vPosRel, so.geometricNormalWS, linearDepthRs, Lrs, gl_FragCoord.xy)"),
+              std::string::npos);
+    EXPECT_NE(adapter.find("GE_SampleShadow(vPosRel, so.geometricNormalWS, viewZRs, Lrs, gl_FragCoord.xy)"),
+              std::string::npos);
+    EXPECT_NE(adapter.find("GE_GlassCaustic(vPosRel, so.normalWS,"), std::string::npos)
+        << "lighting caustic evaluation must keep so.normalWS";
+
+    EXPECT_EQ(clustered.find("GE_SampleShadow(posRel, so.normalWS,"), std::string::npos)
+        << "clustered_lighting.glsl must not pass so.normalWS into GE_SampleShadow";
+    EXPECT_NE(clustered.find("GE_SampleShadow(posRel, so.geometricNormalWS, linearDepth, dirL, screenPos)"),
+              std::string::npos);
+    EXPECT_NE(clustered.find("max(dot(so.normalWS, V), 0.0)"), std::string::npos)
+        << "clustered lighting BRDF must keep so.normalWS";
+    EXPECT_NE(clustered.find("GE_GlassCaustic(posRel, so.normalWS,"), std::string::npos)
+        << "clustered lighting caustic evaluation must keep so.normalWS";
+
+    // Surfaces that compute their macro geometric normal in the fragment stage publish it explicitly.
+    EXPECT_NE(terrain.find("o.geometricNormalWS = normalWS;"), std::string::npos)
+        << "cbt_surface.glsl must set geometricNormalWS to the unperturbed terrain normal";
+    EXPECT_NE(water.find("o.geometricNormalWS = NmacroTop;"), std::string::npos)
+        << "water_shading.glsl must set geometricNormalWS to the wave normal";
+    EXPECT_NE(grass.find("o.geometricNormalWS = grassNormal;"), std::string::npos)
+        << "terrain_grass_surface.glsl must set geometricNormalWS to the pre-normal-map grass normal";
+}
+
+// ── One cascade selection ──
+//
+// The cascade cull keeps each cascade's casters for the view depths that select it
+// (ShadowMapRenderFeature::CascadeReaderDepthRange). A reader that selects by another rule reads
+// casters that the cull drops, so every reader selects with GE_ShadowCascadeAtDepth.
+
+namespace
+{
+
+// True when `source` compares a depth against a split of its own: a selection rule of its own.
+bool ComparesASplit(const std::string& source)
+{
+    return std::regex_search(source, std::regex(R"(<\s*[A-Za-z_.]*[sS]hadowSplits\s*\[)"));
+}
+
+} // namespace
+
+TEST(CascadeSelectionContract, TheSurfaceTheGodRaysAndTheScreenSpaceMatchSelectByViewDepth)
+{
+    const std::string blend = ShadowCascadeBlendSource();
+    const std::string sampling = ShadowSamplingSource();
+    const std::string godRays = ReadRepoShaderSource("Engine/Modules/Rendering/Shaders/Ocean/ocean_god_ray_shadow.glsl");
+    const std::string match =
+        ReadRepoShaderSource("Engine/Modules/Rendering/Shaders/ScreenSpaceShadows/screen_space_shadow_match.comp");
+    ASSERT_FALSE(blend.empty()) << "shadow_cascade_blend.glsl missing";
+    ASSERT_FALSE(sampling.empty()) << "shadow_sampling.glsl missing";
+    ASSERT_FALSE(godRays.empty()) << "ocean_god_ray_shadow.glsl missing";
+    ASSERT_FALSE(match.empty()) << "screen_space_shadow_match.comp missing";
+
+    EXPECT_NE(blend.find("int GE_ShadowCascadeAtDepth(float linearDepth, vec4 splits, int count)"), std::string::npos);
+    EXPECT_NE(blend.find("if (linearDepth < splits[i])"), std::string::npos);
+    EXPECT_NE(sampling.find("int cascadeIdx = GE_ShadowCascadeAtDepth("), std::string::npos);
+    EXPECT_NE(godRays.find("GE_ShadowCascadeAtDepth(linearDepth, ge_shadowSplits, numCascades)"), std::string::npos);
+    EXPECT_NE(match.find("GE_ShadowCascadeAtDepth(linearDepth, Shadow.shadowSplits, cascades)"), std::string::npos);
+    EXPECT_FALSE(ComparesASplit(sampling)) << "shadow_sampling.glsl selects by a rule of its own";
+    EXPECT_FALSE(ComparesASplit(godRays)) << "ocean_god_ray_shadow.glsl selects by a rule of its own";
+    EXPECT_FALSE(ComparesASplit(match)) << "screen_space_shadow_match.comp selects by a rule of its own";
+}
+
+TEST(CascadeSelectionContract, TheSprayLightsADropletFromTheCascadeThatItsViewDepthSelects)
+{
+    // The ocean's sun visibility starts at the cascade that the view depth selects. Only a point outside that
+    // cascade's box, which lies outside the view, reads a later cascade whose box holds it.
+    const std::string visibility = ReadRepoShaderSource("Engine/Modules/Rendering/Shaders/Ocean/ocean_sun_shadow.glsl");
+    const std::string spray = ReadRepoShaderSource("Engine/Modules/Rendering/Shaders/Ocean/ocean_spray_gpu_sim.comp");
+    ASSERT_FALSE(visibility.empty()) << "ocean_sun_shadow.glsl missing";
+    ASSERT_FALSE(spray.empty()) << "ocean_spray_gpu_sim.comp missing";
+    EXPECT_NE(visibility.find("float OceanSunVisibility(vec3 world, float linearDepth)"), std::string::npos);
+    EXPECT_NE(visibility.find("for (int c = max(GE_ShadowCascadeAtDepth(linearDepth, shadowSplits, count), 0); "
+                              "c < count; ++c)"),
+              std::string::npos);
+    EXPECT_FALSE(ComparesASplit(visibility)) << "ocean_sun_shadow.glsl selects by a rule of its own";
+    EXPECT_NE(spray.find("OceanSunVisibility(world, (viewMatrix * vec4(world, 1)).z)"), std::string::npos)
+        << "a droplet takes its view depth from the camera's view matrix";
+}
+
+TEST(CascadeSelectionContract, TheWaterShadowFieldReadsTheCascadeThatItsViewDepthSelects)
+{
+    // The field's parameter block carries the view depth after its frame row, on the GPU and on the CPU.
+    const std::string field = ReadRepoShaderSource("Engine/Modules/Rendering/Shaders/Ocean/ocean_shadow_sim.comp");
+    const std::string sim = ReadRepoShaderSource("Engine/Modules/Ocean/Source/OceanShadowSim.cpp");
+    ASSERT_FALSE(field.empty()) << "ocean_shadow_sim.comp missing";
+    ASSERT_FALSE(sim.empty()) << "OceanShadowSim.cpp missing";
+    EXPECT_NE(field.find("OceanSunVisibility(world, dot(viewDepth.xyz, world) + viewDepth.w)"), std::string::npos);
+    const size_t gpuFrame = field.find("vec4 frame;");
+    const size_t gpuDepth = field.find("vec4 viewDepth;");
+    const size_t gpuInputs = field.find("ShadowInput inputs[64];");
+    ASSERT_NE(gpuDepth, std::string::npos);
+    EXPECT_LT(gpuFrame, gpuDepth);
+    EXPECT_LT(gpuDepth, gpuInputs);
+    const size_t cpuFrame = sim.find("Mathematics::Vector4 Frame;");
+    const size_t cpuDepth = sim.find("Mathematics::Vector4 ViewDepth;");
+    const size_t cpuInputs = sim.find("ShadowInputGPU Inputs[64]");
+    ASSERT_NE(cpuDepth, std::string::npos);
+    EXPECT_LT(cpuFrame, cpuDepth);
+    EXPECT_LT(cpuDepth, cpuInputs);
+    EXPECT_NE(sim.find("u.ViewDepth = "), std::string::npos);
 }

@@ -1,6 +1,7 @@
 #include "Graph/NodeColorSettings.h"
 
 #include "Editor/Settings/SettingsStore.h"
+#include "Events/Event.h"
 #include "Graph/GraphNode/GraphNodeRegistry.h"
 
 #include <nlohmann/json.hpp>
@@ -35,11 +36,26 @@ uint32_t g_BodyColor = kDefaultNodeBodyColor;
 bool g_CanvasLoaded = false;
 uint32_t g_CanvasColor = kDefaultCanvasColor;
 
+// The next read of a color loads it again.
+void Forget()
+{
+    std::lock_guard lock(g_Mutex);
+    g_Loaded = false;
+    g_BodyLoaded = false;
+    g_CanvasLoaded = false;
+}
+
+void ForgetAfterEachRepair()
+{
+    static const EventSubscription s_PreferencesRepaired = Editor::SubscribePreferencesRepaired(&Forget);
+}
+
 void LoadBodyLocked()
 {
     if (g_BodyLoaded)
         return;
 
+    ForgetAfterEachRepair();
     g_BodyLoaded = true;
     g_BodyColor = kDefaultNodeBodyColor;
 
@@ -56,6 +72,7 @@ void LoadCanvasLocked()
     if (g_CanvasLoaded)
         return;
 
+    ForgetAfterEachRepair();
     g_CanvasLoaded = true;
     g_CanvasColor = kDefaultCanvasColor;
 
@@ -135,6 +152,7 @@ void LoadLocked()
     if (g_Loaded)
         return;
 
+    ForgetAfterEachRepair();
     g_Loaded = true;
     g_Overrides.clear();
 
@@ -296,16 +314,6 @@ void ResetNodeBodyColor()
     prefs.Load(nullptr);
     prefs.Remove(kPrefKeyNodeBodyColor);
     prefs.Save(nullptr);
-}
-
-void Reload()
-{
-    std::lock_guard lock(g_Mutex);
-    g_Loaded = false;
-    g_Overrides.clear();
-    g_BodyLoaded = false;
-    g_CanvasLoaded = false;
-    LoadLocked();
 }
 } // namespace NodeColorSettings
 } // namespace GameEngine

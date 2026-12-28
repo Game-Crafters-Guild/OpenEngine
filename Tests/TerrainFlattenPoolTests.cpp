@@ -1220,7 +1220,7 @@ TEST(TerrainPoolParity, EmitsTheFixtureTheOfflineTwinIsHeldTo)
     }
     json += "\n  ]\n}\n";
 
-    // Written into the test working directory (CMAKE_BINARY_DIR); the reviewed
+    // Written into the test working directory (CMAKE_BINARY_DIR); the committed
     // copy lives beside the twin that asserts on it, at Tools/fixtures/.
     FILE* file = std::fopen("pool_parity.json", "wb");
     ASSERT_NE(file, nullptr);

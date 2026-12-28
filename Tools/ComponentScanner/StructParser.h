@@ -2,6 +2,7 @@
 
 #include "SourceWarning.h"
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -28,6 +29,17 @@ struct FieldDecl
     std::optional<std::string> Initializer;
 };
 
+// One member function as declared: the text between its parentheses and the 1-based line of its name. A destructor's
+// name starts with '~'.
+struct MethodDecl
+{
+    std::string Name;
+    std::string Params;
+    int Line = -1;
+    bool IsOverride = false; // marked `override` or `final`, so a base declares it
+    bool IsVirtual = false;  // marked `virtual`, so a function of a derived type can override it
+};
+
 struct ParsedStruct
 {
     std::string Name;
@@ -38,7 +50,13 @@ struct ParsedStruct
     int DeclLine = -1;
 
     std::vector<FieldDecl> Fields;
+    std::vector<MethodDecl> Methods;
     bool HasVirtual = false;
+
+    // The `struct` keyword and the body between the braces, as offsets into the parsed source.
+    std::size_t HeadBegin = 0;
+    std::size_t BodyBegin = 0;
+    std::size_t BodyEnd = 0;
 
     // The raw base-clause text (between ':' and '{'), e.g. "public ECS::ComponentBase".
     // Empty when the struct has no bases.
@@ -49,6 +67,23 @@ struct ParsedStruct
     // behind such a macro are invisible; the struct is skipped rather than emitted with an
     // incomplete field list.
     std::optional<std::string> UnexpandedMacro;
+
+    // The 1-based lines of the data members that are not in Fields, because the scanner cannot read their declarations: an
+    // anonymous union, a member with a type that is defined with it, one with parentheses in its type, a call of a macro, or a
+    // bit-field, which is in Fields.
+    std::vector<int> UnreadMembers;
+};
+
+// The head of a struct or class with a body, at any depth. Bases is empty without a base clause. Offset is the position
+// of its `struct` or `class` keyword in the source, and End the position after its body.
+struct TypeHead
+{
+    std::string Name;
+    std::string Bases;
+    std::size_t Offset = 0;
+    std::size_t End = 0;
+    int Line = -1;
+    bool IsTemplate = false;
 };
 
 // Lightweight C++ struct scanner over comment/literal-stripped source. Tracks namespace
@@ -61,6 +96,19 @@ namespace StructParser
 constexpr int kMaxNamespaceDepth = 256;
 
 std::vector<ParsedStruct> Parse(std::string_view source, std::vector<SourceWarning>& outWarnings);
+
+// Every struct and class with a body, also the ones that Parse leaves out: a class, a template, and a type inside
+// another type or a function body.
+std::vector<TypeHead> FindTypes(std::string_view source);
+
+// The struct or class whose keyword is at `offset`, with its members, or nullopt when none starts there. Its Namespace is
+// empty.
+std::optional<ParsedStruct> ParseType(std::string_view source, std::size_t offset);
+
+// The position of a type's name after its `struct` or `class`, which ends at `pos`: past attributes, `alignas(16)`, and
+// macros such as GAME_API and GAME_ALIGN(16). `outIsElaborated` tells that a word that looks like no macro came before the
+// name: "struct Door front" names a type and defines none, unless a base clause follows.
+std::size_t SkipToTypeName(std::string_view source, std::size_t pos, bool& outIsElaborated);
 }
 
 } // namespace GameEngine::ComponentScanner

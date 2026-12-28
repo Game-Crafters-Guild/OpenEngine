@@ -118,12 +118,12 @@ struct MarkupWorldNotes
 // a new generation and starts with none. A world's notes and revision belong to its run of
 // entity handles (World::GetEntityHandleEpoch). A world replaced by World::Clear (a scene
 // load that replaces the world, a new scene) starts a new run, since entity versions
-// restart: the world then reads as having none, and the first write drops the old ones.
+// can restart: the world then reads as having none, and the first write drops the old ones.
 // An in-place restore (World::DeserializeWorld: the undo and redo of a world snapshot
 // command, the end of a play session, a version-control revert) brings the same entities
-// back under the same handles; a snapshot of the run the world is in keeps the run, so the
-// notes stay. A snapshot from a run the world has left (the end of a play session in which
-// a scene was opened) starts a new run, and the notes read as none until restored.
+// back under the same handles and in the run of the snapshot, so the notes stay. After a play
+// session in which a scene was opened they stay too, unless something wrote a note in that
+// scene: CaptureWorld and RestoreWorld keep them in each case.
 //
 // Main thread only: the editor's tools, its debug server and scene load and save call it.
 class MarkupService

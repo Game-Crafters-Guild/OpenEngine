@@ -12,11 +12,15 @@
 namespace GameEngine::Mathematics::Float8Detail
 {
 
+class Avx2Uint32x8;
+
 /// Eight float lanes in one AVX2 register: Float8 on a build with AVX2. Each operation has the bits of
 /// the same ScalarFloat8 operation; the build turns contraction off, so no multiply and add fuse.
 /// Use Float8; name this type only to compare the two implementations.
 class Avx2Float8
 {
+    friend class Avx2Uint32x8;
+
 public:
     static constexpr std::size_t kLaneCount = 8;
 
@@ -32,6 +36,7 @@ public:
 
     private:
         friend class Avx2Float8;
+        friend class Avx2Uint32x8;
 
         explicit Mask(__m256 lanes)
             : m_Lanes(lanes)
@@ -60,6 +65,18 @@ public:
     void Store(std::span<float, kLaneCount> out) const
     {
         _mm256_storeu_ps(out.data(), m_Lanes);
+    }
+
+    /// a * b + c with one rounding in each lane. Each lane has the bits of Math::MulAdd(float, float, float).
+    static Avx2Float8 MulAdd(Avx2Float8 a, Avx2Float8 b, Avx2Float8 c)
+    {
+        return Avx2Float8(_mm256_fmadd_ps(a.m_Lanes, b.m_Lanes, c.m_Lanes));
+    }
+
+    /// The largest whole number that is not above `value`, in each lane: the bits of std::floor.
+    static Avx2Float8 Floor(Avx2Float8 value)
+    {
+        return Avx2Float8(_mm256_floor_ps(value.m_Lanes));
     }
 
     /// `value` with its sign bit flipped in each lane where bit 0 of the bit pattern of `bits` is 1.

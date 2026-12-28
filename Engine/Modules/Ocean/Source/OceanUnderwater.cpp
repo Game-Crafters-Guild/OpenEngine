@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <optional>
 #include <span>
 
 namespace GameEngine::Ocean
@@ -293,26 +294,25 @@ void FillUnderwaterParams(OceanUnderwaterParamsGPU& out, const OceanParamsGPU& p
     u.CameraPos[1] = cameraPos[1];
     u.CameraPos[2] = cameraPos[2];
 
-    // Reuse the surface DepthFogDensity from below; the w lane caps the fog reach
-    // so sky / far geometry saturate to the deep body. Scaled off the densities so
-    // strong water still reaches full extinction at the cap.
+    // The surface's DepthFogDensity from below. The w lane is the distance of a pixel with nothing behind it: far
+    // enough that the thinnest channel is fogged too, else the sky shows through it.
     u.FogDensity[0] = params.DepthFogDensity[0];
     u.FogDensity[1] = params.DepthFogDensity[1];
     u.FogDensity[2] = params.DepthFogDensity[2];
-    const float maxDensity = std::max(
-        {params.DepthFogDensity[0], params.DepthFogDensity[1], params.DepthFogDensity[2], 1e-3f});
+    const auto fullFogDistance = [](float r, float g, float b) {
+        return 8.0f / std::max(std::min({r, g, b}), 1e-3f); // e^-8 of the light is left
+    };
     const float fogStart = std::max(params.DepthFogStartDistance, 0.0f);
-    const float autoFogRange = 8.0f / maxDensity; // ~e^-8 -> fully fogged at the cap
     const float authoredFogEnd =
         params.DepthFogEndDistance > fogStart ? params.DepthFogEndDistance : 0.0f;
-    u.FogDensity[3] = authoredFogEnd > 0.0f ? authoredFogEnd : fogStart + autoFogRange;
+    u.FogDensity[3] = authoredFogEnd > 0.0f
+                          ? authoredFogEnd
+                          : fogStart + fullFogDistance(u.FogDensity[0], u.FogDensity[1], u.FogDensity[2]);
     // Clear local water must not inherit a shorter global extinction cap.
     if (authoredFogEnd == 0.0f && portalData)
         for (const auto& material : portalData->Materials)
-        {
-            const float localDensity = std::max({material.Fog.x, material.Fog.y, material.Fog.z, 1e-3f});
-            u.FogDensity[3] = std::max(u.FogDensity[3], fogStart + 8.0f / localDensity);
-        }
+            u.FogDensity[3] = std::max(
+                u.FogDensity[3], fogStart + fullFogDistance(material.Fog.x, material.Fog.y, material.Fog.z));
     u.FogFalloff[0] = fogStart;
     u.FogFalloff[1] = authoredFogEnd;
     u.FogFalloff[2] = std::max(params.DepthFogFalloffPower, 0.01f);
@@ -600,6 +600,24 @@ bool IsUnderwaterPortalInView(const OceanUnderwaterPortalData& data, const Mathe
     return false;
 }
 
+void OceanUnderwater::RequestPipelines(const Engine::Renderer::Pipeline::ViewPipelinesAhead& ahead,
+                                       Engine::Renderer::Pipeline::PipelineNeed need)
+{
+    IDevice* device = ahead.Services.GetDevice();
+    const std::optional<PipelineFormatKey> scene =
+        ahead.SingleColorTargetKey(Engine::Renderer::Pipeline::Names::Res::SceneColor);
+    if (!device || !scene || need == Engine::Renderer::Pipeline::PipelineNeed::NotNeeded)
+        return;
+    if (ahead.View.worldPaused ? !EnsurePipeline(*device) : !m_PipelineId.IsValid())
+        return;
+    // The scene copy and the composite are single-sample targets in the format of the scene colour.
+    const RenderGraph::RGAttachmentKeyInput target{0u, false, scene->ColorFormats[0], 1u};
+    const PipelineFormatKey key = RenderGraph::DeriveFormatKey(&target, 1u, TextureFormat{});
+    ahead.RequestGraphics(scene->RasterizationSamples > 1u ? m_ResolvePipelineId : m_CopyPipelineId, key, need);
+    ahead.RequestGraphics(m_PipelineId, key, need);
+    ahead.RequestGraphics(m_ShadowPipelineId, key, need);
+}
+
 bool OceanUnderwater::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d,
                                      const OceanParamsGPU& params, float submergedDepth,
                                      const OceanShapeSampleInputs& shape,
@@ -716,14 +734,13 @@ bool OceanUnderwater::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d,
     copyDesc.usage =
         static_cast<uint32_t>(TextureUsage::RenderTarget | TextureUsage::ShaderResource);
     copyDesc.debugName = "Ocean.Underwater.SceneCopy";
-    const std::string base =
-        "Ocean.Underwater.View" + std::to_string(static_cast<uint32_t>(d.View.id));
-    const std::string sceneCopyName = base + ".SceneCopy";
-    const std::string compositeName = base + ".Composite";
+    constexpr const char* kPrefix = "Ocean.Underwater.View";
+    const std::string& sceneCopyName = d.ViewName(kPrefix, ".SceneCopy");
+    const std::string& compositeName = d.ViewName(kPrefix, ".Composite");
     const RenderGraph::RGTexture sceneCopy =
         d.Frame.CreateTexture(sceneCopyName.c_str(), copyDesc);
     const RenderGraph::RGTexture compositeTarget =
-        msaa ? d.Frame.CreateTexture((base + ".CompositeColor").c_str(), copyDesc) : sceneColor;
+        msaa ? d.Frame.CreateTexture(d.ViewName(kPrefix, ".CompositeColor").c_str(), copyDesc) : sceneColor;
     if (!compositeTarget.IsValid())
         return false;
     // The snapshot and a separate composite target hold scene colour at the frame's pre-exposure.

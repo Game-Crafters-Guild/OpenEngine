@@ -7,7 +7,7 @@ struct DistanceCase
 {
     vec4 GridSizeWS;
     ivec4 ProbeCount;
-    vec4 RayDistances;  // xyz = traced hit distances; a negative distance is a miss
+    vec4 RayDistances;  // xyz = traced hit distances (>=0 hit, -1 sky miss, <=-2 single-sided back-face hit)
 };
 layout(std430, set = 0, binding = 0) readonly buffer DistanceCases
 {

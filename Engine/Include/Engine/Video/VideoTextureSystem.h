@@ -137,7 +137,8 @@ private:
     // be allowed to fire again or the reopened source would never play.
     VideoPlayerEntry& EnsureEntry(ECS::EntityHandle entity,
                                   Components::VideoTextureComponent& comp);
-    void LoadPlayer(VideoPlayerEntry& entry, const Components::VideoTextureComponent& comp);
+    void LoadPlayer(VideoPlayerEntry& entry, ECS::EntityHandle entity,
+                    const Components::VideoTextureComponent& comp);
     // Create or re-create the entry's GPU texture when the source's dimensions or
     // decode format change. False when no usable texture exists.
     bool EnsureFrameTexture(VideoPlayerEntry& entry);

@@ -3,6 +3,7 @@
 #include "Particles/ParticleParameterAccess.h"
 #include "Particles/Processors/ParticleEventProcessor.h"
 #include "Particles/Processors/ParticleTrailProcessor.h"
+#include "../Processors/ParticleAnchorPlace.h"
 #include "../Processors/ParticleProcessorOptions.h"
 
 #include <algorithm>
@@ -23,6 +24,23 @@ ParticleChannelMask ParameterDriverChannels(const ParticleProcessorInstance& pro
         const auto& input = *ParticleParameterPointer<ParticleValueInput>(processor.Parameters.data(), *parameter.Field);
         mask |= DriverChannels(input.Driver); });
     return mask;
+}
+
+// The target slots that `processor` follows, or that its curves measure a distance to. A curve input that is hidden,
+// because no value is a curve, names none.
+uint32 ProcessorTargetSlots(const ParticleProcessorInstance& processor)
+{
+    const void* parameters = processor.Parameters.data();
+    uint32 slots = processor.Descriptor->TargetSlots ? processor.Descriptor->TargetSlots(parameters) : 0u;
+    ForEachParticleParameter(*processor.Descriptor, [&](const ParticleParameter& parameter)
+                             {
+        const auto& field = *parameter.Presentation;
+        if (field.Kind != ParticleParameterKind::ValueInput || (field.Visible && !field.Visible(parameters)))
+            return;
+        const auto& input = *ParticleParameterPointer<ParticleValueInput>(parameters, *parameter.Field);
+        if (const auto anchor = AnchorOfDriver(input.Driver))
+            slots |= AnchorTargetSlots(*anchor); });
+    return slots;
 }
 
 ParticleChannelMask ProcessorChannels(const ParticleProcessorInstance& processor)
@@ -70,6 +88,8 @@ std::vector<CompiledProcessor>* StageList(CompiledPhase& phase, const ParticlePr
 
 ParticleChannelMask DriverChannels(ParticleDriver driver)
 {
+    if (AnchorOfDriver(driver))
+        return ChannelBit(ParticleChannel::Position);
     switch (driver)
     {
     case ParticleDriver::NormalizedAge:
@@ -132,6 +152,7 @@ std::shared_ptr<const CompiledParticleStack> CompileParticleStack(std::shared_pt
                 continue;
             const auto& descriptor = *processor.Descriptor;
             channels |= ProcessorChannels(processor);
+            stack->TargetSlots |= ProcessorTargetSlots(processor);
             switch (descriptor.Role)
             {
             case ParticleProcessorRole::Emission:
@@ -155,15 +176,19 @@ std::shared_ptr<const CompiledParticleStack> CompileParticleStack(std::shared_pt
                 rule.Bit = rules++;
                 rule.DestinationPhase = stack->PhaseIndex(parameters.Destination);
                 rule.EventName = parameters.EventName[0] ? HashStringId(parameters.EventName) : 0;
-                if (parameters.Trigger == ParticleEventTrigger::Distance)
+                const auto trigger = parameters.Trigger;
+                if (trigger == ParticleEventTrigger::Distance)
                     channels |= ChannelBits(ParticleChannel::Distance, ParticleChannel::PreviousDistance);
-                compiledPhase.Rules[static_cast<uint32>(parameters.Trigger)].push_back(rule);
+                if (trigger == ParticleEventTrigger::Distance || trigger == ParticleEventTrigger::Interval)
+                    stack->HasMotionRules = true;
+                if (trigger == ParticleEventTrigger::Age || trigger == ParticleEventTrigger::PhaseAge)
+                    stack->HasAgeRules = true;
+                compiledPhase.Rules[static_cast<uint32>(trigger)].push_back(rule);
                 break;
             }
             case ParticleProcessorRole::Trail:
             {
-                const auto& trail = processor.Params<ParticleTrailParameters>();
-                stack->Trail.Points = stack->HasTrails ? std::max(stack->Trail.Points, trail.Points) : trail.Points;
+                stack->TrailPoints = std::max(stack->TrailPoints, processor.Params<ParticleTrailParameters>().Points);
                 stack->HasTrails = true;
                 [[fallthrough]];
             }

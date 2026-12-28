@@ -154,9 +154,8 @@ class CBTUpdateSystem : public ECS::ISystem
     uint32 m_SphereForceEvalFrames = 0;
 
     // Identity of the active spherical planet last seen. When it changes to a different planet or to
-    // none (the planet was deleted, or its domain left Spherical), TerrainService::ResetPlanetSculpt
-    // drops the planet layers, so the next planet does not take the old planet's sculpt. Invalid until
-    // a spherical planet is first seen.
+    // none (the planet was deleted or switched off, or its domain left Spherical),
+    // TerrainService::DropPlanetModifierLayers drops its modifier layer. Invalid until a spherical planet is first seen.
     ECS::EntityHandle m_ActivePlanetEntity{};
 
     // The height changes taken but not yet recorded (ConsumeHeightChanges), as an OR. They re-arm each frame and

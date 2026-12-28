@@ -40,15 +40,16 @@ VkQueue FakeQueue()
     return reinterpret_cast<VkQueue>(static_cast<uintptr_t>(0xC0FFEE));
 }
 
-VkSemaphore FakeTimelineSemaphore()
+// Another semaphore for each timeline, so a test sees a wait on the wrong one.
+VkSemaphore FakeTimelineSemaphore(uint64_t timelineId)
 {
-    return reinterpret_cast<VkSemaphore>(static_cast<uintptr_t>(0x5E4A));
+    return reinterpret_cast<VkSemaphore>(static_cast<uintptr_t>(0x5E4A00 + timelineId));
 }
 
 // QueueSubmitContext owns a mutex, so it is neither copyable nor movable: bind in place.
 void BindTestQueue(QueueSubmitContext& ctx, uint64_t timelineId = 7)
 {
-    ctx.Bind(FakeQueue(), SemaphoreHandle(timelineId), FakeTimelineSemaphore());
+    ctx.Bind(FakeQueue(), SemaphoreHandle(timelineId), FakeTimelineSemaphore(timelineId));
 }
 
 // Releases every worker at once, so the threads genuinely overlap instead of running to
@@ -448,51 +449,95 @@ TEST(VulkanQueueSubmitContext, ConcurrentUploadPublishesKeepTheHighestValue)
             // Each thread publishes its values high to low, so most publishes arrive below the
             // current maximum.
             for (int i = kSubmitsPerThread; i > 0; --i)
-                ctx.PublishUpload(static_cast<uint64_t>(i) * kThreads + static_cast<uint64_t>(t));
+                ctx.PublishUpload(UploadKind::Buffer, static_cast<uint64_t>(i) * kThreads + static_cast<uint64_t>(t));
         });
     }
     gate.ReleaseWhenAllReady(kThreads);
     for (std::thread& worker : workers)
         worker.join();
 
-    EXPECT_EQ(ctx.LatestUpload(), static_cast<uint64_t>(kSubmitsPerThread) * kThreads + (kThreads - 1));
+    EXPECT_EQ(ctx.LatestUpload(UploadKind::Buffer), static_cast<uint64_t>(kSubmitsPerThread) * kThreads + (kThreads - 1));
+    EXPECT_EQ(ctx.LatestUpload(UploadKind::Texture), 0ull) << "a buffer upload is no texture upload";
 }
 
-// One wait covers every later submit on the same queue. A queue that already waited on the
-// latest upload adds no wait; a newer upload asks for one more.
-TEST(VulkanQueueSubmitContext, AQueueWaitsOncePerNewUpload)
+// The uploads that a submit on `waiter` waits on, taken as a successful submit takes them.
+UploadWaits TakeUploadWaits(QueueSubmitContext& waiter, const QueueSubmitContext& buffers,
+                            const QueueSubmitContext* textures)
 {
-    QueueSubmitContext uploadQueue;
-    BindTestQueue(uploadQueue, 3);
-    QueueSubmitContext graphicsQueue;
-    BindTestQueue(graphicsQueue);
+    const UploadWaits waits = OwedUploadWaits(waiter, buffers, textures);
+    waiter.NoteUploadsWaited(waits);
+    return waits;
+}
 
-    EXPECT_EQ(graphicsQueue.UploadWaitFor(uploadQueue.LatestUpload()), 0ull) << "no upload yet";
+// One wait covers every later submit on the same queue. A queue that already waited on the latest upload adds no wait;
+// a newer upload of either kind asks for one more.
+TEST(VulkanQueueSubmitContext, AQueueWaitsOncePerNewUploadOfEachKind)
+{
+    QueueSubmitContext transfer;
+    BindTestQueue(transfer, 3);
+    QueueSubmitContext graphics;
+    BindTestQueue(graphics, 7);
+    QueueSubmitContext compute;
+    BindTestQueue(compute, 9);
+    EXPECT_TRUE(TakeUploadWaits(compute, transfer, &graphics).Empty()) << "no upload yet";
 
-    uploadQueue.PublishUpload(4);
-    EXPECT_EQ(graphicsQueue.UploadWaitFor(uploadQueue.LatestUpload()), 4ull);
-    graphicsQueue.NoteUploadWaited(4);
-    EXPECT_EQ(graphicsQueue.UploadWaitFor(uploadQueue.LatestUpload()), 0ull) << "the queue is already past it";
+    transfer.PublishUpload(UploadKind::Buffer, 4);
+    const UploadWaits buffer = TakeUploadWaits(compute, transfer, &graphics);
+    ASSERT_EQ(buffer.Size(), 1u);
+    EXPECT_EQ(buffer[0].Semaphore, transfer.TimelineSemaphore());
+    EXPECT_EQ(buffer[0].Value, 4ull);
 
-    uploadQueue.PublishUpload(5);
-    EXPECT_EQ(graphicsQueue.UploadWaitFor(uploadQueue.LatestUpload()), 5ull);
+    // A video uploads its texture once for each of its frames.
+    for (const uint64_t upload : {10ull, 11ull, 12ull})
+    {
+        graphics.PublishUpload(UploadKind::Texture, upload);
+        const UploadWaits texture = TakeUploadWaits(compute, transfer, &graphics);
+        ASSERT_EQ(texture.Size(), 1u);
+        EXPECT_EQ(texture[0].Semaphore, graphics.TimelineSemaphore());
+        EXPECT_EQ(texture[0].Value, upload);
+        EXPECT_TRUE(TakeUploadWaits(compute, transfer, &graphics).Empty()) << "the queue is already past it";
+    }
+
+    transfer.PublishUpload(UploadKind::Buffer, 5);
+    graphics.PublishUpload(UploadKind::Texture, 13);
+    EXPECT_EQ(OwedUploadWaits(compute, transfer, &graphics).Size(), 2u);
+    EXPECT_EQ(OwedUploadWaits(compute, transfer, &graphics).Size(), 2u) << "a submit that failed waited on nothing";
+}
+
+// A queue runs its own texture uploads in order, also when the compute role has no queue of its own. A submit that
+// reads no uploaded texture passes no texture queue.
+TEST(VulkanQueueSubmitContext, AQueueDoesNotWaitOnItsOwnTextureUploads)
+{
+    QueueSubmitContext transfer;
+    BindTestQueue(transfer, 3);
+    QueueSubmitContext graphics;
+    BindTestQueue(graphics);
+    graphics.PublishUpload(UploadKind::Texture, 6);
+
+    EXPECT_TRUE(OwedUploadWaits(graphics, transfer, &graphics).Empty()) << "compute runs on the graphics queue";
+    EXPECT_TRUE(OwedUploadWaits(transfer, transfer, nullptr).Empty()) << "a transfer submit reads no texture";
 }
 
 // A rebuild restarts every timeline at 0. A latest upload or a waited value carried across it
 // would make the next submit wait on a value the new timeline never reaches, or skip a needed wait.
 TEST(VulkanQueueSubmitContext, RebindResetsTheUploadValues)
 {
-    QueueSubmitContext ctx;
-    BindTestQueue(ctx);
-    ctx.PublishUpload(12);
-    ctx.NoteUploadWaited(12);
+    for (const UploadKind kind : {UploadKind::Buffer, UploadKind::Texture})
+    {
+        QueueSubmitContext ctx;
+        BindTestQueue(ctx);
+        ctx.PublishUpload(kind, 12);
+        UploadWaits waits;
+        waits.PushBack({kind, ctx.TimelineSemaphore(), 12});
+        ctx.NoteUploadsWaited(waits);
 
-    ctx.Unbind();
-    EXPECT_EQ(ctx.LatestUpload(), 0ull);
+        ctx.Unbind();
+        EXPECT_EQ(ctx.LatestUpload(kind), 0ull);
 
-    BindTestQueue(ctx, 9);
-    EXPECT_EQ(ctx.LatestUpload(), 0ull);
-    EXPECT_EQ(ctx.UploadWaitFor(1), 1ull) << "the waited value must restart with the timeline";
+        BindTestQueue(ctx, 9);
+        EXPECT_EQ(ctx.LatestUpload(kind), 0ull);
+        EXPECT_EQ(ctx.UploadWaitFor(kind, 1), 1ull) << "the waited value must restart with the timeline";
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -524,7 +569,7 @@ using ContextsByRole = std::array<const QueueSubmitContext*, kQueueRoleCount>;
 
 void BindContext(QueueSubmitContext& ctx, uintptr_t queue, uint64_t timelineId)
 {
-    ctx.Bind(reinterpret_cast<VkQueue>(queue), SemaphoreHandle(timelineId), FakeTimelineSemaphore());
+    ctx.Bind(reinterpret_cast<VkQueue>(queue), SemaphoreHandle(timelineId), FakeTimelineSemaphore(timelineId));
 }
 
 void SubmitTimes(QueueSubmitContext& ctx, int times)
@@ -533,11 +578,12 @@ void SubmitTimes(QueueSubmitContext& ctx, int times)
         ctx.SubmitAndSignal([](uint64_t) { return true; });
 }
 
-// What VulkanDevice::NextSubmitTagsLocked forecasts for a destruction requested now.
+// What VulkanDevice::NextSubmitTagsLocked forecasts for a destruction requested now. The tags await the frame's
+// end, so a test closes them as the BeginFrame sweep does before it asks Retires.
 QueueRetireTags NextSubmitTags(const ContextsByRole& byRole)
 {
     return {byRole[kGraphicsRole]->LastSignalled() + 1, byRole[kComputeRole]->LastSignalled() + 1,
-            byRole[kTransferRole]->LastSignalled() + 1};
+            byRole[kTransferRole]->LastSignalled() + 1, /*awaitsFrameEnd=*/true};
 }
 
 // The defective pairing, spelled out: completion read from the timeline named after the ROLE,
@@ -577,8 +623,9 @@ TEST(VulkanQueueRetireTracking, RoleSpaceCompletionNeverRetiresOnceAnAliasedQueu
     QueueTimelineCompletions completions;
     completions.Add(SemaphoreHandle(kGraphicsTimelineId), 5); // GPU has drained everything
 
-    const QueueRetireTags tags = NextSubmitTags(byRole);
+    QueueRetireTags tags = NextSubmitTags(byRole);
     const QueueTimelineProgress roleSpace = RoleSpaceCompletionPairing(byRole, completions);
+    roleSpace.CloseFrame(tags);
 
     // Named rather than left as a bare negation: the compute and transfer clauses compare a
     // counter nothing signals against a count that only grows.
@@ -601,8 +648,9 @@ TEST(VulkanQueueRetireTracking, AliasedRolesRetireAgainstTheQueueTheyRunOn)
     QueueTimelineCompletions completions;
     completions.Add(SemaphoreHandle(kGraphicsTimelineId), 5);
 
-    const QueueRetireTags tags = NextSubmitTags(byRole);
+    QueueRetireTags tags = NextSubmitTags(byRole);
     const QueueTimelineProgress progress = SampleQueueProgress(byRole, completions);
+    progress.CloseFrame(tags);
 
     EXPECT_EQ(progress.computeCompleted, 5ull) << "the compute clause must read the queue compute runs on";
     EXPECT_TRUE(progress.Retires(tags))
@@ -652,7 +700,8 @@ TEST(VulkanQueueRetireTracking, SharedComputeTransferFamilyRetiresAgainstTheShar
     completions.Add(SemaphoreHandle(kGraphicsTimelineId), 3);
     completions.Add(SemaphoreHandle(kComputeTimelineId), 4);
 
-    const QueueRetireTags tags = NextSubmitTags(byRole);
+    QueueRetireTags tags = NextSubmitTags(byRole);
+    SampleQueueProgress(byRole, completions).CloseFrame(tags);
 
     EXPECT_FALSE(RoleSpaceCompletionPairing(byRole, completions).Retires(tags))
         << "instrument check: the transfer clause must be the one that fails";
@@ -756,4 +805,53 @@ TEST(VulkanQueueRetireTracking, DrainedQueueDoesNotRetireAnEntryQueuedAfterTheSa
     // Queued before the sample, for a submit that never came: the drained queue frees it.
     EXPECT_TRUE(progress.Retires({8, 0, 0}));
     EXPECT_TRUE(progress.Retires({7, 0, 0}));
+}
+
+// A destroy during declare: a per-view flush replaces a buffer that passes declared earlier in the frame still
+// bind. Those passes record into every submit of the frame, and a frame with async compute submits to each queue
+// twice. The sweep of the next BeginFrame holds the object until the frame's last submit on each queue is complete.
+TEST(VulkanQueueRetireTracking, ADestroyDuringDeclareOutlivesEverySubmitOfItsFrame)
+{
+    ContextStorage storage;
+    BindContext(storage[0], 0xC0FFEE, kGraphicsTimelineId);
+    BindContext(storage[1], 0xBEEF, kComputeTimelineId);
+    BindContext(storage[2], 0xFEED, kTransferTimelineId);
+    const ContextsByRole byRole = {&storage[0], &storage[1], &storage[2]};
+    SubmitTimes(storage[0], 3); // the frames before
+
+    // Declare, then record and submit: graphics 4, compute 1, graphics 5, compute 2. Every submit reads the object.
+    QueueRetireTags tags = NextSubmitTags(byRole);
+    SubmitTimes(storage[0], 1);
+    SubmitTimes(storage[1], 1);
+    SubmitTimes(storage[0], 1);
+    SubmitTimes(storage[1], 1);
+
+    // The next BeginFrame: the GPU has finished graphics 4 and compute 1, and runs graphics 5 and compute 2.
+    QueueTimelineCompletions running;
+    running.Add(SemaphoreHandle(kGraphicsTimelineId), 4);
+    running.Add(SemaphoreHandle(kComputeTimelineId), 1);
+    running.Add(SemaphoreHandle(kTransferTimelineId), 0);
+    const QueueTimelineProgress atNextFrame = SampleQueueProgress(byRole, running);
+    atNextFrame.CloseFrame(tags);
+    EXPECT_FALSE(atNextFrame.Retires(tags))
+        << "the sweep freed the object while the frame's second graphics submit still reads it";
+
+    // A later sweep: graphics 5 is complete, and compute 2 still runs. No graphics submit waits on compute 2.
+    QueueTimelineCompletions computeRuns;
+    computeRuns.Add(SemaphoreHandle(kGraphicsTimelineId), 5);
+    computeRuns.Add(SemaphoreHandle(kComputeTimelineId), 1);
+    computeRuns.Add(SemaphoreHandle(kTransferTimelineId), 0);
+    const QueueTimelineProgress graphicsDone = SampleQueueProgress(byRole, computeRuns);
+    graphicsDone.CloseFrame(tags);
+    EXPECT_FALSE(graphicsDone.Retires(tags))
+        << "the sweep freed the object while the frame's second compute submit still reads it";
+
+    // A later sweep, with compute 2 complete and no submit after the frame.
+    QueueTimelineCompletions complete;
+    complete.Add(SemaphoreHandle(kGraphicsTimelineId), 5);
+    complete.Add(SemaphoreHandle(kComputeTimelineId), 2);
+    complete.Add(SemaphoreHandle(kTransferTimelineId), 0);
+    const QueueTimelineProgress later = SampleQueueProgress(byRole, complete);
+    later.CloseFrame(tags);
+    EXPECT_TRUE(later.Retires(tags)) << "the object never retires after its frame is complete";
 }

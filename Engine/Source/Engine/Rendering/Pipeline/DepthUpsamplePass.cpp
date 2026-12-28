@@ -1,11 +1,12 @@
 #include "Engine/Rendering/Pipeline/DepthUpsamplePass.h"
 
+#include "Engine/Rendering/TextureService.h"
 #include "Logger/Logger.h"
-#include "Rendering/Core/NamedDescriptorWriter.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/Materials/MaterialHelper.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 
+#include <span>
 #include <utility>
 
 namespace GameEngine::Engine::Renderer::Pipeline
@@ -55,6 +56,11 @@ bool DepthUpsamplePass::LoadVariant(IDevice& device, const char* package, const 
     std::string err;
     MaterialHelper::ApplyShaderMetaToGraphicsDesc(device, *out.Meta, gd, MaterialBuilder::MergeMode::Auto,
                                                   {true, 128}, patchLayout, &err);
+    uint32_t depthBinding = 0;
+    DescriptorType depthType{};
+    out.DepthBinding.reset();
+    if (TryGetSet0BindingByName(*out.Meta, "uDepth", depthBinding, depthType))
+        out.DepthBinding = depthBinding;
     out.PipelineId = device.InternGraphicsPipeline(std::move(gd));
     return out.PipelineId.IsValid();
 }
@@ -63,8 +69,6 @@ bool DepthUpsamplePass::EnsureLoaded(IDevice* device, bool multisampledSource)
 {
     if (device == nullptr)
         return false;
-    if (!m_Sampler.IsValid())
-        m_Sampler = device->CreateSampler(SamplerDesc::MaterialLinearClamp("DepthUpsample.Clamp"));
     if (!m_SingleSample.PipelineId.IsValid() &&
         !LoadVariant(*device, "Shaders/taau_depth_upsample.shaderpkg", "DepthUpsample", m_SingleSample))
         return false;
@@ -74,7 +78,7 @@ bool DepthUpsamplePass::EnsureLoaded(IDevice* device, bool multisampledSource)
     return true;
 }
 
-void DepthUpsamplePass::Declare(RenderGraph::RGFrame& frame,
+void DepthUpsamplePass::Declare(TextureService& textures, RenderGraph::RGFrame& frame,
                                 RenderGraph::RGTexture internalDepth,
                                 RenderGraph::RGTexture outputDepth, uint32_t outWidth,
                                 uint32_t outHeight, const std::string& passName)
@@ -85,6 +89,9 @@ void DepthUpsamplePass::Declare(RenderGraph::RGFrame& frame,
     const Variant& variant = multisampled ? m_Multisampled : m_SingleSample;
     if (!variant.PipelineId.IsValid())
         return;
+    // The texture service owns the sampler: the pass never destroys it.
+    if (!m_Sampler.IsValid())
+        m_Sampler = textures.GetSampler(SamplerPreset::LinearClamp);
 
     frame.AddPass(
         passName.c_str(), Rendering::PassPhase::kDefault,
@@ -109,22 +116,24 @@ void DepthUpsamplePass::Declare(RenderGraph::RGFrame& frame,
                             static_cast<float>(outHeight));
             cl->SetScissor(0, 0, outWidth, outHeight);
 
-            auto ds = dev->CreateDescriptorSet(variant.Set0Desc);
+            if (!variant.DepthBinding)
             {
-                NamedDescriptorWriter wd(dev, ds, *variant.Meta, 0);
-                if (!wd.TryAddCombinedImageSampler("uDepth", depthTex, m_Sampler))
+                if (!m_WarnedBindingMismatch)
                 {
-                    if (!m_WarnedBindingMismatch)
-                    {
-                        m_WarnedBindingMismatch = true;
-                        Logger::Log::Error(
-                            "DepthUpsamplePass: descriptor name mismatch vs the depth copy "
-                            "shader's reflection — pass skipped");
-                    }
-                    return;
+                    m_WarnedBindingMismatch = true;
+                    Logger::Log::Error(
+                        "DepthUpsamplePass: descriptor name mismatch vs the depth copy "
+                        "shader's reflection — pass skipped");
                 }
-                wd.Flush();
+                return;
             }
+            // The device keeps the set while the depth stays the same.
+            const DescriptorWrite write{.Binding = *variant.DepthBinding,
+                                        .Type = DescriptorType::CombinedImageSampler,
+                                        .Texture = depthTex,
+                                        .Sampler = m_Sampler};
+            const DescriptorSetHandle ds = dev->GetOrCreateDescriptorSet(
+                variant.Set0Desc.layout, std::span<const DescriptorWrite>(&write, 1), variant.Set0Desc.debugName);
             const PipelineHandle pipe = ctx.GetOrCreatePipelineVariant(variant.PipelineId);
             if (!pipe.IsValid())
                 return;

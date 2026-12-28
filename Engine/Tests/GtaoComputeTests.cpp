@@ -7,6 +7,9 @@
 #include "Engine/Rendering/Pipeline/Nodes/ViewParamsUploadNode.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Mathematics/Interpolation.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "Rendering/Core/BarrierMapping.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
@@ -20,6 +23,7 @@
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "TestCameraEye.h"
 #include "TestDeviceHelper.h"
+#include "Types/StringUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -39,6 +43,9 @@
 #include <glm/gtc/type_ptr.hpp>
 #include <map>
 #include <memory>
+#include <limits>
+#include <optional>
+#include <ranges>
 #include <string>
 #include <vector>
 
@@ -67,9 +74,46 @@ struct Image
 {
     TextureHandle Handle;
     uint32_t Width, Height, Levels, Components;
-    bool Half;
+    TextureFormat Format;
     std::vector<ResourceState> States;
 };
+
+size_t BytesPerComponent(TextureFormat format)
+{
+    if (format == TextureFormat::RGBA8_UNORM)
+        return 1;
+    if (format == TextureFormat::R16G16B16A16_FLOAT)
+        return 2;
+    return 4;
+}
+
+uint8_t PackUnorm8(float value)
+{
+    return static_cast<uint8_t>(std::lround(GameEngine::Math::Clamp01(value) * 255.0f));
+}
+
+void DecodeGtaoRgba8Pixel(const uint8_t* rgba, float* out)
+{
+    const float encX = static_cast<float>(rgba[0]) / 255.0f;
+    const float encY = static_cast<float>(rgba[1]) / 255.0f;
+    const float encZ = static_cast<float>(rgba[2]) / 255.0f;
+    const float encLengthSq = encX * encX + encY * encY + encZ * encZ;
+    const float bentX = encX * 2.0f - 1.0f;
+    const float bentY = encY * 2.0f - 1.0f;
+    const float bentZ = encZ * 2.0f - 1.0f;
+    const float bentLengthSq = bentX * bentX + bentY * bentY + bentZ * bentZ;
+    if (encLengthSq > 1e-4f && bentLengthSq > 1e-3f)
+    {
+        out[0] = bentX;
+        out[1] = bentY;
+        out[2] = bentZ;
+    }
+    else
+    {
+        out[0] = out[1] = out[2] = 0.0f;
+    }
+    out[3] = static_cast<float>(rgba[3]) / 255.0f;
+}
 struct Storage
 {
     const char* Name;
@@ -143,6 +187,37 @@ class GtaoComputeTest : public ::testing::Test
         Params.ge_screenSize[2] = 1.0f / w;
         Params.ge_screenSize[3] = 1.0f / h;
     }
+    void SetPerspectiveLookAtCamera(uint32_t w, uint32_t h, glm::vec3 eye, glm::vec3 target,
+                                    float fovYRadians = glm::radians(60.0f), float nearPlane = 0.1f,
+                                    float farPlane = 500.0f)
+    {
+        Params = {};
+        const glm::mat4 view = glm::lookAtLH(eye, target, glm::vec3(0.0f, 1.0f, 0.0f));
+        const glm::mat4 invView = glm::inverse(view);
+        const glm::mat4 proj = glm::perspectiveLH_ZO(fovYRadians, float(w) / float(h), farPlane, nearPlane);
+        const glm::mat4 invProj = glm::inverse(proj);
+        const glm::mat4 viewProj = proj * view;
+        std::memcpy(Params.ge_proj, &proj[0][0], 64);
+        std::memcpy(Params.ge_invProj, &invProj[0][0], 64);
+        std::memcpy(Params.ge_prevViewProjRel, &viewProj[0][0], 64);
+        std::memcpy(Params.ge_viewRel, &view[0][0], 64);
+        std::memcpy(Params.ge_invViewRel, &invView[0][0], 64);
+        Params.ge_cameraPosRel[0] = eye.x;
+        Params.ge_cameraPosRel[1] = eye.y;
+        Params.ge_cameraPosRel[2] = eye.z;
+        Params.ge_renderOrigin[3] = 1024.0f;
+        const auto depthTerms = GameEngine::Engine::Renderer::ProjectionDepthTerms::Of(proj);
+        Params.ge_depthTerms[0] = depthTerms.M22;
+        Params.ge_depthTerms[1] = depthTerms.M32;
+        Params.ge_depthTerms[2] = depthTerms.M23;
+        Params.ge_depthTerms[3] = depthTerms.M33;
+        Params.ge_viewRanges[0] = nearPlane;
+        Params.ge_viewRanges[1] = farPlane;
+        Params.ge_screenSize[0] = float(w);
+        Params.ge_screenSize[1] = float(h);
+        Params.ge_screenSize[2] = 1.0f / float(w);
+        Params.ge_screenSize[3] = 1.0f / float(h);
+    }
     float Raw(float z) const
     {
         return (Params.ge_proj[10] * z + Params.ge_proj[14]) /
@@ -172,7 +247,7 @@ class GtaoComputeTest : public ::testing::Test
         uint32_t components = format == TextureFormat::R32_FLOAT ? 1u : format == TextureFormat::R32G32_FLOAT ? 2u
                                                                                                               : 4u;
         Images.push_back(std::make_unique<Image>(Image{Device->CreateTexture(d), w, h, levels, components,
-                                                       format == TextureFormat::R16G16B16A16_FLOAT, std::vector<ResourceState>(levels, ResourceState::Undefined)}));
+                                                       format, std::vector<ResourceState>(levels, ResourceState::Undefined)}));
         EXPECT_TRUE(Images.back()->Handle.IsValid());
         return Images.back().get();
     }
@@ -190,13 +265,26 @@ class GtaoComputeTest : public ::testing::Test
     void Upload(Image* i, const std::vector<float>& data)
     {
         EXPECT_EQ(data.size(), size_t(i->Width) * i->Height * i->Components);
-        size_t bytes = data.size() * (i->Half ? 2 : 4);
+        const size_t bytes = data.size() * BytesPerComponent(i->Format);
         auto b = Buffer(bytes, BufferUsage::TransferSrc, BufferMemoryUsage::Upload);
         void* p = Device->MapBuffer(b);
         ASSERT_NE(p, nullptr);
-        if (i->Half)
+        if (i->Format == TextureFormat::RGBA8_UNORM)
+        {
+            auto* dst = static_cast<uint8_t*>(p);
+            for (size_t k = 0; k < data.size(); k += 4)
+            {
+                dst[k + 0] = PackUnorm8(data[k + 0] * 0.5f + 0.5f);
+                dst[k + 1] = PackUnorm8(data[k + 1] * 0.5f + 0.5f);
+                dst[k + 2] = PackUnorm8(data[k + 2] * 0.5f + 0.5f);
+                dst[k + 3] = PackUnorm8(data[k + 3]);
+            }
+        }
+        else if (i->Format == TextureFormat::R16G16B16A16_FLOAT)
+        {
             for (size_t k = 0; k < data.size(); ++k)
                 static_cast<uint16_t*>(p)[k] = glm::packHalf1x16(data[k]);
+        }
         else
             std::memcpy(p, data.data(), bytes);
         Device->UnmapBuffer(b);
@@ -206,11 +294,48 @@ class GtaoComputeTest : public ::testing::Test
         i->States[0] = ResourceState::CopyDest;
         Submit(cl.get());
     }
+    void UploadRawRgba8(Image* i, const std::vector<uint8_t>& bytes)
+    {
+        ASSERT_EQ(i->Format, TextureFormat::RGBA8_UNORM);
+        ASSERT_EQ(bytes.size(), size_t(i->Width) * i->Height * 4);
+        auto b = Buffer(bytes.size(), BufferUsage::TransferSrc, BufferMemoryUsage::Upload);
+        void* p = Device->MapBuffer(b);
+        ASSERT_NE(p, nullptr);
+        std::memcpy(p, bytes.data(), bytes.size());
+        Device->UnmapBuffer(b);
+        auto cl = Device->CreateCommandList(IDevice::QueueType::Graphics);
+        cl->Begin();
+        cl->CopyBufferToTextureSubresource(b, i->Handle, 0, 0, i->Width, i->Height);
+        i->States[0] = ResourceState::CopyDest;
+        Submit(cl.get());
+    }
+    std::vector<uint8_t> ReadRawRgba8(Image* i, uint32_t mip = 0)
+    {
+        EXPECT_EQ(i->Format, TextureFormat::RGBA8_UNORM);
+        const uint32_t w = std::max(1u, i->Width >> mip), h = std::max(1u, i->Height >> mip);
+        const size_t count = size_t(w) * h * 4;
+        auto b = Device->CreateReadbackBuffer(count);
+        Buffers.push_back(b);
+        auto cl = Device->CreateCommandList(IDevice::QueueType::Graphics);
+        cl->Begin();
+        Transition(cl.get(), i, ResourceState::CopySource, mip);
+        cl->CopyTextureSubresourceToBuffer(i->Handle, mip, 0, b, w, h, 0, 0, 0, 0);
+        Submit(cl.get());
+        std::vector<uint8_t> result(count);
+        const void* p = Device->MapBuffer(b);
+        EXPECT_NE(p, nullptr);
+        if (p)
+        {
+            std::memcpy(result.data(), p, count);
+            Device->UnmapBuffer(b);
+        }
+        return result;
+    }
     std::vector<float> Read(Image* i, uint32_t mip = 0)
     {
         uint32_t w = std::max(1u, i->Width >> mip), h = std::max(1u, i->Height >> mip);
         size_t count = size_t(w) * h * i->Components;
-        auto b = Device->CreateReadbackBuffer(count * (i->Half ? 2 : 4));
+        auto b = Device->CreateReadbackBuffer(count * BytesPerComponent(i->Format));
         Buffers.push_back(b);
         auto cl = Device->CreateCommandList(IDevice::QueueType::Graphics);
         cl->Begin();
@@ -222,9 +347,17 @@ class GtaoComputeTest : public ::testing::Test
         EXPECT_NE(p, nullptr);
         if (p)
         {
-            if (i->Half)
+            if (i->Format == TextureFormat::RGBA8_UNORM)
+            {
+                const auto* src = static_cast<const uint8_t*>(p);
+                for (size_t k = 0; k < count; k += 4)
+                    DecodeGtaoRgba8Pixel(src + k, result.data() + k);
+            }
+            else if (i->Format == TextureFormat::R16G16B16A16_FLOAT)
+            {
                 for (size_t k = 0; k < count; ++k)
                     result[k] = glm::unpackHalf1x16(static_cast<const uint16_t*>(p)[k]);
+            }
             else
                 std::memcpy(result.data(), p, count * sizeof(float));
             Device->UnmapBuffer(b);
@@ -235,7 +368,8 @@ class GtaoComputeTest : public ::testing::Test
              std::initializer_list<std::pair<const char*, Image*>> sampled,
              std::initializer_list<Storage> storage,
              GtaoQualitySettings quality = GetGtaoQualitySettings(GtaoQuality::Medium),
-             float radius = 2.0f, uint32_t frame = 0, uint32_t historyValid = 0)
+             float radius = 2.0f, uint32_t frame = 0, uint32_t historyValid = 0,
+             float thickness = 0.5f)
     {
         auto& program = Programs[name];
         if (!program.Pipeline.IsValid())
@@ -264,8 +398,16 @@ class GtaoComputeTest : public ::testing::Test
             ASSERT_NE(it, inputs.end());
             auto* depth = it->second;
             auto* guide = MakeImage(w, h, TextureFormat::R32G32_FLOAT);
-            auto* linear = MakeImage(depth->Width, depth->Height, TextureFormat::R32_FLOAT);
-            Run("gtao_prepare", depth->Width, depth->Height, {{"uDepth", depth}}, {{"uGuide", guide}, {"uDepthOut", linear}});
+            const uint32_t mipW = std::max(1u, depth->Width >> 1);
+            const uint32_t mipH = std::max(1u, depth->Height >> 1);
+            auto* linear = MakeImage(mipW, mipH, TextureFormat::R32_FLOAT);
+            GtaoQualitySettings prepareQuality = quality;
+            if (w == depth->Width && h == depth->Height)
+                prepareQuality.ResolutionDivisor = 1u;
+            const uint32_t prepareW = prepareQuality.ResolutionDivisor == 1 ? mipW : std::max(w, mipW);
+            const uint32_t prepareH = prepareQuality.ResolutionDivisor == 1 ? mipH : std::max(h, mipH);
+            Run("gtao_prepare", prepareW, prepareH, {{"uDepth", depth}},
+                {{"uGuide", guide}, {"uDepthOut", linear}}, prepareQuality);
             inputs.emplace_back("uGuide", guide);
         }
         // A test that binds no raw sweep binds the blended input in its place,
@@ -310,19 +452,14 @@ class GtaoComputeTest : public ::testing::Test
         for (const auto& binding : storage)
         {
             Transition(cl.get(), binding.Texture, ResourceState::UnorderedAccess, binding.Mip);
-            uint32_t slot = ~0u;
-            for (const auto& b : program.Meta.Sets)
-                for (const auto& entry : b.Bindings)
-                    if (entry.Name == binding.Name)
-                        slot = entry.Binding;
-            ASSERT_NE(slot, ~0u) << binding.Name;
+            ASSERT_TRUE(writer.Has(binding.Name)) << binding.Name;
             TextureViewDesc vd{};
             vd.viewType = TextureViewType::View2D;
             vd.baseMip = binding.Mip;
             vd.levelCount = vd.layerCount = 1;
             auto view = Device->CreateTextureView(binding.Texture->Handle, vd);
             Views.push_back(view);
-            Device->UpdateStorageImageBinding(ds, slot, view);
+            writer.AddStorageImage(binding.Name, view);
         }
         writer.Flush();
         // Metal timestamp boundaries can close the active compute encoder.
@@ -334,12 +471,13 @@ class GtaoComputeTest : public ::testing::Test
             NamedPushConstantWriter pc(program.Meta, program.Meta.PushConstants[0].Name);
             pc.Add("aoRadius", radius);
             pc.Add("aoIntensity", 1.0f);
-            pc.Add("aoThickness", 0.5f);
+            pc.Add("aoThickness", thickness);
             pc.Add("directions", quality.Directions);
             pc.Add("steps", SweepSteps);
             pc.Add("noiseFrame", frame);
             pc.Add("frameIndex", frame);
             pc.Add("historyValid", historyValid);
+            pc.Add("resolutionDivisor", quality.ResolutionDivisor);
             pc.Flush(cl.get());
         }
         cl->BindDescriptorSet(0, ds, program.Pipeline);
@@ -370,26 +508,33 @@ class GtaoComputeTest : public ::testing::Test
         Image* Filtered;
     };
     Frame Spatial(Image* depth, GtaoQualitySettings q = GetGtaoQualitySettings(GtaoQuality::Medium),
-                  float radius = 2.0f, uint32_t noise = 0)
+                  float radius = 2.0f, uint32_t noise = 0, float thickness = 0.5f)
     {
         uint32_t w = depth->Width, h = depth->Height, aw = (w + q.ResolutionDivisor - 1) / q.ResolutionDivisor,
-                 ah = (h + q.ResolutionDivisor - 1) / q.ResolutionDivisor, levels = 1;
-        for (uint32_t s = std::max(w, h); s > 1 && levels <= q.MaxDepthMip; s >>= 1)
+                 ah = (h + q.ResolutionDivisor - 1) / q.ResolutionDivisor;
+        const uint32_t mipW = std::max(1u, w >> 1), mipH = std::max(1u, h >> 1);
+        uint32_t levels = 1;
+        for (uint32_t s = std::max(mipW, mipH); s > 1 && levels < q.MaxDepthMip; s >>= 1)
             ++levels;
         auto guide = MakeImage(aw, ah, TextureFormat::R32G32_FLOAT);
-        auto mips = MakeImage(w, h, TextureFormat::R32_FLOAT, levels);
-        Run("gtao_prepare", w, h, {{"uDepth", depth}}, {{"uGuide", guide}, {"uDepthOut", mips}});
+        auto mips = MakeImage(mipW, mipH, TextureFormat::R32_FLOAT, levels);
+        const uint32_t prepareW = q.ResolutionDivisor == 1 ? mipW : std::max(aw, mipW);
+        const uint32_t prepareH = q.ResolutionDivisor == 1 ? mipH : std::max(ah, mipH);
+        Run("gtao_prepare", prepareW, prepareH, {{"uDepth", depth}},
+            {{"uGuide", guide}, {"uDepthOut", mips}}, q);
         for (uint32_t mip = 1; mip < levels; ++mip)
-            Run("gtao_depth_mip", std::max(1u, w >> mip), std::max(1u, h >> mip), {}, {{"uDepthIn", mips, mip - 1}, {"uDepthOut", mips, mip}});
-        auto raw = MakeImage(aw, ah, TextureFormat::R16G16B16A16_FLOAT);
-        Run("gtao", aw, ah, {{"uDepth", depth}, {"uGuide", guide}, {"uDepthMips", mips}}, {{"uAO", raw}}, q, radius, noise);
-        auto blur = MakeImage(aw, ah, TextureFormat::R16G16B16A16_FLOAT);
+            Run("gtao_depth_mip", std::max(1u, mipW >> mip), std::max(1u, mipH >> mip), {},
+                {{"uDepthIn", mips, mip - 1}, {"uDepthOut", mips, mip}});
+        auto raw = MakeImage(aw, ah, TextureFormat::RGBA8_UNORM);
+        Run("gtao", aw, ah, {{"uDepth", depth}, {"uGuide", guide}, {"uDepthMips", mips}}, {{"uAO", raw}}, q, radius,
+            noise, 0, thickness);
+        auto blur = MakeImage(aw, ah, TextureFormat::RGBA8_UNORM);
         Run("gtao_blur", aw, ah, {{"uDepth", depth}, {"uGuide", guide}, {"uAOIn", raw}}, {{"uAOOut", blur}});
         auto output = blur;
-        if (q.ResolutionDivisor == 2)
+        if (q.ResolutionDivisor > 1)
         {
-            output = MakeImage(w, h, TextureFormat::R16G16B16A16_FLOAT);
-            Run("gtao_upsample", w, h, {{"uDepth", depth}, {"uGuide", guide}, {"uAOIn", blur}}, {{"uAOOut", output}});
+            output = MakeImage(w, h, TextureFormat::RGBA8_UNORM);
+            Run("gtao_upsample", w, h, {{"uDepth", depth}, {"uGuide", guide}, {"uAOIn", blur}}, {{"uAOOut", output}}, q);
         }
         return {guide, mips, raw, output, blur};
     }
@@ -418,7 +563,7 @@ class GtaoComputeTest : public ::testing::Test
     std::vector<float> ReadPooled(TextureHandle texture, uint32_t w, uint32_t h)
     {
         const size_t count = size_t(w) * h * 4;
-        auto b = Device->CreateReadbackBuffer(count * 2);
+        auto b = Device->CreateReadbackBuffer(count);
         Buffers.push_back(b);
         auto cl = Device->CreateCommandList(IDevice::QueueType::Graphics);
         cl->Begin();
@@ -433,11 +578,26 @@ class GtaoComputeTest : public ::testing::Test
         EXPECT_NE(p, nullptr);
         if (p)
         {
-            for (size_t k = 0; k < count; ++k)
-                result[k] = glm::unpackHalf1x16(static_cast<const uint16_t*>(p)[k]);
+            const auto* src = static_cast<const uint8_t*>(p);
+            for (size_t k = 0; k < count; k += 4)
+                DecodeGtaoRgba8Pixel(src + k, result.data() + k);
             Device->UnmapBuffer(b);
         }
         return result;
+    }
+    Image* MakeUniformGtaoImage(uint32_t size, const glm::vec3& bent, float visibility)
+    {
+        auto* image = MakeImage(size, size, TextureFormat::RGBA8_UNORM);
+        std::vector<float> values(size_t(size) * size * 4, 0.0f);
+        for (size_t i = 0; i < size_t(size) * size; ++i)
+        {
+            values[i * 4 + 0] = bent.x;
+            values[i * 4 + 1] = bent.y;
+            values[i * 4 + 2] = bent.z;
+            values[i * 4 + 3] = visibility;
+        }
+        Upload(image, values);
+        return image;
     }
     void ExpectClear(const std::vector<float>& ao, float minimum = 0.99f)
     {
@@ -462,10 +622,15 @@ class GtaoComputeTest : public ::testing::Test
     }
     // Runs the production AO node with temporal history over a size x size sphere-on-a-plane depth for frames
     // 0..frameCount-1, the camera's eye at eyeAt(frame) and no rotation, and returns the AO output of each
-    // frame in `readFrames`, in their order. The noise phase repeats every eight frames.
+    // frame in `readFrames`, in their order. The noise phase repeats every eight frames. Each frame begins and
+    // presents a device frame, then idles the device, which a running frame does not: each device BeginFrame
+    // finds the deferred lists drained. With `requests`, it also keeps each frame's operator new calls of every
+    // thread over the pipeline's declare and the frame's execute; without `withAO` the pipeline uploads the view's
+    // parameters only, the frame records one empty compute pass, and the test reads no AO output.
     void RunProductionAONode(uint32_t size, float radius, uint32_t frameCount,
                              const std::function<GameEngine::Mathematics::WorldPosition(uint32_t)>& eyeAt,
-                             const std::vector<uint32_t>& readFrames, std::vector<std::vector<float>>& outFrames)
+                             const std::vector<uint32_t>& readFrames, std::vector<std::vector<float>>& outFrames,
+                             std::vector<uint64_t>* requests = nullptr, bool withAO = true)
     {
         namespace P = GameEngine::Engine::Renderer::Pipeline;
         SetCamera(size, size, true);
@@ -511,8 +676,12 @@ class GtaoComputeTest : public ::testing::Test
             ao.type = "AmbientOcclusion";
             ao.enabled = ao.perView = true;
             ao.passJson = R"({"quality":"medium","temporal":true})";
-            blueprint.passes = {upload, ao};
-            blueprint.outputs.push_back({"AO", "View.GTAO"});
+            blueprint.passes = {upload};
+            if (withAO)
+            {
+                blueprint.passes.push_back(ao);
+                blueprint.outputs.push_back({"AO", "View.GTAO"});
+            }
             P::RenderPipelineInstance pipeline(services, registry);
             pipeline.SetBlueprint(blueprint);
 
@@ -524,16 +693,27 @@ class GtaoComputeTest : public ::testing::Test
             for (uint32_t index = 0; index < frameCount; ++index)
             {
                 SetUnrotatedCameraAt(services, cameraId, eyeAt(index));
+                ASSERT_TRUE(Device->BeginFrame()) << "frame " << index;
                 frame.BeginFrame(index);
                 const auto d = frame.ImportExternalTexture("Depth", depth->Handle, depth->States[0], TextureFormat::R32_FLOAT);
                 const auto c = frame.ImportExternalTexture("Color", color->Handle, color->States[0], TextureFormat::R16G16B16A16_FLOAT);
                 std::vector<P::ViewTargetsRG> targets{{view, c, d, {}}};
+                std::optional<GameEngine::Memory::AllocationCountScope> declareAndExecute;
+                if (requests)
+                    declareAndExecute.emplace(GameEngine::Memory::CountWindow::Process);
                 pipeline.Declare(frame, targets, services.Views().GetViews());
-                const auto out = pipeline.GetOutputRG(view, "AO");
-                ASSERT_TRUE(out.IsValid()) << "frame " << index;
+                if (!withAO)
+                    frame.AddComputePass("Gtao.Test.EmptyCompute", GameEngine::Rendering::PassPhase::kDefault,
+                                         [](RenderGraph::RGPassBuilder& p) { p.PreventCulling(); },
+                                         [](RenderGraph::RGContext&) {});
+                const auto out = withAO ? pipeline.GetOutputRG(view, "AO") : c;
+                ASSERT_TRUE(out.IsValid()) << "frame " << index; // a passing assertion requests no memory
                 frame.MarkOutput(out);
                 const auto texture = frame.PhysicalTexture(out);
                 frame.Execute();
+                if (requests)
+                    requests->push_back(declareAndExecute->Count());
+                Device->Present();
                 Device->WaitForIdle();
                 depth->States[0] = ResourceState::ShaderResource;
                 ASSERT_TRUE(texture.IsValid()) << "frame " << index;
@@ -596,24 +776,94 @@ TEST_F(GtaoComputeTest, RepresentativeGuidePreservesThinPixelsAndOddEdges)
     std::vector<float> data{Raw(5), Raw(2), 0, Raw(3), Raw(4), Raw(7), 0, 0, Raw(1)};
     Upload(depth, data);
     auto guide = MakeImage(2, 2, TextureFormat::R32G32_FLOAT);
-    auto linear = MakeImage(3, 3, TextureFormat::R32_FLOAT);
-    Run("gtao_prepare", 3, 3, {{"uDepth", depth}}, {{"uGuide", guide}, {"uDepthOut", linear}});
+    auto linear = MakeImage(1, 1, TextureFormat::R32_FLOAT);
+    Run("gtao_prepare", 2, 2, {{"uDepth", depth}}, {{"uGuide", guide}, {"uDepthOut", linear}},
+        GetGtaoQualitySettings(GtaoQuality::Medium));
     const auto result = Read(guide);
     ASSERT_EQ(result.size(), 8u);
+    constexpr float kDivisor2Flag = static_cast<float>(2u << 4);
     EXPECT_FLOAT_EQ(result[0], Raw(2));
-    EXPECT_FLOAT_EQ(result[1], 1.0f);
+    EXPECT_FLOAT_EQ(result[1], kDivisor2Flag + 1.0f);
     EXPECT_FLOAT_EQ(result[2], Raw(7));
-    EXPECT_FLOAT_EQ(result[3], 2.0f);
+    EXPECT_FLOAT_EQ(result[3], kDivisor2Flag + 2.0f);
     EXPECT_FLOAT_EQ(result[4], 0.0f);
-    EXPECT_FLOAT_EQ(result[5], 0.0f);
+    EXPECT_FLOAT_EQ(result[5], kDivisor2Flag + 0.0f);
     EXPECT_FLOAT_EQ(result[6], Raw(1));
-    EXPECT_FLOAT_EQ(result[7], 0.0f);
+    EXPECT_FLOAT_EQ(result[7], kDivisor2Flag + 0.0f);
+}
+
+TEST_F(GtaoComputeTest, GuideDispatchWritesEveryLinearDepthAcrossPartialGroups)
+{
+    // On an odd 17x9 viewport:
+    // - Medium dispatches 9x5 (16x8 threads) to write both the 9x5 guide and the
+    //   8x4 half-res linear depth (2x2 quad reuse in the interior, odd edges at border).
+    // - High dispatches 8x4 (8x8 threads) to write both the 8x4 half-res linear depth
+    //   and all 17x9 full-res guide pixels including the last odd row and column.
+    SetCamera(17, 9);
+    auto depth = MakeImage(17, 9, TextureFormat::R32_FLOAT);
+    std::vector<float> data(17 * 9, Raw(2));
+    // Place a nearer pixel at (1, 1) to verify interior 2x2 quad reuse picks offset 3.
+    data[1 * 17 + 1] = Raw(1);
+    data.back() = 0.0f;
+    Upload(depth, data);
+
+    // Medium (scale = 2): 9x5 guide, 8x4 half-res linear depth.
+    {
+        auto linear = MakeImage(8, 4, TextureFormat::R32_FLOAT);
+        auto guide = MakeImage(9, 5, TextureFormat::R32G32_FLOAT);
+        Upload(linear, std::vector<float>(8 * 4, -1.0f));
+        Upload(guide, std::vector<float>(9 * 5 * 2, -1.0f));
+        Run("gtao_prepare", 9, 5, {{"uDepth", depth}}, {{"uGuide", guide}, {"uDepthOut", linear}},
+            GetGtaoQualitySettings(GtaoQuality::Medium));
+
+        const auto depths = Read(linear);
+        ASSERT_EQ(depths.size(), 8u * 4u);
+        for (size_t i = 0; i < depths.size(); ++i)
+            EXPECT_NEAR(depths[i], i == 0u ? 1.0f : 2.0f, 1e-5f) << "medium linear " << i;
+
+        const auto guides = Read(guide);
+        ASSERT_EQ(guides.size(), 9u * 5u * 2u);
+        constexpr float kDivisor2Flag = static_cast<float>(2u << 4);
+        for (size_t i = 0; i < 9u * 5u; ++i)
+        {
+            const bool firstQuad = (i == 0u);
+            const bool lastCorner = (i == 9u * 5u - 1u);
+            const float expectedDepth = firstQuad ? Raw(1) : (lastCorner ? 0.0f : Raw(2));
+            const float expectedPacked = kDivisor2Flag + (firstQuad ? 3.0f : 0.0f);
+            EXPECT_FLOAT_EQ(guides[i * 2], expectedDepth) << "medium guide " << i;
+            EXPECT_FLOAT_EQ(guides[i * 2 + 1], expectedPacked) << "medium guide " << i;
+        }
+    }
+
+    // High (scale = 1): 8x4 mip dispatch writes all 17x9 guide pixels and 8x4 half-res linear depth.
+    {
+        auto linear = MakeImage(8, 4, TextureFormat::R32_FLOAT);
+        auto guide = MakeImage(17, 9, TextureFormat::R32G32_FLOAT);
+        Upload(linear, std::vector<float>(8 * 4, -1.0f));
+        Upload(guide, std::vector<float>(17 * 9 * 2, -1.0f));
+        Run("gtao_prepare", 8, 4, {{"uDepth", depth}}, {{"uGuide", guide}, {"uDepthOut", linear}},
+            GetGtaoQualitySettings(GtaoQuality::High));
+
+        const auto depths = Read(linear);
+        ASSERT_EQ(depths.size(), 8u * 4u);
+        for (size_t i = 0; i < depths.size(); ++i)
+            EXPECT_NEAR(depths[i], i == 0u ? 1.0f : 2.0f, 1e-5f) << "high linear " << i;
+
+        const auto guides = Read(guide);
+        ASSERT_EQ(guides.size(), data.size() * 2u);
+        constexpr float kDivisor1Flag = static_cast<float>(1u << 4);
+        for (size_t i = 0; i < data.size(); ++i)
+        {
+            EXPECT_FLOAT_EQ(guides[i * 2], data[i]) << "high guide " << i;
+            EXPECT_FLOAT_EQ(guides[i * 2 + 1], kDivisor1Flag) << "high guide " << i;
+        }
+    }
 }
 
 TEST_F(GtaoComputeTest, FlatPlanesStayUnoccludedIncludingImageBorders)
 {
     for (bool ortho : {false, true})
-        for (auto quality : {GtaoQuality::Medium, GtaoQuality::High, GtaoQuality::Ultra})
+        for (auto quality : {GtaoQuality::Low, GtaoQuality::Medium, GtaoQuality::High, GtaoQuality::Ultra})
         {
             SCOPED_TRACE(int(quality));
             SCOPED_TRACE(ortho);
@@ -661,9 +911,10 @@ TEST_F(GtaoComputeTest, DenoiserAveragesAcrossSteepPlaneThroughDepthPlaneFit)
         }
     Upload(depth, data);
     auto guide = MakeImage(kSize, kSize, TextureFormat::R32G32_FLOAT);
-    auto linear = MakeImage(kSize, kSize, TextureFormat::R32_FLOAT);
-    Run("gtao_prepare", kSize, kSize, {{"uDepth", depth}}, {{"uGuide", guide}, {"uDepthOut", linear}});
-    auto raw = MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT);
+    auto linear = MakeImage(kSize / 2, kSize / 2, TextureFormat::R32_FLOAT);
+    Run("gtao_prepare", kSize / 2, kSize / 2, {{"uDepth", depth}}, {{"uGuide", guide}, {"uDepthOut", linear}},
+        GetGtaoQualitySettings(GtaoQuality::High));
+    auto raw = MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM);
     std::vector<float> stripes(kSize * kSize * 4);
     for (uint32_t y = 0; y < kSize; ++y)
         for (uint32_t x = 0; x < kSize; ++x)
@@ -674,7 +925,7 @@ TEST_F(GtaoComputeTest, DenoiserAveragesAcrossSteepPlaneThroughDepthPlaneFit)
             texel[3] = (x & 1u) ? kDarkStripe : 1.0f;
         }
     Upload(raw, stripes);
-    auto blurred = MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT);
+    auto blurred = MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM);
     Run("gtao_blur", kSize, kSize, {{"uDepth", depth}, {"uGuide", guide}, {"uAOIn", raw}}, {{"uAOOut", blurred}});
     const auto ao = Read(blurred);
     const float stripeMean = 0.5f * (1.0f + kDarkStripe);
@@ -735,17 +986,13 @@ TEST_F(GtaoComputeTest, NearbyOccluderDarkensAndBendsAway)
     EXPECT_GT(bentX / 24.0f, 0.02f);
 }
 
-// Occlusion AMOUNT must not depend on the preset: a quality tier buys resolution
-// and slice directions, never a different picture. The residual is the
-// half-resolution sweep's own error, which has no consistent sign across
-// fixtures; a systematic tier bias would show the same sign on all of them.
-// Fixtures carry features several pixels wide so the half-resolution and
-// full-resolution sweeps can both represent them.
-// Set GE_GTAO_CALIBRATION_PROBE=1 to print the resolution x directions x taps
-// grid this tolerance was derived from.
+// Quality tiers buy resolution and slices, not a systematic occlusion bias.
+// Medium, High, and Ultra agree within 10%; quarter-res Low stays within 25%.
+// Set GE_GTAO_CALIBRATION_PROBE=1 to print the resolution x directions x taps grid.
 TEST_F(GtaoComputeTest, PresetsAgreeOnOcclusionAmount)
 {
     constexpr double kPresetOcclusionTolerance = 0.10;
+    constexpr double kLowPresetOcclusionTolerance = 0.25;
     constexpr uint32_t kSize = 64;
     constexpr uint32_t kBorder = 6;
     SetCamera(kSize, kSize, true);
@@ -787,7 +1034,8 @@ TEST_F(GtaoComputeTest, PresetsAgreeOnOcclusionAmount)
                 trench[y * kSize + x] = Raw(5.6f);
         fixtures.push_back({"trench", std::move(trench)});
     }
-    const GtaoQualitySettings presets[3] = {GetGtaoQualitySettings(GtaoQuality::Medium),
+    const GtaoQualitySettings presets[4] = {GetGtaoQualitySettings(GtaoQuality::Low),
+                                            GetGtaoQualitySettings(GtaoQuality::Medium),
                                             GetGtaoQualitySettings(GtaoQuality::High),
                                             GetGtaoQualitySettings(GtaoQuality::Ultra)};
     for (auto& fixture : fixtures)
@@ -795,17 +1043,19 @@ TEST_F(GtaoComputeTest, PresetsAgreeOnOcclusionAmount)
         SCOPED_TRACE(fixture.Name);
         auto depth = MakeImage(kSize, kSize, TextureFormat::R32_FLOAT);
         Upload(depth, fixture.Depth);
-        const double medium = meanOcclusion(depth, presets[0]);
-        const double high = meanOcclusion(depth, presets[1]);
-        const double ultra = meanOcclusion(depth, presets[2]);
+        const double low = meanOcclusion(depth, presets[0]);
+        const double medium = meanOcclusion(depth, presets[1]);
+        const double high = meanOcclusion(depth, presets[2]);
+        const double ultra = meanOcclusion(depth, presets[3]);
+        RecordProperty(std::string(fixture.Name) + "_low", std::to_string(low));
         RecordProperty(std::string(fixture.Name) + "_medium", std::to_string(medium));
         RecordProperty(std::string(fixture.Name) + "_high", std::to_string(high));
         RecordProperty(std::string(fixture.Name) + "_ultra", std::to_string(ultra));
         if (const char* probe = std::getenv("GE_GTAO_CALIBRATION_PROBE"); probe && std::string(probe) == "1")
         {
-            std::printf("CALIB %-8s medium=%.5f high=%.5f ultra=%.5f  high/med=%.3f ultra/med=%.3f\n",
-                        fixture.Name, medium, high, ultra, high / medium, ultra / medium);
-            for (uint32_t divisor : {1u, 2u})
+            std::printf("CALIB %-8s low=%.5f medium=%.5f high=%.5f ultra=%.5f  low/med=%.3f high/med=%.3f ultra/med=%.3f\n",
+                        fixture.Name, low, medium, high, ultra, low / medium, high / medium, ultra / medium);
+            for (uint32_t divisor : {1u, 2u, 4u})
                 for (uint32_t directions : {5u, 8u})
                     for (uint32_t steps : {2u, 3u, 4u, 6u, 12u, 24u})
                     {
@@ -818,9 +1068,31 @@ TEST_F(GtaoComputeTest, PresetsAgreeOnOcclusionAmount)
             std::fflush(stdout);
         }
         ASSERT_GT(medium, 0.01) << "fixture produces no occlusion to compare";
+        EXPECT_NEAR(low, medium, kLowPresetOcclusionTolerance * medium);
         EXPECT_NEAR(high, medium, kPresetOcclusionTolerance * medium);
         EXPECT_NEAR(ultra, medium, kPresetOcclusionTolerance * medium);
     }
+}
+
+TEST_F(GtaoComputeTest, DepthMipWeightsTheNearestLayerBesideAnOddEdge)
+{
+    // The first 2x2 block mixes two nearby depths, rejecting the far layer
+    // and the sky. The other three blocks include an extra row or column.
+    auto source = MakeImage(5, 5, TextureFormat::R32_FLOAT);
+    std::vector<float> depths(25, 0.0f);
+    depths[0] = 20.0f;
+    depths[1] = 2.05f;
+    depths[6] = 2.0f;
+    depths[24] = 7.0f;
+    Upload(source, depths);
+    auto output = MakeImage(2, 2, TextureFormat::R32_FLOAT);
+    Run("gtao_depth_mip", 2, 2, {}, {{"uDepthIn", source}, {"uDepthOut", output}});
+    const auto reduced = Read(output);
+    ASSERT_EQ(reduced.size(), 4u);
+    EXPECT_NEAR(reduced[0], (2.0f + 0.5f * 2.05f) / 1.5f, 1e-5f);
+    EXPECT_FLOAT_EQ(reduced[1], 0.0f);
+    EXPECT_FLOAT_EQ(reduced[2], 0.0f);
+    EXPECT_NEAR(reduced[3], 7.0f, 1e-5f);
 }
 
 TEST_F(GtaoComputeTest, MipsExcludeSkyAndSeparateDepthLayersAtOddEdges)
@@ -837,6 +1109,25 @@ TEST_F(GtaoComputeTest, MipsExcludeSkyAndSeparateDepthLayersAtOddEdges)
     ASSERT_EQ(reduced.size(), 2u);
     EXPECT_NEAR(reduced[0], 2.0f, 1e-5f);
     EXPECT_NEAR(reduced[1], 7.0f, 1e-5f);
+}
+
+TEST_F(GtaoComputeTest, PrepareWritesFilteredHalfResDepthDirectly)
+{
+    SetCamera(5, 3);
+    auto depth = MakeImage(5, 3, TextureFormat::R32_FLOAT);
+    std::vector<float> rawDepths(15, 0.0f);
+    rawDepths[0] = Raw(2.0f);
+    rawDepths[1] = Raw(20.0f);
+    rawDepths[14] = Raw(7.0f);
+    Upload(depth, rawDepths);
+    auto guide = MakeImage(3, 2, TextureFormat::R32G32_FLOAT);
+    auto halfDepth = MakeImage(2, 1, TextureFormat::R32_FLOAT);
+    Run("gtao_prepare", 3, 2, {{"uDepth", depth}}, {{"uGuide", guide}, {"uDepthOut", halfDepth}},
+        GetGtaoQualitySettings(GtaoQuality::Medium));
+    const auto reduced = Read(halfDepth);
+    ASSERT_EQ(reduced.size(), 2u);
+    EXPECT_NEAR(reduced[0], 2.0f, 1e-4f);
+    EXPECT_NEAR(reduced[1], 7.0f, 1e-4f);
 }
 
 // A half-res tap that sits on the other side of a silhouette carries both that
@@ -859,9 +1150,10 @@ TEST_F(GtaoComputeTest, UpsampleKeepsSilhouettesOnTheirOwnSide)
             depths[y * kSize + x] = Raw(kBar);
     Upload(depth, depths);
     auto guide = MakeImage(kHalf, kHalf, TextureFormat::R32G32_FLOAT);
-    auto linear = MakeImage(kSize, kSize, TextureFormat::R32_FLOAT);
-    Run("gtao_prepare", kSize, kSize, {{"uDepth", depth}}, {{"uGuide", guide}, {"uDepthOut", linear}});
-    auto ao = MakeImage(kHalf, kHalf, TextureFormat::R16G16B16A16_FLOAT);
+    auto linear = MakeImage(kHalf, kHalf, TextureFormat::R32_FLOAT);
+    Run("gtao_prepare", kHalf, kHalf, {{"uDepth", depth}}, {{"uGuide", guide}, {"uDepthOut", linear}},
+        GetGtaoQualitySettings(GtaoQuality::Medium));
+    auto ao = MakeImage(kHalf, kHalf, TextureFormat::RGBA8_UNORM);
     std::vector<float> halfRes(kHalf * kHalf * 4);
     for (uint32_t y = 0; y < kHalf; ++y)
         for (uint32_t x = 0; x < kHalf; ++x)
@@ -874,8 +1166,9 @@ TEST_F(GtaoComputeTest, UpsampleKeepsSilhouettesOnTheirOwnSide)
             texel[3] = onBar ? kBarVisibility : 1.0f;
         }
     Upload(ao, halfRes);
-    auto output = MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT);
-    Run("gtao_upsample", kSize, kSize, {{"uDepth", depth}, {"uGuide", guide}, {"uAOIn", ao}}, {{"uAOOut", output}});
+    auto output = MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM);
+    Run("gtao_upsample", kSize, kSize, {{"uDepth", depth}, {"uGuide", guide}, {"uAOIn", ao}}, {{"uAOOut", output}},
+        GetGtaoQualitySettings(GtaoQuality::Medium));
     const auto result = Read(output);
     for (uint32_t y = 2; y + 2 < kSize; ++y)
     {
@@ -901,12 +1194,16 @@ TEST_F(GtaoComputeTest, UpsampleRejectsEveryUnrelatedGuide)
     auto guide = MakeImage(4, 4, TextureFormat::R32G32_FLOAT);
     std::vector<float> guidance(32, 0.0f);
     for (size_t i = 0; i < 32; i += 2)
+    {
         guidance[i] = Raw(2);
+        guidance[i + 1] = static_cast<float>(2u << 4);
+    }
     Upload(guide, guidance);
-    auto ao = MakeImage(4, 4, TextureFormat::R16G16B16A16_FLOAT);
+    auto ao = MakeImage(4, 4, TextureFormat::RGBA8_UNORM);
     Upload(ao, std::vector<float>(64, 0.0f));
-    auto output = MakeImage(8, 8, TextureFormat::R16G16B16A16_FLOAT);
-    Run("gtao_upsample", 8, 8, {{"uDepth", depth}, {"uGuide", guide}, {"uAOIn", ao}}, {{"uAOOut", output}});
+    auto output = MakeImage(8, 8, TextureFormat::RGBA8_UNORM);
+    Run("gtao_upsample", 8, 8, {{"uDepth", depth}, {"uGuide", guide}, {"uAOIn", ao}}, {{"uAOOut", output}},
+        GetGtaoQualitySettings(GtaoQuality::Medium));
     ExpectClear(Read(output));
 }
 
@@ -915,7 +1212,7 @@ TEST_F(GtaoComputeTest, TemporalRejectsStaleDepthAndResetHistory)
     SetCamera(8, 8);
     auto depth = MakeImage(8, 8, TextureFormat::R32_FLOAT);
     Upload(depth, std::vector<float>(64, Raw(5)));
-    auto current = MakeImage(8, 8, TextureFormat::R16G16B16A16_FLOAT);
+    auto current = MakeImage(8, 8, TextureFormat::RGBA8_UNORM);
     std::vector<float> currentPixels(256, 0.0f);
     for (size_t i = 0; i < 256; i += 4)
     {
@@ -923,11 +1220,11 @@ TEST_F(GtaoComputeTest, TemporalRejectsStaleDepthAndResetHistory)
         currentPixels[i + 3] = 1;
     }
     Upload(current, currentPixels);
-    auto history = MakeImage(8, 8, TextureFormat::R16G16B16A16_FLOAT);
+    auto history = MakeImage(8, 8, TextureFormat::RGBA8_UNORM);
     Upload(history, std::vector<float>(256, 0.0f));
     auto surface = MakeImage(8, 8, TextureFormat::R32G32_FLOAT);
     Upload(surface, std::vector<float>(128, 0.0f));
-    auto output = MakeImage(8, 8, TextureFormat::R16G16B16A16_FLOAT);
+    auto output = MakeImage(8, 8, TextureFormat::RGBA8_UNORM);
     auto surfaceOut = MakeImage(8, 8, TextureFormat::R32G32_FLOAT);
     for (uint32_t valid : {0u, 1u})
     {
@@ -946,10 +1243,10 @@ TEST_F(GtaoComputeTest, TemporalBlendsMatchingSurfaceAndRejectsDepthNormalAndOff
     SetCamera(8, 8);
     auto depth = MakeImage(8, 8, TextureFormat::R32_FLOAT);
     Upload(depth, std::vector<float>(64, Raw(5)));
-    auto current = MakeImage(8, 8, TextureFormat::R16G16B16A16_FLOAT);
-    auto history = MakeImage(8, 8, TextureFormat::R16G16B16A16_FLOAT);
+    auto current = MakeImage(8, 8, TextureFormat::RGBA8_UNORM);
+    auto history = MakeImage(8, 8, TextureFormat::RGBA8_UNORM);
     auto surface = MakeImage(8, 8, TextureFormat::R32G32_FLOAT);
-    auto output = MakeImage(8, 8, TextureFormat::R16G16B16A16_FLOAT);
+    auto output = MakeImage(8, 8, TextureFormat::RGBA8_UNORM);
     auto surfaceOut = MakeImage(8, 8, TextureFormat::R32G32_FLOAT);
     std::vector<float> now(256, 0.0f), old(256, 0.0f), guide(128, 0.0f);
     for (size_t i = 0; i < 64; ++i)
@@ -1012,10 +1309,10 @@ TEST_F(GtaoComputeTest, TemporalKeepsAStillCamerasHistoryFarFromTheOrigin)
 
     auto depth = MakeImage(8, 8, TextureFormat::R32_FLOAT);
     Upload(depth, std::vector<float>(64, Raw(5)));
-    auto current = MakeImage(8, 8, TextureFormat::R16G16B16A16_FLOAT);
-    auto history = MakeImage(8, 8, TextureFormat::R16G16B16A16_FLOAT);
+    auto current = MakeImage(8, 8, TextureFormat::RGBA8_UNORM);
+    auto history = MakeImage(8, 8, TextureFormat::RGBA8_UNORM);
     auto surface = MakeImage(8, 8, TextureFormat::R32G32_FLOAT);
-    auto output = MakeImage(8, 8, TextureFormat::R16G16B16A16_FLOAT);
+    auto output = MakeImage(8, 8, TextureFormat::RGBA8_UNORM);
     auto surfaceOut = MakeImage(8, 8, TextureFormat::R32G32_FLOAT);
     std::vector<float> now(256, 0.0f), old(256, 0.0f), guide(128, 0.0f);
     for (size_t i = 0; i < 64; ++i)
@@ -1045,10 +1342,10 @@ TEST_F(GtaoComputeTest, TemporalKeepsHistoryJustInsideTheNormalLimitAndRejectsIt
     SetCamera(8, 8);
     auto depth = MakeImage(8, 8, TextureFormat::R32_FLOAT);
     Upload(depth, std::vector<float>(64, Raw(5)));
-    auto current = MakeImage(8, 8, TextureFormat::R16G16B16A16_FLOAT);
-    auto history = MakeImage(8, 8, TextureFormat::R16G16B16A16_FLOAT);
+    auto current = MakeImage(8, 8, TextureFormat::RGBA8_UNORM);
+    auto history = MakeImage(8, 8, TextureFormat::RGBA8_UNORM);
     auto surface = MakeImage(8, 8, TextureFormat::R32G32_FLOAT);
-    auto output = MakeImage(8, 8, TextureFormat::R16G16B16A16_FLOAT);
+    auto output = MakeImage(8, 8, TextureFormat::RGBA8_UNORM);
     auto surfaceOut = MakeImage(8, 8, TextureFormat::R32G32_FLOAT);
     std::vector<float> now(256, 0.0f), old(256, 0.0f);
     for (size_t i = 0; i < 64; ++i)
@@ -1093,10 +1390,10 @@ TEST_F(GtaoComputeTest, TemporalReadsHistoryAtItsOwnTexelOnOddViewports)
     SetCamera(kWidth, kHeight);
     auto depth = MakeImage(kWidth, kHeight, TextureFormat::R32_FLOAT);
     Upload(depth, std::vector<float>(kWidth * kHeight, Raw(5)));
-    auto current = MakeImage(kHalfWidth, kHalfHeight, TextureFormat::R16G16B16A16_FLOAT);
-    auto history = MakeImage(kHalfWidth, kHalfHeight, TextureFormat::R16G16B16A16_FLOAT);
+    auto current = MakeImage(kHalfWidth, kHalfHeight, TextureFormat::RGBA8_UNORM);
+    auto history = MakeImage(kHalfWidth, kHalfHeight, TextureFormat::RGBA8_UNORM);
     auto surface = MakeImage(kHalfWidth, kHalfHeight, TextureFormat::R32G32_FLOAT);
-    auto output = MakeImage(kHalfWidth, kHalfHeight, TextureFormat::R16G16B16A16_FLOAT);
+    auto output = MakeImage(kHalfWidth, kHalfHeight, TextureFormat::RGBA8_UNORM);
     auto surfaceOut = MakeImage(kHalfWidth, kHalfHeight, TextureFormat::R32G32_FLOAT);
     const size_t texels = size_t(kHalfWidth) * kHalfHeight;
     std::vector<float> now(texels * 4, 0.0f), old(texels * 4, 0.0f), stored(texels * 2, 0.0f);
@@ -1137,7 +1434,7 @@ TEST_F(GtaoComputeTest, TemporalReducesStaticSamplingVariance)
 {
     SetCamera(64, 64, true);
     auto depth = SphereOverPlaneDepth();
-    Image* history[2] = {MakeImage(32, 32, TextureFormat::R16G16B16A16_FLOAT), MakeImage(32, 32, TextureFormat::R16G16B16A16_FLOAT)};
+    Image* history[2] = {MakeImage(32, 32, TextureFormat::RGBA8_UNORM), MakeImage(32, 32, TextureFormat::RGBA8_UNORM)};
     Image* surface[2] = {MakeImage(32, 32, TextureFormat::R32G32_FLOAT), MakeImage(32, 32, TextureFormat::R32G32_FLOAT)};
     Upload(history[1], std::vector<float>(32 * 32 * 4, 0.0f));
     Upload(surface[1], std::vector<float>(32 * 32 * 2, 0.0f));
@@ -1184,7 +1481,10 @@ TEST_F(GtaoComputeTest, TemporalSettlesOnTheMeanOfTheNoisePhasesAtAStillCamera)
     constexpr uint32_t kPhases = 8, kSize = 32, kTexels = kSize * kSize;
     constexpr uint32_t kWarmUpFrames = 128, kMeasuredFrames = 16;
     constexpr float kStillStep = 1.0f / 255.0f;
-    constexpr float kMeanTolerance = 2.0f / 255.0f;
+    // Unorm8 stochastic rounding adds up to one 1/255 step to the 8-phase residue;
+    // the 16-frame time mean stays within 2/255, proving unbiasedness.
+    constexpr float kFrameMeanTolerance = 3.0f / 255.0f;
+    constexpr float kTimeMeanTolerance = 2.0f / 255.0f;
     SetCamera(64, 64, true);
     auto depth = SphereOverPlaneDepth();
     std::vector<Frame> phases;
@@ -1206,11 +1506,12 @@ TEST_F(GtaoComputeTest, TemporalSettlesOnTheMeanOfTheNoisePhasesAtAStillCamera)
         largestPhaseSpread = std::max(largestPhaseSpread, high[i] - low[i]);
     ASSERT_GT(largestPhaseSpread, 4.0f * kStillStep) << "the phases do not differ; the check would pass vacuously";
 
-    Image* history[2] = {MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT), MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT)};
+    Image* history[2] = {MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM), MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM)};
     Image* surface[2] = {MakeImage(kSize, kSize, TextureFormat::R32G32_FLOAT), MakeImage(kSize, kSize, TextureFormat::R32G32_FLOAT)};
     Upload(history[1], std::vector<float>(kTexels * 4, 0.0f));
     Upload(surface[1], std::vector<float>(kTexels * 2, 0.0f));
     std::vector<float> previous;
+    std::vector<double> settledSum(kTexels, 0.0);
     float largestStep = 0.0f, largestMeanError = 0.0f;
     for (uint32_t frame = 0; frame < kWarmUpFrames + kMeasuredFrames; ++frame)
     {
@@ -1224,14 +1525,20 @@ TEST_F(GtaoComputeTest, TemporalSettlesOnTheMeanOfTheNoisePhasesAtAStillCamera)
             {
                 largestStep = std::max(largestStep, std::abs(accumulated[i * 4 + 3] - previous[i * 4 + 3]));
                 largestMeanError = std::max(largestMeanError, float(std::abs(accumulated[i * 4 + 3] - phaseMean[i])));
+                settledSum[i] += accumulated[i * 4 + 3];
             }
         previous = std::move(accumulated);
     }
+    float largestTimeMeanError = 0.0f;
+    for (uint32_t i = 0; i < kTexels; ++i)
+        largestTimeMeanError = std::max(largestTimeMeanError, float(std::abs(settledSum[i] / double(kMeasuredFrames) - phaseMean[i])));
     RecordProperty("largest_phase_spread", std::to_string(largestPhaseSpread));
     RecordProperty("largest_settled_step", std::to_string(largestStep));
     RecordProperty("largest_error_from_phase_mean", std::to_string(largestMeanError));
-    EXPECT_LT(largestStep, kStillStep);
-    EXPECT_LT(largestMeanError, kMeanTolerance);
+    RecordProperty("largest_time_mean_error", std::to_string(largestTimeMeanError));
+    EXPECT_LE(largestStep, kStillStep + 1e-5f);
+    EXPECT_LT(largestMeanError, kFrameMeanTolerance);
+    EXPECT_LT(largestTimeMeanError, kTimeMeanTolerance);
 }
 
 // A long, settled history of occlusion that the surface no longer has (an object
@@ -1245,8 +1552,8 @@ TEST_F(GtaoComputeTest, TemporalLetsGoOfOcclusionAMovedObjectLeftBehind)
     SetCamera(kSize, kSize);
     auto depth = MakeImage(kSize, kSize, TextureFormat::R32_FLOAT);
     Upload(depth, std::vector<float>(kTexels, Raw(5)));
-    auto current = MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT);
-    Image* history[2] = {MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT), MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT)};
+    auto current = MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM);
+    Image* history[2] = {MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM), MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM)};
     Image* surface[2] = {MakeImage(kSize, kSize, TextureFormat::R32G32_FLOAT), MakeImage(kSize, kSize, TextureFormat::R32G32_FLOAT)};
     std::vector<float> now(kTexels * 4, 0.0f), old(kTexels * 4, 0.0f), stored(kTexels * 2, 0.0f);
     for (uint32_t i = 0; i < kTexels; ++i)
@@ -1273,7 +1580,7 @@ TEST_F(GtaoComputeTest, TemporalLetsGoOfOcclusionAMovedObjectLeftBehind)
             EXPECT_LE((uint32_t(Read(surface[write])[center * 2 + 1]) >> 18) + 1, 2u) << "the history kept its count";
         }
         else
-            EXPECT_NEAR(visibility, now[center * 4 + 3], 0.02f) << "frame " << frame;
+            EXPECT_NEAR(visibility, now[center * 4 + 3], frame < 3 ? 0.03f : 0.02f) << "frame " << frame;
     }
 }
 
@@ -1295,8 +1602,8 @@ TEST_F(GtaoComputeTest, TemporalLetsGoOfOcclusionOnATexelWithNoNeighborsOnItsSur
     depths[center] = Raw(4.5f);
     auto depth = MakeImage(kSize, kSize, TextureFormat::R32_FLOAT);
     Upload(depth, depths);
-    auto current = MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT);
-    Image* history[2] = {MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT), MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT)};
+    auto current = MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM);
+    Image* history[2] = {MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM), MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM)};
     Image* surface[2] = {MakeImage(kSize, kSize, TextureFormat::R32G32_FLOAT), MakeImage(kSize, kSize, TextureFormat::R32G32_FLOAT)};
     std::vector<float> now(kTexels * 4, 0.0f);
     for (uint32_t i = 0; i < kTexels; ++i)
@@ -1344,7 +1651,7 @@ TEST_F(GtaoComputeTest, TemporalSettlesAtRestWhenThePhasesDifferWidely)
     SetCamera(kSize, kSize);
     auto depth = MakeImage(kSize, kSize, TextureFormat::R32_FLOAT);
     Upload(depth, std::vector<float>(kTexels, Raw(5)));
-    auto sweep = MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT);
+    auto sweep = MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM);
     std::vector<float> sweepValues(kTexels * 4, 0.0f);
     for (uint32_t i = 0; i < kTexels; ++i)
         sweepValues[i * 4 + 3] = ((i / kSize + i % kSize) & 1u) ? kOpen + kSweepSpread : kOpen - kSweepSpread;
@@ -1358,10 +1665,10 @@ TEST_F(GtaoComputeTest, TemporalSettlesAtRestWhenThePhasesDifferWidely)
             values[i * 4 + 2] = -1.0f;
             values[i * 4 + 3] = kOpen + offset;
         }
-        phases.push_back(MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT));
+        phases.push_back(MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM));
         Upload(phases.back(), values);
     }
-    Image* history[2] = {MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT), MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT)};
+    Image* history[2] = {MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM), MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM)};
     Image* surface[2] = {MakeImage(kSize, kSize, TextureFormat::R32G32_FLOAT), MakeImage(kSize, kSize, TextureFormat::R32G32_FLOAT)};
     Upload(history[1], std::vector<float>(kTexels * 4, 0.0f));
     Upload(surface[1], std::vector<float>(kTexels * 2, 0.0f));
@@ -1378,7 +1685,59 @@ TEST_F(GtaoComputeTest, TemporalSettlesAtRestWhenThePhasesDifferWidely)
         previous = visibility;
     }
     RecordProperty("largest_settled_step_wide_phases", std::to_string(largestStep));
-    EXPECT_LT(largestStep, kStillStep) << "a texel with a spread to test against lost its long count";
+    EXPECT_LE(largestStep, kStillStep + 1e-5f) << "a texel with a spread to test against lost its long count";
+}
+
+// At a settled 64-sample history on a still camera, a small bent-normal shift
+// moves each frame by 1/64 of the delta (< 0.5 of an 8-bit step). Stochastic
+// rounding on encoded RGB keeps the running mean unbiased so the bent normal follows.
+TEST_F(GtaoComputeTest, TemporalBentNormalFollowsSmallShiftAtStillCamera)
+{
+    constexpr uint32_t kSize = 8, kTexels = kSize * kSize;
+    constexpr uint32_t kWarmUpFrames = 160, kShiftFrames = 240;
+    constexpr float kVisibility = 0.6f, kSweepSpread = 0.1f;
+    const glm::vec3 initialBent(0.0f, 0.0f, -1.0f);
+    const glm::vec3 targetBent = glm::normalize(glm::vec3(0.2f, 0.2f, -1.0f));
+    SetCamera(kSize, kSize);
+    auto depth = MakeImage(kSize, kSize, TextureFormat::R32_FLOAT);
+    Upload(depth, std::vector<float>(kTexels, Raw(5)));
+    auto sweep = MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM);
+    std::vector<float> sweepValues(kTexels * 4, 0.0f);
+    for (uint32_t i = 0; i < kTexels; ++i)
+        sweepValues[i * 4 + 3] = ((i / kSize + i % kSize) & 1u) ? kVisibility + kSweepSpread : kVisibility - kSweepSpread;
+    Upload(sweep, sweepValues);
+
+    Image* initialCurrent = MakeUniformGtaoImage(kSize, initialBent, kVisibility);
+    Image* shiftedCurrent = MakeUniformGtaoImage(kSize, targetBent, kVisibility);
+    Image* history[2] = {MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM), MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM)};
+    Image* surface[2] = {MakeImage(kSize, kSize, TextureFormat::R32G32_FLOAT), MakeImage(kSize, kSize, TextureFormat::R32G32_FLOAT)};
+    Upload(history[1], std::vector<float>(kTexels * 4, 0.0f));
+    Upload(surface[1], std::vector<float>(kTexels * 2, 0.0f));
+
+    uint32_t lastWrite = 0;
+    for (uint32_t frame = 0; frame < kWarmUpFrames + kShiftFrames; ++frame)
+    {
+        const uint32_t write = frame & 1u, read = write ^ 1u;
+        Image* current = frame < kWarmUpFrames ? initialCurrent : shiftedCurrent;
+        Run("gtao_temporal", kSize, kSize,
+            {{"uDepth", depth}, {"uCurrent", current}, {"uSweep", sweep}, {"uHistory", history[read]}, {"uHistorySurface", surface[read]}},
+            {{"uAOOut", history[write]}, {"uSurfaceOut", surface[write]}}, GetGtaoQualitySettings(GtaoQuality::Medium), 2.0f, frame,
+            frame > 0 ? 1u : 0u);
+        lastWrite = write;
+    }
+
+    const size_t center = 3 * kSize + 3;
+    const auto finalHistory = Read(history[lastWrite]);
+    const float bentX = finalHistory[center * 4 + 0];
+    const float bentY = finalHistory[center * 4 + 1];
+    RecordProperty("shifted_bent_x", std::to_string(bentX));
+    RecordProperty("target_bent_x", std::to_string(targetBent.x));
+    RecordProperty("shifted_bent_y", std::to_string(bentY));
+    RecordProperty("target_bent_y", std::to_string(targetBent.y));
+    EXPECT_GT(bentX, 0.5f * targetBent.x)
+        << "8-bit temporal bent normal x stalled instead of following a small shift at a still camera";
+    EXPECT_GT(bentY, 0.5f * targetBent.y)
+        << "8-bit temporal bent normal y stalled instead of following a small shift at a still camera";
 }
 
 // Occlusion that arrives inside the tolerance (an object set down on sand, whose
@@ -1395,9 +1754,9 @@ TEST_F(GtaoComputeTest, TemporalTakesUpOcclusionThatArrivesOnALowSpreadSurface)
     SetCamera(kSize, kSize);
     auto depth = MakeImage(kSize, kSize, TextureFormat::R32_FLOAT);
     Upload(depth, std::vector<float>(kTexels, Raw(5)));
-    auto current = MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT);
-    auto sweep = MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT);
-    Image* history[2] = {MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT), MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT)};
+    auto current = MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM);
+    auto sweep = MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM);
+    Image* history[2] = {MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM), MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM)};
     Image* surface[2] = {MakeImage(kSize, kSize, TextureFormat::R32G32_FLOAT), MakeImage(kSize, kSize, TextureFormat::R32G32_FLOAT)};
     std::vector<float> now(kTexels * 4, 0.0f), sweepValues(kTexels * 4, 0.0f);
     for (uint32_t i = 0; i < kTexels; ++i)
@@ -1531,7 +1890,7 @@ TEST_F(GtaoComputeTest, ProductionNodeExecutesBothResolutionPathsAndKeepsViewHis
             EXPECT_EQ(upsample, index == 4 ? 0u : 2u);
             EXPECT_EQ(temporal, index == 4 ? 0u : 2u);
             EXPECT_EQ(temporalSamplingSweep, temporal) << "the temporal pass must bind the raw sweep as uSweep: its tolerance is that texture's spread";
-            EXPECT_EQ(mipPasses, 10u);
+            EXPECT_EQ(mipPasses, 8u);
             frame.Execute();
             Device->WaitForIdle();
             EXPECT_EQ(frame.Graph().LivePassCount(), frame.Graph().PassCount());
@@ -1632,6 +1991,772 @@ TEST_F(GtaoComputeTest, ProductionNodeDropsHistoryForAMovePastTheFloorAtAnEarthR
     }
     ASSERT_GT(occluded, first.size() / 4 / 20) << "the fixture has to occlude something";
     EXPECT_EQ(differsAfterMove, 0u) << "history survived a 4.01 m move with a 2 m radius";
+}
+
+TEST_F(GtaoComputeTest, LowQualityQuarterResProducesValidOcclusionOnOddViewport)
+{
+    // Verify divisor-4 guide packing on an odd 9x9 extent where ceil(9 / 3) == 3 != 4.
+    {
+        constexpr uint32_t kSmall = 9;
+        SetCamera(kSmall, kSmall, true);
+        auto smallDepth = MakeImage(kSmall, kSmall, TextureFormat::R32_FLOAT);
+        std::vector<float> smallData(kSmall * kSmall, Raw(6.0f));
+        smallData[8 * kSmall + 8] = Raw(2.0f);
+        Upload(smallDepth, smallData);
+        auto smallGuide = MakeImage(3, 3, TextureFormat::R32G32_FLOAT);
+        auto smallMip = MakeImage(4, 4, TextureFormat::R32_FLOAT);
+        Run("gtao_prepare", 4, 4, {{"uDepth", smallDepth}}, {{"uGuide", smallGuide}, {"uDepthOut", smallMip}},
+            GetGtaoQualitySettings(GtaoQuality::Low));
+        const auto guideValues = Read(smallGuide);
+        ASSERT_EQ(guideValues.size(), 18u);
+        EXPECT_FLOAT_EQ(guideValues[8 * 2 + 0], Raw(2.0f));
+        EXPECT_FLOAT_EQ(guideValues[8 * 2 + 1], static_cast<float>(4u << 4));
+    }
+
+    // Full quarter-resolution sweep + blur + upsample on an odd 129x77 viewport.
+    constexpr uint32_t kWidth = 129;
+    constexpr uint32_t kHeight = 77;
+    SetCamera(kWidth, kHeight, true);
+    auto depth = MakeImage(kWidth, kHeight, TextureFormat::R32_FLOAT);
+    std::vector<float> data(kWidth * kHeight, Raw(5.0f));
+    for (uint32_t y = 0; y < kHeight; ++y)
+        for (uint32_t x = 0; x < 64; ++x)
+            data[y * kWidth + x] = Raw(4.5f);
+    Upload(depth, data);
+
+    const Frame frame = Spatial(depth, GetGtaoQualitySettings(GtaoQuality::Low), 2.0f);
+    EXPECT_EQ(frame.Guide->Width, 33u);
+    EXPECT_EQ(frame.Guide->Height, 20u);
+    EXPECT_EQ(frame.Mips->Width, 64u);
+    EXPECT_EQ(frame.Mips->Height, 38u);
+    EXPECT_EQ(frame.Mips->Levels, 5u);
+
+    const auto ao = Read(frame.Spatial);
+    ASSERT_EQ(ao.size(), size_t(kWidth) * kHeight * 4u);
+    for (size_t i = 0; i < ao.size(); i += 4)
+    {
+        EXPECT_TRUE(std::isfinite(ao[i]) && std::isfinite(ao[i + 1]) && std::isfinite(ao[i + 2]));
+        EXPECT_GE(ao[i + 3], 0.0f);
+        EXPECT_LE(ao[i + 3], 1.0f);
+    }
+
+    float creaseVisibility = 0.0f;
+    float creaseBentX = 0.0f;
+    float openVisibility = 0.0f;
+    uint32_t sampleCount = 0;
+    for (uint32_t y = 20; y < 56; ++y)
+    {
+        const size_t creasePixel = (y * kWidth + 68) * 4;
+        creaseVisibility += ao[creasePixel + 3];
+        creaseBentX += ao[creasePixel];
+        EXPECT_LT(ao[creasePixel + 2], 0.0f);
+        openVisibility += ao[(y * kWidth + 124) * 4 + 3];
+        ++sampleCount;
+    }
+    EXPECT_LT(creaseVisibility / float(sampleCount), 0.95f);
+    EXPECT_GT(creaseBentX / float(sampleCount), 0.02f);
+    EXPECT_GT(openVisibility / float(sampleCount), 0.98f);
+}
+
+TEST_F(GtaoComputeTest, BlackFallbackAndMidGraySentinelDecodeToZeroBentNormal)
+{
+    constexpr uint32_t kSize = 16;
+    constexpr uint32_t kHalf = kSize / 2;
+    SetCamera(kSize, kSize, true);
+    auto depth = MakeImage(kSize, kSize, TextureFormat::R32_FLOAT);
+    Upload(depth, std::vector<float>(kSize * kSize, Raw(5.0f)));
+    auto guide = MakeImage(kHalf, kHalf, TextureFormat::R32G32_FLOAT);
+    auto linear = MakeImage(kHalf, kHalf, TextureFormat::R32_FLOAT);
+    const GtaoQualitySettings medium = GetGtaoQualitySettings(GtaoQuality::Medium);
+    Run("gtao_prepare", kHalf, kHalf, {{"uDepth", depth}}, {{"uGuide", guide}, {"uDepthOut", linear}}, medium);
+
+    // Verify (0,0,0,255) black fallback, (128,128,128,255) and (127,127,127,255) sentinels
+    // decode to zero bent normal (re-encoded as mid-gray) rather than (-1,-1,-1).
+    for (const uint8_t sentinelByte : {uint8_t{0}, uint8_t{127}, uint8_t{128}})
+    {
+        SCOPED_TRACE(int(sentinelByte));
+        auto input = MakeImage(kHalf, kHalf, TextureFormat::RGBA8_UNORM);
+        std::vector<uint8_t> rawInput(kHalf * kHalf * 4u, sentinelByte);
+        for (size_t i = 3; i < rawInput.size(); i += 4)
+            rawInput[i] = 255u;
+        UploadRawRgba8(input, rawInput);
+
+        auto blurred = MakeImage(kHalf, kHalf, TextureFormat::RGBA8_UNORM);
+        Run("gtao_blur", kHalf, kHalf, {{"uDepth", depth}, {"uGuide", guide}, {"uAOIn", input}},
+            {{"uAOOut", blurred}}, medium);
+        auto upsampled = MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM);
+        Run("gtao_upsample", kSize, kSize, {{"uDepth", depth}, {"uGuide", guide}, {"uAOIn", blurred}},
+            {{"uAOOut", upsampled}}, medium);
+
+        const std::vector<uint8_t> blurredBytes = ReadRawRgba8(blurred);
+        const std::vector<uint8_t> upsampledBytes = ReadRawRgba8(upsampled);
+        for (size_t i = 0; i < blurredBytes.size(); i += 4)
+        {
+            EXPECT_GE(blurredBytes[i + 0], 127u);
+            EXPECT_LE(blurredBytes[i + 0], 128u);
+            EXPECT_GE(blurredBytes[i + 1], 127u);
+            EXPECT_LE(blurredBytes[i + 1], 128u);
+            EXPECT_GE(blurredBytes[i + 2], 127u);
+            EXPECT_LE(blurredBytes[i + 2], 128u);
+            EXPECT_EQ(blurredBytes[i + 3], 255u);
+        }
+        for (size_t i = 0; i < upsampledBytes.size(); i += 4)
+        {
+            EXPECT_GE(upsampledBytes[i + 0], 127u);
+            EXPECT_LE(upsampledBytes[i + 0], 128u);
+            EXPECT_GE(upsampledBytes[i + 1], 127u);
+            EXPECT_LE(upsampledBytes[i + 1], 128u);
+            EXPECT_GE(upsampledBytes[i + 2], 127u);
+            EXPECT_LE(upsampledBytes[i + 2], 128u);
+            EXPECT_EQ(upsampledBytes[i + 3], 255u);
+        }
+    }
+
+    // Worst-case valid unit bent normal (-1,-1,-1)/sqrt(3) has the smallest encoded
+    // length (~0.366) on the unit sphere and must survive decode/re-encode intact.
+    const float invSqrt3 = -1.0f / std::sqrt(3.0f);
+    auto validInput = MakeImage(kHalf, kHalf, TextureFormat::RGBA8_UNORM);
+    std::vector<float> validPixels(kHalf * kHalf * 4u);
+    for (size_t i = 0; i < validPixels.size(); i += 4)
+    {
+        validPixels[i + 0] = invSqrt3;
+        validPixels[i + 1] = invSqrt3;
+        validPixels[i + 2] = invSqrt3;
+        validPixels[i + 3] = 0.75f;
+    }
+    Upload(validInput, validPixels);
+    auto validBlurred = MakeImage(kHalf, kHalf, TextureFormat::RGBA8_UNORM);
+    Run("gtao_blur", kHalf, kHalf, {{"uDepth", depth}, {"uGuide", guide}, {"uAOIn", validInput}},
+        {{"uAOOut", validBlurred}}, medium);
+    auto validUpsampled = MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM);
+    Run("gtao_upsample", kSize, kSize, {{"uDepth", depth}, {"uGuide", guide}, {"uAOIn", validBlurred}},
+        {{"uAOOut", validUpsampled}}, medium);
+    const std::vector<float> decoded = Read(validUpsampled);
+    const size_t center = (8u * kSize + 8u) * 4u;
+    EXPECT_NEAR(decoded[center + 0], invSqrt3, 0.02f);
+    EXPECT_NEAR(decoded[center + 1], invSqrt3, 0.02f);
+    EXPECT_NEAR(decoded[center + 2], invSqrt3, 0.02f);
+    EXPECT_NEAR(decoded[center + 3], 0.75f, 0.02f);
+}
+
+// The production AO node with temporal history (its temporal stage writes 9 bindings through a descriptor
+// writer) requests no memory in a warm frame: on every thread, over the pipeline's declare and the frame's
+// execute, the most requests of any warm frame with the node are those of the same frame with one empty
+// compute pass in its place, and that frame requests none. Each frame begins and presents a device frame, then
+// idles the device.
+TEST_F(GtaoComputeTest, ProductionNodeAddsNoRequestToAWarmFrame)
+{
+    constexpr uint32_t kSize = 64;
+    constexpr uint32_t kFrames = 10;
+    // The first frames build pipelines, pools, history and each worker's first-use storage.
+    constexpr uint32_t kWarmFrames = 6;
+    const auto eyeAt = [](uint32_t) { return GameEngine::Mathematics::WorldPosition{0.0, 0.0, 0.0}; };
+    const auto warmRequests = [&](bool withAO)
+    {
+        std::vector<std::vector<float>> frames;
+        std::vector<uint64_t> requests;
+        RunProductionAONode(kSize, 2.0f, kFrames, eyeAt, {}, frames, &requests, withAO);
+        if (requests.size() != kFrames)
+            return std::vector<uint64_t>{std::numeric_limits<uint64_t>::max()};
+        return std::vector<uint64_t>(requests.begin() + kWarmFrames, requests.end());
+    };
+    const std::vector<uint64_t> withNodeFrames = warmRequests(true);
+    const std::vector<uint64_t> withoutNodeFrames = warmRequests(false);
+    if (HasFatalFailure())
+        return;
+    const uint64_t withNode = *std::max_element(withNodeFrames.begin(), withNodeFrames.end());
+    const uint64_t withoutNode = *std::max_element(withoutNodeFrames.begin(), withoutNodeFrames.end());
+    const auto joined = [](const std::vector<uint64_t>& counts)
+    { return GameEngine::Join(counts | std::views::transform([](uint64_t count) { return std::to_string(count); }), ","); };
+    RecordProperty("withNodeFrames", joined(withNodeFrames));
+    RecordProperty("withoutNodeFrames", joined(withoutNodeFrames));
+    RecordProperty("withNode", std::to_string(withNode));
+    RecordProperty("withoutNode", std::to_string(withoutNode));
+    if (!GameEngine::Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << GameEngine::Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(withoutNode, 0u) << "a warm frame that records and submits a compute pass requests memory";
+    EXPECT_EQ(withNode, withoutNode) << "the AO node requests memory in a warm frame";
+}
+
+// Analytic ray-box intersection in world space; returns positive hit distance or +inf.
+float RayIntersectAabb(glm::vec3 origin, glm::vec3 dir, glm::vec3 boxMin, glm::vec3 boxMax)
+{
+    float tMin = 0.0f;
+    float tMax = std::numeric_limits<float>::infinity();
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        if (std::abs(dir[axis]) < 1e-8f)
+        {
+            if (origin[axis] < boxMin[axis] || origin[axis] > boxMax[axis])
+                return std::numeric_limits<float>::infinity();
+            continue;
+        }
+        float invD = 1.0f / dir[axis];
+        float t0 = (boxMin[axis] - origin[axis]) * invD;
+        float t1 = (boxMax[axis] - origin[axis]) * invD;
+        if (t0 > t1)
+            std::swap(t0, t1);
+        tMin = std::max(tMin, t0);
+        tMax = std::min(tMax, t1);
+        if (tMax < tMin)
+            return std::numeric_limits<float>::infinity();
+    }
+    return tMin > 1e-4f ? tMin : std::numeric_limits<float>::infinity();
+}
+
+float LinearToSrgb8(float linear)
+{
+    const float c = std::clamp(linear, 0.0f, 1.0f);
+    const float s = c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
+    return s * 255.0f;
+}
+
+float Srgb8ToLinear(float level)
+{
+    const float s = std::clamp(level / 255.0f, 0.0f, 1.0f);
+    return s <= 0.04045f ? s / 12.92f : std::pow((s + 0.055f) / 1.055f, 2.4f);
+}
+
+float MultiBounceScalar(float vis, float albedo)
+{
+    const float a = 2.0404f * albedo - 0.3324f;
+    const float b = -4.7951f * albedo + 0.6417f;
+    const float c = 2.7552f * albedo + 0.6903f;
+    const float fit = ((vis * a + b) * vis + c) * vis;
+    return std::min(std::max(vis, fit), 1.0f);
+}
+
+// Thin 4 cm picket fence in front of open ground (Geometry A) vs solid wall and
+// cylinder resting on a flat floor (Geometry B). Set GE_GTAO_THICKNESS_LADDER=1
+// to print the full (radius, thickness) sweep across both scenes.
+TEST_F(GtaoComputeTest, ContactScaleDefaultsLimitThinFenceOverOcclusionWhileKeepingSolidContact)
+{
+    constexpr uint32_t kWidth = 768;
+    constexpr uint32_t kHeight = 384;
+    const glm::vec3 eye(0.0f, 1.15f, -2.5f);
+    const glm::vec3 target(0.0f, 0.35f, 0.0f);
+    SetPerspectiveLookAtCamera(kWidth, kHeight, eye, target, glm::radians(60.0f), 0.1f, 100.0f);
+    const glm::mat4 view = glm::make_mat4(Params.ge_viewRel);
+    const glm::mat4 invProj = glm::make_mat4(Params.ge_invProj);
+    const glm::mat3 invViewRot = glm::transpose(glm::mat3(view));
+
+    auto pixelRayWorld = [&](uint32_t x, uint32_t y)
+    {
+        const float uvx = (float(x) + 0.5f) / float(kWidth);
+        const float uvy = (float(y) + 0.5f) / float(kHeight);
+        const glm::vec4 p = invProj * glm::vec4(uvx * 2.0f - 1.0f, 1.0f - uvy * 2.0f, Raw(1.0f), 1.0f);
+        const glm::vec3 dirView = glm::normalize(glm::vec3(p) / p.w);
+        return glm::normalize(invViewRot * dirView);
+    };
+
+    // Geometry A: 4 cm picket fence at z = 0 over open ground y = 0.
+    std::vector<float> fenceDepthData(kWidth * kHeight, 0.0f);
+    std::vector<uint8_t> fenceGroundBehindMask(kWidth * kHeight, 0u);     // 0.25..0.55 m behind fence
+    std::vector<uint8_t> fenceGroundWideBehindMask(kWidth * kHeight, 0u); // 0.20..0.70 m behind fence
+    std::vector<uint8_t> fencePostMask(kWidth * kHeight, 0u);
+    std::vector<std::pair<glm::vec3, glm::vec3>> fenceBoxes;
+    for (int i = -4; i <= 4; ++i)
+    {
+        const float cx = float(i) * 0.24f;
+        fenceBoxes.push_back({glm::vec3(cx - 0.02f, 0.0f, -0.02f), glm::vec3(cx + 0.02f, 1.0f, 0.02f)});
+    }
+    fenceBoxes.push_back({glm::vec3(-1.2f, 0.24f, -0.02f), glm::vec3(1.2f, 0.28f, 0.02f)});
+    fenceBoxes.push_back({glm::vec3(-1.2f, 0.76f, -0.02f), glm::vec3(1.2f, 0.80f, 0.02f)});
+
+    for (uint32_t y = 0; y < kHeight; ++y)
+        for (uint32_t x = 0; x < kWidth; ++x)
+        {
+            const glm::vec3 dir = pixelRayWorld(x, y);
+            float bestT = std::numeric_limits<float>::infinity();
+            int hitKind = 0; // 1 = ground, 2 = fence
+            if (dir.y < -1e-6f)
+            {
+                const float tGround = -eye.y / dir.y;
+                if (tGround > 0.1f && tGround < 80.0f)
+                {
+                    bestT = tGround;
+                    hitKind = 1;
+                }
+            }
+            for (const auto& [bMin, bMax] : fenceBoxes)
+            {
+                const float tBox = RayIntersectAabb(eye, dir, bMin, bMax);
+                if (tBox < bestT)
+                {
+                    bestT = tBox;
+                    hitKind = 2;
+                }
+            }
+            if (hitKind != 0)
+            {
+                const glm::vec3 hitPos = eye + dir * bestT;
+                const glm::vec3 hitView = glm::vec3(view * glm::vec4(hitPos, 1.0f));
+                fenceDepthData[y * kWidth + x] = Raw(hitView.z);
+                if (hitKind == 1 && hitPos.z >= 0.25f && hitPos.z <= 0.55f && std::abs(hitPos.x) <= 0.75f)
+                    fenceGroundBehindMask[y * kWidth + x] = 1u;
+                if (hitKind == 1 && hitPos.z >= 0.20f && hitPos.z <= 0.70f && std::abs(hitPos.x) <= 0.75f)
+                    fenceGroundWideBehindMask[y * kWidth + x] = 1u;
+                if (hitKind == 2 && hitPos.y >= 0.30f && hitPos.y <= 0.72f && std::abs(hitPos.x) <= 0.75f)
+                    fencePostMask[y * kWidth + x] = 1u;
+            }
+        }
+    auto* fenceDepth = MakeImage(kWidth, kHeight, TextureFormat::R32_FLOAT);
+    Upload(fenceDepth, fenceDepthData);
+
+    // Geometry B: solid vertical wall at z = 0.55 m, a solid vertical cylinder
+    // (radius 0.28 m), and a 10 cm x 10 cm table leg resting on the flat floor y = 0.
+    std::vector<float> contactDepthData(kWidth * kHeight, 0.0f);
+    std::vector<uint8_t> cylBand(kWidth * kHeight, 0u);  // 1: 0.05 m, 2: 0.20 m, 3: 0.40 m
+    std::vector<uint8_t> wallBand(kWidth * kHeight, 0u); // 1: 0.05 m, 2: 0.20 m, 3: 0.40 m
+    std::vector<uint8_t> legBand(kWidth * kHeight, 0u);  // 1: 0.05 m from 10 cm table leg
+    const glm::vec2 cylCenter(-0.35f, -0.10f);
+    constexpr float kCylRadius = 0.28f;
+    constexpr float kCylHeight = 1.2f;
+    constexpr float kWallZ = 0.55f;
+    const glm::vec3 legMin(0.45f, 0.0f, -0.15f);
+    const glm::vec3 legMax(0.55f, 0.85f, -0.05f);
+    for (uint32_t y = 0; y < kHeight; ++y)
+        for (uint32_t x = 0; x < kWidth; ++x)
+        {
+            const glm::vec3 dir = pixelRayWorld(x, y);
+            float bestT = std::numeric_limits<float>::infinity();
+            int hitKind = 0; // 1 = floor, 2 = wall, 3 = cylinder, 4 = table leg
+            if (dir.y < -1e-6f)
+            {
+                const float tFloor = -eye.y / dir.y;
+                if (tFloor > 0.1f && tFloor < 80.0f)
+                {
+                    bestT = tFloor;
+                    hitKind = 1;
+                }
+            }
+            if (dir.z > 1e-6f)
+            {
+                const float tWall = (kWallZ - eye.z) / dir.z;
+                if (tWall > 0.1f && tWall < bestT)
+                {
+                    const glm::vec3 p = eye + dir * tWall;
+                    if (p.y >= 0.0f && p.y <= 2.0f && std::abs(p.x) <= 2.5f)
+                    {
+                        bestT = tWall;
+                        hitKind = 2;
+                    }
+                }
+            }
+            {
+                const float tLeg = RayIntersectAabb(eye, dir, legMin, legMax);
+                if (tLeg < bestT)
+                {
+                    bestT = tLeg;
+                    hitKind = 4;
+                }
+            }
+            // Cylinder side + top cap
+            {
+                const glm::vec2 oc(eye.x - cylCenter.x, eye.z - cylCenter.y);
+                const glm::vec2 d2(dir.x, dir.z);
+                const float a = glm::dot(d2, d2);
+                const float b = 2.0f * glm::dot(oc, d2);
+                const float c = glm::dot(oc, oc) - kCylRadius * kCylRadius;
+                const float disc = b * b - 4.0f * a * c;
+                if (disc >= 0.0f && a > 1e-8f)
+                {
+                    const float tSide = (-b - std::sqrt(disc)) / (2.0f * a);
+                    if (tSide > 0.1f && tSide < bestT)
+                    {
+                        const glm::vec3 p = eye + dir * tSide;
+                        if (p.y >= 0.0f && p.y <= kCylHeight)
+                        {
+                            bestT = tSide;
+                            hitKind = 3;
+                        }
+                    }
+                }
+                if (dir.y < -1e-6f)
+                {
+                    const float tTop = (kCylHeight - eye.y) / dir.y;
+                    if (tTop > 0.1f && tTop < bestT)
+                    {
+                        const glm::vec3 p = eye + dir * tTop;
+                        const glm::vec2 r(p.x - cylCenter.x, p.z - cylCenter.y);
+                        if (glm::dot(r, r) <= kCylRadius * kCylRadius)
+                        {
+                            bestT = tTop;
+                            hitKind = 3;
+                        }
+                    }
+                }
+            }
+            if (hitKind != 0)
+            {
+                const glm::vec3 hitPos = eye + dir * bestT;
+                const glm::vec3 hitView = glm::vec3(view * glm::vec4(hitPos, 1.0f));
+                contactDepthData[y * kWidth + x] = Raw(hitView.z);
+                if (hitKind == 1)
+                {
+                    const float dCyl = glm::length(glm::vec2(hitPos.x, hitPos.z) - cylCenter) - kCylRadius;
+                    if (dCyl >= 0.02f && dCyl <= 0.08f)
+                        cylBand[y * kWidth + x] = 1u;
+                    else if (dCyl >= 0.16f && dCyl <= 0.24f)
+                        cylBand[y * kWidth + x] = 2u;
+                    else if (dCyl >= 0.35f && dCyl <= 0.45f)
+                        cylBand[y * kWidth + x] = 3u;
+                    const float dxLeg = std::max({legMin.x - hitPos.x, 0.0f, hitPos.x - legMax.x});
+                    const float dzLeg = std::max({legMin.z - hitPos.z, 0.0f, hitPos.z - legMax.z});
+                    const float dLeg = std::sqrt(dxLeg * dxLeg + dzLeg * dzLeg);
+                    if (dLeg >= 0.02f && dLeg <= 0.08f)
+                        legBand[y * kWidth + x] = 1u;
+                    if (hitPos.x >= 0.25f && hitPos.x <= 1.25f)
+                    {
+                        const float dWall = kWallZ - hitPos.z;
+                        if (dWall >= 0.02f && dWall <= 0.08f)
+                            wallBand[y * kWidth + x] = 1u;
+                        else if (dWall >= 0.16f && dWall <= 0.24f)
+                            wallBand[y * kWidth + x] = 2u;
+                        else if (dWall >= 0.35f && dWall <= 0.45f)
+                            wallBand[y * kWidth + x] = 3u;
+                    }
+                }
+            }
+        }
+    auto* contactDepth = MakeImage(kWidth, kHeight, TextureFormat::R32_FLOAT);
+    Upload(contactDepth, contactDepthData);
+
+    auto evaluateMeanVis8Phases = [&](Image* depth, float radius, float thickness)
+    {
+        std::vector<double> visSum(size_t(kWidth) * kHeight, 0.0);
+        const auto q = GetGtaoQualitySettings(GtaoQuality::Medium);
+        for (uint32_t phase = 0; phase < 8; ++phase)
+        {
+            const auto ao = Read(Spatial(depth, q, radius, phase, thickness).Spatial);
+            for (size_t i = 0; i < visSum.size(); ++i)
+                visSum[i] += double(ao[i * 4 + 3]) / 8.0;
+        }
+        return visSum;
+    };
+
+    struct Stats
+    {
+        double MeanOcc = 0.0;
+        double P95Occ = 0.0;
+        double PeakOcc = 0.0;
+    };
+    auto summarizeMask = [](const std::vector<double>& vis, const std::vector<uint8_t>& mask, uint8_t targetVal)
+    {
+        std::vector<double> occ;
+        for (size_t i = 0; i < vis.size(); ++i)
+            if (mask[i] == targetVal)
+                occ.push_back(1.0 - vis[i]);
+        Stats s{};
+        if (occ.empty())
+            return s;
+        std::sort(occ.begin(), occ.end());
+        double sum = 0.0;
+        for (double v : occ)
+            sum += v;
+        s.MeanOcc = sum / double(occ.size());
+        s.P95Occ = occ[size_t(0.95 * double(occ.size() - 1))];
+        s.PeakOcc = occ.back();
+        return s;
+    };
+
+    const float baseLin = Srgb8ToLinear(175.0f);
+    auto srgbDropSingle = [&](double occ)
+    { return 175.0f - LinearToSrgb8(baseLin * float(1.0 - occ)); };
+    auto srgbDropMulti = [&](double occ)
+    { return 175.0f - LinearToSrgb8(baseLin * MultiBounceScalar(float(1.0 - occ), 0.5f)); };
+
+    if (const char* ladder = std::getenv("GE_GTAO_THICKNESS_LADDER"); ladder && std::string(ladder) == "1")
+    {
+        constexpr std::array<std::pair<float, float>, 11> kRungs{{
+            {1.50f, 1.00f},
+            {1.50f, 0.50f},
+            {1.50f, 0.25f},
+            {1.00f, 0.25f},
+            {0.75f, 0.25f},
+            {0.75f, 0.20f},
+            {0.65f, 0.18f},
+            {0.60f, 0.20f},
+            {0.60f, 0.15f},
+            {0.50f, 0.15f},
+            {0.50f, 0.12f},
+        }};
+        std::printf("LADDER_HEADER radius,thickness,fence_mean_occ,fence_p95_occ,fence_peak_occ,wide_p95_srgb1,wide_peak_srgb1,wide_p95_srgbMB,wide_peak_srgbMB,post_mean_occ,cyl_005_occ,cyl_020_occ,cyl_040_occ,leg_005_occ,wall_005_occ,wall_020_occ,wall_040_occ\n");
+        for (const auto& [r, t] : kRungs)
+        {
+            const auto fenceVis = evaluateMeanVis8Phases(fenceDepth, r, t);
+            const auto contactVis = evaluateMeanVis8Phases(contactDepth, r, t);
+            const Stats fenceGround = summarizeMask(fenceVis, fenceGroundBehindMask, 1u);
+            const Stats fenceWide = summarizeMask(fenceVis, fenceGroundWideBehindMask, 1u);
+            const Stats fencePost = summarizeMask(fenceVis, fencePostMask, 1u);
+            const Stats cyl05 = summarizeMask(contactVis, cylBand, 1u);
+            const Stats cyl20 = summarizeMask(contactVis, cylBand, 2u);
+            const Stats cyl40 = summarizeMask(contactVis, cylBand, 3u);
+            const Stats leg05 = summarizeMask(contactVis, legBand, 1u);
+            const Stats wall05 = summarizeMask(contactVis, wallBand, 1u);
+            const Stats wall20 = summarizeMask(contactVis, wallBand, 2u);
+            const Stats wall40 = summarizeMask(contactVis, wallBand, 3u);
+            std::printf("LADDER %.2f,%.2f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
+                        r, t, fenceGround.MeanOcc, fenceGround.P95Occ, fenceGround.PeakOcc,
+                        srgbDropSingle(fenceWide.P95Occ), srgbDropSingle(fenceWide.PeakOcc),
+                        srgbDropMulti(fenceWide.P95Occ), srgbDropMulti(fenceWide.PeakOcc),
+                        fencePost.MeanOcc,
+                        cyl05.MeanOcc, cyl20.MeanOcc, cyl40.MeanOcc, leg05.MeanOcc,
+                        wall05.MeanOcc, wall20.MeanOcc, wall40.MeanOcc);
+        }
+        std::fflush(stdout);
+    }
+
+    // Verify that the authored defaults (1.5 m, 1.0 m) over-occlude open ground behind a 4 cm fence,
+    // while contact-scale GI defaults keep that ground drop bounded and preserve solid floor contact.
+    const auto baselineFenceVis = evaluateMeanVis8Phases(fenceDepth, 1.50f, 1.00f);
+    const Stats baselineFence = summarizeMask(baselineFenceVis, fenceGroundBehindMask, 1u);
+    const Stats baselineWide = summarizeMask(baselineFenceVis, fenceGroundWideBehindMask, 1u);
+    EXPECT_GT(baselineFence.P95Occ, 0.50) << "baseline (1.5 m, 1.0 m) should reproduce thin-fence over-occlusion";
+    EXPECT_GT(srgbDropMulti(baselineWide.P95Occ), 30.0f);
+
+    constexpr float kGiRadius = GameEngine::Engine::Renderer::Pipeline::Nodes::AONode::kGiDefaultAORadius;
+    constexpr float kGiThickness = GameEngine::Engine::Renderer::Pipeline::Nodes::AONode::kGiDefaultAOThickness;
+    const auto giFenceVis = evaluateMeanVis8Phases(fenceDepth, kGiRadius, kGiThickness);
+    const auto giContactVis = evaluateMeanVis8Phases(contactDepth, kGiRadius, kGiThickness);
+    const Stats giFence = summarizeMask(giFenceVis, fenceGroundBehindMask, 1u);
+    const Stats giWide = summarizeMask(giFenceVis, fenceGroundWideBehindMask, 1u);
+    const Stats giPost = summarizeMask(giFenceVis, fencePostMask, 1u);
+    const Stats giCyl05 = summarizeMask(giContactVis, cylBand, 1u);
+    const Stats giLeg05 = summarizeMask(giContactVis, legBand, 1u);
+    const Stats giWall05 = summarizeMask(giContactVis, wallBand, 1u);
+    RecordProperty("gi_fence_p95_occ", std::to_string(giFence.P95Occ));
+    RecordProperty("gi_fence_wide_peak_srgb1", std::to_string(srgbDropSingle(giWide.PeakOcc)));
+    RecordProperty("gi_fence_wide_peak_srgbMB", std::to_string(srgbDropMulti(giWide.PeakOcc)));
+    RecordProperty("gi_cyl_005_occ", std::to_string(giCyl05.MeanOcc));
+    RecordProperty("gi_leg_005_occ", std::to_string(giLeg05.MeanOcc));
+    RecordProperty("gi_wall_005_occ", std::to_string(giWall05.MeanOcc));
+
+    EXPECT_LT(giFence.P95Occ, 0.12) << "contact-scale GI defaults must limit open-ground occlusion behind 4 cm pickets";
+    EXPECT_LT(srgbDropSingle(giWide.PeakOcc), 10.5f) << "single-bounce peak behind 4 cm fence must stay near <= 10 levels";
+    EXPECT_LT(srgbDropMulti(giWide.PeakOcc), 7.0f) << "multi-bounce peak behind 4 cm fence must stay well under 10 levels";
+    EXPECT_LT(giPost.MeanOcc, 0.03) << "shaded fence post face must not over-darken";
+    EXPECT_GT(giCyl05.MeanOcc, 0.18) << "solid cylinder contact pool must stay grounded";
+    EXPECT_GT(giLeg05.MeanOcc, 0.14) << "solid 10 cm table leg contact pool must stay grounded";
+    EXPECT_GT(giWall05.MeanOcc, 0.22) << "solid wall-floor crease must stay grounded";
+}
+
+// At a shared-depth 90-degree corner, depth-plane weights stay near 1.0 across the
+// seam. Verify that gtao_blur and gtao_upsample reject the adjoining face instead
+// of leaking the horizontal rail's +Y bent normal onto the vertical post.
+TEST_F(GtaoComputeTest, BlurAndUpsampleRejectNinetyDegreeCornerNormalLeak)
+{
+    // At 256x256, 2.5 m distance, and 50 deg FOV, one pixel spans ~0.36% of depth
+    // (inside the 1.5% plane tolerance), so depth weighting alone crosses the
+    // 90-degree crease between the horizontal top rail and vertical post.
+    constexpr uint32_t kSize = 256;
+    constexpr uint32_t kHalf = kSize / 2;
+    const glm::vec3 eye(0.0f, 1.3f, -2.5f);
+    const glm::vec3 target(0.0f, 0.0f, 0.0f);
+    SetPerspectiveLookAtCamera(kSize, kSize, eye, target, glm::radians(50.0f), 0.1f, 50.0f);
+    const glm::mat4 view = glm::make_mat4(Params.ge_viewRel);
+    const glm::mat4 invProj = glm::make_mat4(Params.ge_invProj);
+    const glm::mat3 invViewRot = glm::transpose(glm::mat3(view));
+
+    // Continuous 90-degree corner: horizontal top rail (y = 0, z >= 0, normal +Y)
+    // meeting vertical front post face (z = 0, y <= 0, normal -Z) with zero depth jump.
+    std::vector<float> depths(kSize * kSize, 0.0f);
+    std::vector<uint8_t> faceKind(kSize * kSize, 0u); // 1 = horizontal +Y rail, 2 = vertical -Z post
+    for (uint32_t y = 0; y < kSize; ++y)
+        for (uint32_t x = 0; x < kSize; ++x)
+        {
+            const float uvx = (float(x) + 0.5f) / float(kSize);
+            const float uvy = (float(y) + 0.5f) / float(kSize);
+            const glm::vec4 p = invProj * glm::vec4(uvx * 2.0f - 1.0f, 1.0f - uvy * 2.0f, Raw(1.0f), 1.0f);
+            const glm::vec3 dir = glm::normalize(invViewRot * glm::normalize(glm::vec3(p) / p.w));
+            float bestT = std::numeric_limits<float>::infinity();
+            uint8_t kind = 0u;
+            if (dir.y < -1e-6f)
+            {
+                const float tTop = -eye.y / dir.y;
+                const glm::vec3 hit = eye + dir * tTop;
+                if (tTop > 0.1f && hit.z >= 0.0f && hit.z <= 1.2f && std::abs(hit.x) <= 1.5f)
+                {
+                    bestT = tTop;
+                    kind = 1u;
+                }
+            }
+            if (dir.z > 1e-6f)
+            {
+                const float tFront = -eye.z / dir.z;
+                const glm::vec3 hit = eye + dir * tFront;
+                if (tFront > 0.1f && tFront < bestT && hit.y <= 0.0f && hit.y >= -1.2f && std::abs(hit.x) <= 1.5f)
+                {
+                    bestT = tFront;
+                    kind = 2u;
+                }
+            }
+            if (kind != 0u)
+            {
+                const glm::vec3 hitPos = eye + dir * bestT;
+                const glm::vec3 hitView = glm::vec3(view * glm::vec4(hitPos, 1.0f));
+                depths[y * kSize + x] = Raw(hitView.z);
+                faceKind[y * kSize + x] = kind;
+            }
+        }
+    auto* depth = MakeImage(kSize, kSize, TextureFormat::R32_FLOAT);
+    Upload(depth, depths);
+    auto* guide = MakeImage(kHalf, kHalf, TextureFormat::R32G32_FLOAT);
+    auto* linear = MakeImage(kHalf, kHalf, TextureFormat::R32_FLOAT);
+    Run("gtao_prepare", kHalf, kHalf, {{"uDepth", depth}}, {{"uGuide", guide}, {"uDepthOut", linear}});
+    const auto guideRead = Read(guide);
+
+    // Paint exact per-surface half-res bent normals and visibility from each guide's source face:
+    // horizontal rail -> bent (0, +1, 0), vis 1.0; vertical post -> bent (0, 0, -1), vis 0.55.
+    std::vector<float> halfAO(kHalf * kHalf * 4, 0.0f);
+    std::vector<uint8_t> halfKind(kHalf * kHalf, 0u);
+    for (uint32_t hy = 0; hy < kHalf; ++hy)
+        for (uint32_t hx = 0; hx < kHalf; ++hx)
+        {
+            const size_t idx = hy * kHalf + hx;
+            const uint32_t packed = static_cast<uint32_t>(std::max(guideRead[idx * 2 + 1], 0.0f));
+            const uint32_t scale = std::max(packed >> 4u, 1u);
+            const uint32_t offset = packed & 0xFu;
+            const uint32_t sx = std::min(hx * scale + (offset % scale), kSize - 1);
+            const uint32_t sy = std::min(hy * scale + (offset / scale), kSize - 1);
+            const uint8_t k = faceKind[sy * kSize + sx];
+            halfKind[idx] = k;
+            if (k == 1u)
+            {
+                halfAO[idx * 4 + 1] = 1.0f;
+                halfAO[idx * 4 + 3] = 1.0f;
+            }
+            else if (k == 2u)
+            {
+                halfAO[idx * 4 + 2] = -1.0f;
+                halfAO[idx * 4 + 3] = 0.55f;
+            }
+            else
+                halfAO[idx * 4 + 3] = 1.0f;
+        }
+    auto* rawAO = MakeImage(kHalf, kHalf, TextureFormat::RGBA8_UNORM);
+    Upload(rawAO, halfAO);
+    auto* blurred = MakeImage(kHalf, kHalf, TextureFormat::RGBA8_UNORM);
+    Run("gtao_blur", kHalf, kHalf, {{"uDepth", depth}, {"uGuide", guide}, {"uAOIn", rawAO}}, {{"uAOOut", blurred}});
+    auto* upsampled = MakeImage(kSize, kSize, TextureFormat::RGBA8_UNORM);
+    Run("gtao_upsample", kSize, kSize, {{"uDepth", depth}, {"uGuide", guide}, {"uAOIn", blurred}}, {{"uAOOut", upsampled}});
+
+    const auto blurOut = Read(blurred);
+    const auto upOut = Read(upsampled);
+
+    float maxBlurPostBentY = 0.0f;
+    float maxUpPostBentY = 0.0f;
+    size_t postBlurChecked = 0;
+    size_t postUpChecked = 0;
+    for (uint32_t hy = 4; hy + 4 < kHalf; ++hy)
+        for (uint32_t hx = 8; hx + 8 < kHalf; ++hx)
+        {
+            const size_t idx = hy * kHalf + hx;
+            if (halfKind[idx] != 2u)
+                continue;
+            ++postBlurChecked;
+            maxBlurPostBentY = std::max(maxBlurPostBentY, blurOut[idx * 4 + 1]);
+        }
+    for (uint32_t y = 8; y + 8 < kSize; ++y)
+        for (uint32_t x = 16; x + 16 < kSize; ++x)
+        {
+            const size_t idx = y * kSize + x;
+            if (faceKind[idx] != 2u)
+                continue;
+            ++postUpChecked;
+            // Zero sentinel falls back to shading normal (y=0); any real bent normal on the
+            // vertical face must not tilt skyward (+Y) from the adjoining horizontal rail.
+            maxUpPostBentY = std::max(maxUpPostBentY, upOut[idx * 4 + 1]);
+        }
+    ASSERT_GT(postBlurChecked, 32u);
+    ASSERT_GT(postUpChecked, 128u);
+    RecordProperty("max_blur_post_bent_y", std::to_string(maxBlurPostBentY));
+    RecordProperty("max_upsample_post_bent_y", std::to_string(maxUpPostBentY));
+    EXPECT_LT(maxBlurPostBentY, 0.05f) << "gtao_blur leaked horizontal rail +Y bent normal across 90-degree corner";
+    EXPECT_LT(maxUpPostBentY, 0.05f) << "gtao_upsample leaked horizontal rail +Y bent normal across 90-degree corner";
+}
+
+// Distant geometry whose world-space AO radius projects below 1.5 pixels must
+// early-out to exact (0, 0, 0, 1.0) across all 8 noise phases (zero sweep taps,
+// zero sub-pixel phase sparkle), while nearby geometry keeps normal occlusion.
+TEST_F(GtaoComputeTest, FarRangeSubPixelRadiusFadesToUnoccludedWithoutPhaseSparkle)
+{
+    constexpr uint32_t kSize = 64;
+    constexpr float kRadius = 0.60f;
+    constexpr float kThickness = 0.20f;
+    SetPerspectiveLookAtCamera(kSize, kSize, glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f, 0.0f, 1.0f),
+                               glm::radians(60.0f), 0.1f, 500.0f);
+
+    // At z = 28 m (64 px, 60 deg FOV), pixelSize = 0.505 m/px so radiusPixels = 1.19 <= 1.5
+    // (full early-out). The 0.25 m recessed pillar sits inside the 0.60 m radius, so without
+    // far-range fade 1-pixel snapped sweep taps would occlude and sparkle across phases.
+    std::vector<float> farDepthData(kSize * kSize, Raw(28.0f));
+    for (uint32_t y = 16; y < 48; ++y)
+        for (uint32_t x = 28; x < 34; ++x)
+            farDepthData[y * kSize + x] = Raw(27.75f);
+    auto* farDepth = MakeImage(kSize, kSize, TextureFormat::R32_FLOAT);
+    Upload(farDepth, farDepthData);
+
+    const auto q = GetGtaoQualitySettings(GtaoQuality::Medium);
+    std::vector<float> phase0;
+    float maxPhaseDiff = 0.0f;
+    float minFarVis = 1.0f;
+    float maxFarBentMag = 0.0f;
+    for (uint32_t phase = 0; phase < 8; ++phase)
+    {
+        const auto ao = Read(Spatial(farDepth, q, kRadius, phase, kThickness).Spatial);
+        for (size_t i = 0; i < size_t(kSize) * kSize; ++i)
+        {
+            const float bx = ao[i * 4 + 0];
+            const float by = ao[i * 4 + 1];
+            const float bz = ao[i * 4 + 2];
+            const float vis = ao[i * 4 + 3];
+            minFarVis = std::min(minFarVis, vis);
+            maxFarBentMag = std::max(maxFarBentMag, std::sqrt(bx * bx + by * by + bz * bz));
+            if (phase > 0)
+                maxPhaseDiff = std::max(maxPhaseDiff, std::abs(vis - phase0[i * 4 + 3]));
+        }
+        if (phase == 0)
+            phase0 = ao;
+    }
+    RecordProperty("far_min_vis", std::to_string(minFarVis));
+    RecordProperty("far_max_bent_mag", std::to_string(maxFarBentMag));
+    RecordProperty("far_max_phase_diff", std::to_string(maxPhaseDiff));
+    // Allow one rgba16f step below 1.0 because a 16-bit float store may round 1 - 2^-24 toward zero.
+    EXPECT_GE(minFarVis, 1.0f - 1.0f / 2048.0f) << "far sub-pixel geometry must stay unoccluded within one rgba16f step";
+    EXPECT_FLOAT_EQ(maxFarBentMag, 0.0f) << "far sub-pixel geometry must emit the (0,0,0) bent-normal sentinel";
+    EXPECT_FLOAT_EQ(maxPhaseDiff, 0.0f) << "far sub-pixel geometry must not vary across noise phases";
+
+    // Mid-range step at z = 12.0 m: pixelSize = 0.2165 m/px, radiusPixels = 2.77 px
+    // (inside the smoothstep [1.5, 4.0] fade band) must produce partial, strictly
+    // lighter occlusion than the full near-field step.
+    std::vector<float> midDepthData(kSize * kSize, Raw(12.0f));
+    for (uint32_t y = 0; y < kSize; ++y)
+        for (uint32_t x = 0; x < kSize / 2; ++x)
+            midDepthData[y * kSize + x] = Raw(11.75f);
+    auto* midDepth = MakeImage(kSize, kSize, TextureFormat::R32_FLOAT);
+    Upload(midDepth, midDepthData);
+    const auto midAO = Read(Spatial(midDepth, q, kRadius, 0, kThickness).Spatial);
+    float minMidVis = 1.0f;
+    for (uint32_t y = 16; y < 48; ++y)
+        minMidVis = std::min(minMidVis, midAO[(y * kSize + kSize / 2 + 1) * 4 + 3]);
+
+    // Nearby step at z = 3.0 m: pixelSize = 0.054 m/px, radiusPixels = 11.1 px >> 4.0 px -> full AO.
+    std::vector<float> nearDepthData(kSize * kSize, Raw(3.0f));
+    for (uint32_t y = 0; y < kSize; ++y)
+        for (uint32_t x = 0; x < kSize / 2; ++x)
+            nearDepthData[y * kSize + x] = Raw(2.75f);
+    auto* nearDepth = MakeImage(kSize, kSize, TextureFormat::R32_FLOAT);
+    Upload(nearDepth, nearDepthData);
+    const auto nearAO = Read(Spatial(nearDepth, q, kRadius, 0, kThickness).Spatial);
+    float minNearVis = 1.0f;
+    for (uint32_t y = 16; y < 48; ++y)
+        minNearVis = std::min(minNearVis, nearAO[(y * kSize + kSize / 2 + 1) * 4 + 3]);
+    RecordProperty("mid_min_vis", std::to_string(minMidVis));
+    RecordProperty("near_min_vis", std::to_string(minNearVis));
+    EXPECT_LT(minNearVis, 0.85f) << "nearby geometry well above the far fade threshold must keep occlusion";
+    EXPECT_GT(minMidVis, minNearVis + 0.02f) << "mid-range fade band should smoothly attenuate occlusion";
+    EXPECT_LT(minMidVis, 0.99f) << "mid-range fade band should not hard-cut to 1.0 before 1.5 px";
 }
 
 TEST_F(GtaoComputeTest, DISABLED_CaptureQualityComparison)

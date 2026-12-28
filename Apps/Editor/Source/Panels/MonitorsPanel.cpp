@@ -16,6 +16,7 @@
 #include "Types/FlatSet.h"
 #include "Types/Fnv1a.h"
 #include "Types/FormatNumber.h"
+#include "Types/StringUtils.h"
 #include "UI/Assets/UIStyleAsset.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/ChartView.h"
@@ -35,6 +36,8 @@
 #include <filesystem>
 #include <format>
 #include <functional>
+#include <iterator>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -96,31 +99,27 @@ std::string MonitorDisplayName(const std::string& name)
     return leaf.empty() ? name : leaf;
 }
 
-std::string JoinColorSpaces(const std::vector<std::string>& colorSpaces)
+void AppendColorSpaces(std::string& out, const std::vector<std::string>& colorSpaces)
 {
     if (colorSpaces.empty())
-        return "none";
+    {
+        out += "none";
+        return;
+    }
 
-    std::string out;
     constexpr std::size_t kMaxVisibleSpaces = 3;
     const std::size_t count = std::min(colorSpaces.size(), kMaxVisibleSpaces);
-    for (std::size_t i = 0; i < count; ++i)
-    {
-        if (!out.empty())
-            out += ", ";
-        out += colorSpaces[i];
-    }
+    // The first nonempty name starts the list. Empty slots still count toward the limit.
+    std::span<const std::string> visible(colorSpaces.data(), count);
+    while (!visible.empty() && visible.front().empty())
+        visible = visible.subspan(1);
+    AppendJoined(out, visible, ", ");
     if (colorSpaces.size() > count)
         out += ", +";
-    return out;
 }
 
-std::string FormatHdrStatus(Rendering::IDevice* device)
+void FormatHdrStatus(std::string& status, const Rendering::HdrOutputState& state, Rendering::TextureFormat format)
 {
-    if (!device)
-        return "HDR: no device";
-
-    const Rendering::HdrOutputState state = device->GetHdrOutputState();
     const Rendering::HdrDisplayInfo& display = state.display;
     const float paperWhite = std::clamp(state.staticMetadata.paperWhiteNits, 40.0f, 1000.0f);
     const float peakNits = Rendering::GetHdrOutputPeakLuminanceNits(state);
@@ -129,22 +128,22 @@ std::string FormatHdrStatus(Rendering::IDevice* device)
     constexpr int kNitsDecimals = 0;
     constexpr int kOutputMaxDecimals = 2;
 
-    std::string status = std::format("HDR {} ({} -> {})  fmt {}/{}-bit  paper {} nits  peak {} nits  max {}x  spaces {}",
-                                     Rendering::IsHdrOutputModeActive(state.activeMode) ? "on" : "off",
-                                     Rendering::HdrOutputModeToString(state.requestedMode),
-                                     Rendering::HdrOutputModeToString(state.activeMode),
-                                     Rendering::ToString(device->GetSwapchainTextureFormat()),
-                                     bitDepth,
-                                     FormatFixedPlaces(paperWhite, kNitsDecimals),
-                                     FormatFixedPlaces(peakNits, kNitsDecimals),
-                                     FormatFixedPlaces(outputMax, kOutputMaxDecimals),
-                                     JoinColorSpaces(display.colorSpaces));
+    status.clear();
+    std::format_to(std::back_inserter(status),
+                   "HDR {} ({} -> {})  fmt {}/{}-bit  paper {} nits  peak {} nits  max {}x  spaces ",
+                   Rendering::IsHdrOutputModeActive(state.activeMode) ? "on" : "off",
+                   Rendering::HdrOutputModeToString(state.requestedMode),
+                   Rendering::HdrOutputModeToString(state.activeMode),
+                   Rendering::ToString(format), bitDepth,
+                   FormatFixedPlaces(paperWhite, kNitsDecimals),
+                   FormatFixedPlaces(peakNits, kNitsDecimals),
+                   FormatFixedPlaces(outputMax, kOutputMaxDecimals));
+    AppendColorSpaces(status, display.colorSpaces);
     for (const std::string& hint : display.diagnosticHints)
     {
         status += "  ·  ";
         status += hint;
     }
-    return status;
 }
 
 // Decorate a chart header with how the underlying signal is computed. FPS
@@ -388,8 +387,9 @@ void MonitorsPanel::RebuildMonitorList()
 
             auto header = std::make_unique<Label>();
             header->AddClass("monitors-group-header");
-            const char* chevron = currentGroupCollapsed ? "\xE2\x96\xB6" : "\xE2\x96\xBC"; // ▶ / ▼
-            header->SetText(std::string(chevron) + " " + groupKey);
+            // Plus for a collapsed group, minus sign (U+2212) for an open one: every Editor face holds both.
+            const char* marker = currentGroupCollapsed ? "+" : "\xE2\x88\x92";
+            header->SetText(std::string(marker) + " " + groupKey);
             if (!firstGroup)
                 header->AddClass("monitors-group-header-spaced");
             firstGroup = false;
@@ -1518,7 +1518,7 @@ void MonitorsPanel::HideChartDropIndicator()
     }
 }
 
-void MonitorsPanel::PushBuiltInSamples()
+void MonitorsPanel::UpdateMetricsAndHdrStatus()
 {
     auto& metrics = Debug::DebugMetrics::Get();
 
@@ -1540,7 +1540,11 @@ void MonitorsPanel::PushBuiltInSamples()
     auto* rs = EngineCore::GetInstance().GetRenderServices();
     Rendering::IDevice* device = rs ? rs->GetDevice() : nullptr;
     if (!device)
+    {
+        if (m_HdrStatusLabel && m_HdrStatusLabel->GetText() != "HDR: no device")
+            m_HdrStatusLabel->SetText("HDR: no device");
         return;
+    }
 
     const Rendering::HdrOutputState state = device->GetHdrOutputState();
     const float paperWhite = std::clamp(state.staticMetadata.paperWhiteNits, 40.0f, 1000.0f);
@@ -1548,27 +1552,18 @@ void MonitorsPanel::PushBuiltInSamples()
     metrics.PushSample("HDR/PaperWhiteNits", paperWhite);
     metrics.PushSample("HDR/PeakNits", Rendering::GetHdrOutputPeakLuminanceNits(state));
     metrics.PushSample("HDR/OutputMaxLinear", Rendering::GetHdrOutputMaxLinearValue(state));
-}
 
-void MonitorsPanel::UpdateHdrStatusLabel()
-{
-    if (!m_HdrStatusLabel)
-        return;
-
-    auto* rs = EngineCore::GetInstance().GetRenderServices();
-    Rendering::IDevice* device = rs ? rs->GetDevice() : nullptr;
-    const std::string text = FormatHdrStatus(device);
-    if (text == m_LastHdrStatusText)
-        return;
-
-    m_LastHdrStatusText = text;
-    m_HdrStatusLabel->SetText(text);
+    if (m_HdrStatusLabel)
+    {
+        FormatHdrStatus(m_HdrStatusText, state, device->GetSwapchainTextureFormat());
+        if (m_HdrStatusText != m_HdrStatusLabel->GetText())
+            m_HdrStatusLabel->SetText(m_HdrStatusText);
+    }
 }
 
 void MonitorsPanel::Update()
 {
-    PushBuiltInSamples();
-    UpdateHdrStatusLabel();
+    UpdateMetricsAndHdrStatus();
 
     if (GetLayoutWidth() <= 0.0f || GetLayoutHeight() <= 0.0f)
         return;

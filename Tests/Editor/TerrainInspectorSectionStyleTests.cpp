@@ -173,7 +173,7 @@ TEST(TerrainInspectorSectionStyle, TheBacklightRowAsksForTheClassThatKeepsItOneR
     ASSERT_NE(addClass, std::string::npos)
         << "the backlight row no longer asks for the row class, so its swatch wraps onto a second "
            "line and the one row is two";
-    const size_t swatch = panel.find("AddGrassColorSwatch(field", addClass);
+    const size_t swatch = panel.find("AddGrassColorSwatch(ctx, field", addClass);
     EXPECT_NE(swatch, std::string::npos)
         << "the class is added but the swatch is not appended to the container that wears it";
 
@@ -266,6 +266,6 @@ TEST(TerrainInspectorSectionStyle, TheRootFadeValuesAskForTheClassThatHoldsTheir
         << "the slider row no longer sizes its track, so this test's premise is stale";
     const size_t trackEnd = sheet.find(char(125), track);
     ASSERT_NE(trackEnd, std::string::npos);
-    EXPECT_NE(sheet.substr(track, trackEnd - track).find("flex: 1 1 0"), std::string::npos)
+    EXPECT_NE(sheet.substr(track, trackEnd - track).find("flex: 10000 1 "), std::string::npos)
         << "the track no longer takes the row's slack, so fixing the value widths may be moot";
 }

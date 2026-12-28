@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/DeviceFormatting.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/QueryPool.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
@@ -15,9 +16,11 @@
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
 #include "Mathematics/HalfFloat.h"
+#include "Mathematics/Vector3.h"
 #include "Memory/AllocationCountScope.h"
 #include "Platform/Environment.h"
 
+#include "../Source/Metal/MetalAccelerationStructures.h"
 #include "../Source/Metal/MetalArgumentBufferLayout.h"
 #include "../Source/Metal/MetalCommandList.h"
 #include "../Source/Metal/MetalDevice.h"
@@ -26,6 +29,7 @@
 #include "LogCapture.h"
 #include "MetalTestDevice.h"
 #include "PushBlockMslLayout.h"
+#include "ScopedEnvVar.h"
 #include "TestGlslCompile.h"
 #include "TextureLimitCreateChecks.h"
 
@@ -47,6 +51,14 @@
 #include <vector>
 
 using namespace GameEngine::Rendering;
+
+namespace GameEngine::Rendering
+{
+struct MetalDeviceTestAccess
+{
+    static MTL::ResidencySet* AddressSet(MetalDevice& device) { return device.m_BdaResidencySet; }
+};
+} // namespace GameEngine::Rendering
 
 namespace
 {
@@ -166,6 +178,53 @@ BcMipChain UploadDistinctBcMipChain(IDevice& device, TextureHandle texture, Text
 }
 
 } // namespace
+
+// Recorders keep the lookup result while workers create other resources. Force that
+// interleaving without dereferencing a pointer that growth may have invalidated.
+TEST(MetalResources, LiveRecordsKeepTheirAddressesWhileOtherResourcesLoad)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    auto& metal = static_cast<MetalDevice&>(*device);
+    BufferDesc bufferDesc{};
+    bufferDesc.size = 256;
+    bufferDesc.usage = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::ShaderDeviceAddress);
+    TextureDesc textureDesc{};
+    textureDesc.width = 4;
+    textureDesc.height = 4;
+    textureDesc.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+    textureDesc.usage = static_cast<uint32_t>(TextureUsage::ShaderResource);
+    DescriptorSetDesc setDesc{};
+    setDesc.transient = true;
+    DescriptorBinding binding{};
+    binding.type = DescriptorType::Texture;
+    binding.shaderStages = kShaderStageFragment;
+    setDesc.layout.bindings.push_back(binding);
+
+    const BufferHandle buffer = device->CreateBuffer(bufferDesc);
+    const TextureHandle texture = device->CreateTexture(textureDesc);
+    const DescriptorSetHandle set = device->CreateDescriptorSet(setDesc);
+    const auto* firstBuffer = metal.GetMetalBuffer(buffer);
+    const auto* firstTexture = metal.GetMetalTexture(texture);
+    const auto* firstSet = metal.GetMetalDescriptorSet(set);
+    ASSERT_NE(firstBuffer, nullptr);
+    ASSERT_NE(firstTexture, nullptr);
+    ASSERT_NE(firstSet, nullptr);
+
+    for (uint32_t i = 0; i < 64; ++i)
+    {
+        ASSERT_TRUE(device->CreateBuffer(bufferDesc).IsValid());
+        ASSERT_TRUE(device->CreateTexture(textureDesc).IsValid());
+        ASSERT_TRUE(device->CreateDescriptorSet(setDesc).IsValid());
+    }
+    EXPECT_EQ(metal.GetMetalBuffer(buffer), firstBuffer);
+    EXPECT_EQ(metal.GetMetalTexture(texture), firstTexture);
+    EXPECT_EQ(metal.GetMetalDescriptorSet(set), firstSet);
+    device->Shutdown();
+}
 
 TEST(MetalResources, BufferUpdateCopyReadback)
 {
@@ -465,12 +524,266 @@ TEST(MetalDeviceCapabilities, TextureLimitsAreTheGpuFamilysAndCreateTextureHolds
     const RenderingDeviceCapabilities& caps = device->GetCapabilities();
     RecordProperty("maxTextureDimension2D", std::to_string(caps.maxTextureDimension2D));
     RecordProperty("maxTextureArrayLayers", std::to_string(caps.maxTextureArrayLayers));
+    RecordProperty("maxRenderTargetArrayLayers", std::to_string(caps.maxRenderTargetArrayLayers));
     RecordProperty("maxTextureDimension3D", std::to_string(caps.maxTextureDimension3D));
     RecordProperty("deviceName", gpu->name()->utf8String());
     EXPECT_EQ(caps.maxTextureDimension2D, wide2DTextures ? 16384u : 8192u);
     EXPECT_EQ(caps.maxTextureArrayLayers, 2048u);
+    EXPECT_EQ(caps.maxRenderTargetArrayLayers, 2048u);
     EXPECT_EQ(caps.maxTextureDimension3D, 2048u);
     Tests::ExpectCreateTextureHoldsToTheTextureLimits(*device);
+    device->Shutdown();
+}
+
+// Effects that filter R32F depth turn off, LUT uploads use float16, and the physical sky refuses the device
+// when this capability is false.
+TEST(MetalDeviceCapabilities, FilterableFloat32MatchesTheGpu)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    MTL::Device* gpu = static_cast<MetalDevice&>(*device).GetMTLDevice();
+    EXPECT_EQ(device->GetCapabilities().supportsFilterableFloat32, gpu->supports32BitFloatFiltering());
+    device->Shutdown();
+}
+
+// GE_FORCE_COMPAT=1 clamps desktop features to the WebGPU-class subset while
+// preserving the GPU's native float32 filtering and BC compression answers.
+TEST(MetalDeviceCapabilities, ForceCompatPreservesFloat32FilteringAndBcCapabilities)
+{
+    Tests::ScopedEnvVar forceCompat{"GE_FORCE_COMPAT", "1"};
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    MTL::Device* gpu = static_cast<MetalDevice&>(*device).GetMTLDevice();
+    const RenderingDeviceCapabilities& caps = device->GetCapabilities();
+    EXPECT_FALSE(caps.supportsBindlessResources);
+    EXPECT_EQ(caps.supportsFilterableFloat32, gpu->supports32BitFloatFiltering());
+    EXPECT_EQ(caps.supportsTextureCompressionBC, gpu->supportsBCTextureCompression());
+    device->Shutdown();
+}
+
+namespace
+{
+
+constexpr uint32_t UsageBits(TextureUsage usage)
+{
+    return static_cast<uint32_t>(usage);
+}
+
+TextureDesc MakeFormatTestTextureDesc(TextureFormat format, uint32_t usage, const char* debugName)
+{
+    TextureDesc desc{};
+    desc.width = 4;
+    desc.height = 4;
+    desc.format = static_cast<uint32_t>(format);
+    desc.usage = usage;
+    desc.debugName = debugName;
+    return desc;
+}
+
+} // namespace
+
+// CreateTexture gates developer builds on IsTextureFormatSupported, so the
+// query must enforce usage flags, BC support, and native depth formats rather
+// than checking only the pixel-format mapping.
+TEST(MetalDeviceCapabilities, TextureFormatSupportEnforcesUsageFlags)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+
+    const bool supportsBc = device->GetCapabilities().supportsTextureCompressionBC;
+
+    const std::array<TextureFormat, 8> bcFormats{
+        TextureFormat::BC1_UNORM, TextureFormat::BC1_SRGB, TextureFormat::BC3_UNORM, TextureFormat::BC4_UNORM,
+        TextureFormat::BC5_UNORM, TextureFormat::BC6H_UF16, TextureFormat::BC7_UNORM, TextureFormat::BC7_SRGB};
+    for (const TextureFormat format : bcFormats)
+    {
+        EXPECT_FALSE(device->IsTextureFormatSupported(format, UsageBits(TextureUsage::RenderTarget)))
+            << ToString(format) << " cannot be RenderTarget";
+        EXPECT_FALSE(device->IsTextureFormatSupported(format, UsageBits(TextureUsage::UnorderedAccess)))
+            << ToString(format) << " cannot be UnorderedAccess";
+        EXPECT_FALSE(device->IsTextureFormatSupported(
+            format, UsageBits(TextureUsage::ShaderResource | TextureUsage::UnorderedAccess)))
+            << ToString(format) << " cannot combine ShaderResource and UnorderedAccess";
+        EXPECT_FALSE(device->IsTextureFormatSupported(format, UsageBits(TextureUsage::DepthStencil)))
+            << ToString(format) << " cannot be DepthStencil";
+        EXPECT_EQ(device->IsTextureFormatSupported(
+                      format, UsageBits(TextureUsage::ShaderResource | TextureUsage::TransferSrc |
+                                        TextureUsage::TransferDst)),
+                  supportsBc)
+            << ToString(format) << " sampled/transfer support must match supportsTextureCompressionBC";
+    }
+
+    const std::array<TextureFormat, 4> depthStencilFormats{
+        TextureFormat::D32_FLOAT, TextureFormat::D32_SFLOAT_S8_UINT, TextureFormat::D16_UNORM, TextureFormat::S8_UINT};
+    for (const TextureFormat format : depthStencilFormats)
+    {
+        EXPECT_FALSE(device->IsTextureFormatSupported(format, UsageBits(TextureUsage::RenderTarget)))
+            << ToString(format) << " cannot be RenderTarget";
+        EXPECT_FALSE(device->IsTextureFormatSupported(
+            format, UsageBits(TextureUsage::DepthStencil | TextureUsage::RenderTarget)))
+            << ToString(format) << " cannot combine DepthStencil and RenderTarget";
+        EXPECT_FALSE(device->IsTextureFormatSupported(format, UsageBits(TextureUsage::UnorderedAccess)))
+            << ToString(format) << " cannot be UnorderedAccess";
+    }
+    EXPECT_FALSE(device->IsTextureFormatSupported(TextureFormat::S8_UINT, UsageBits(TextureUsage::ShaderResource)))
+        << "S8_UINT is stencil-only and cannot be ShaderResource";
+    EXPECT_FALSE(device->IsTextureFormatSupported(
+        TextureFormat::S8_UINT, UsageBits(TextureUsage::DepthStencil | TextureUsage::ShaderResource)))
+        << "S8_UINT cannot combine DepthStencil and ShaderResource";
+
+    EXPECT_FALSE(device->IsTextureFormatSupported(TextureFormat::D24_UNORM_S8_UINT, 0u))
+        << "D24_UNORM_S8_UINT maps to Depth32Float_Stencil8 and must be rejected";
+    EXPECT_FALSE(
+        device->IsTextureFormatSupported(TextureFormat::D24_UNORM_S8_UINT, UsageBits(TextureUsage::DepthStencil)))
+        << "D24_UNORM_S8_UINT DepthStencil maps to Depth32Float_Stencil8 and must be rejected";
+    EXPECT_FALSE(device->IsTextureFormatSupported(TextureFormat::X8_D24_UNORM_PACK32, 0u))
+        << "X8_D24_UNORM_PACK32 has no native Metal format";
+    EXPECT_FALSE(
+        device->IsTextureFormatSupported(TextureFormat::X8_D24_UNORM_PACK32, UsageBits(TextureUsage::DepthStencil)))
+        << "X8_D24_UNORM_PACK32 DepthStencil has no native Metal format";
+
+    const std::array<TextureFormat, 32> fullColorFormats{
+        TextureFormat::RGBA8_UNORM,        TextureFormat::BGRA8_UNORM,
+        TextureFormat::R8_UINT,            TextureFormat::R8_SINT,
+        TextureFormat::R8G8_UINT,          TextureFormat::R8G8_SINT,
+        TextureFormat::RGBA8_UINT,         TextureFormat::RGBA8_SINT,
+        TextureFormat::R16_UINT,           TextureFormat::R16_SINT,
+        TextureFormat::R16G16_UINT,        TextureFormat::R16G16_SINT,
+        TextureFormat::RGBA16_UINT,        TextureFormat::RGBA16_SINT,
+        TextureFormat::R32_UINT,           TextureFormat::R32_SINT,
+        TextureFormat::R32G32_UINT,        TextureFormat::R32G32_SINT,
+        TextureFormat::RGBA32_UINT,        TextureFormat::RGBA32_SINT,
+        TextureFormat::R32G32B32A32_FLOAT, TextureFormat::R16G16B16A16_FLOAT,
+        TextureFormat::R16G16B16A16_UNORM, TextureFormat::R11G11B10_FLOAT,
+        TextureFormat::RGB10A2_UNORM,      TextureFormat::R16_FLOAT,
+        TextureFormat::R16G16_FLOAT,       TextureFormat::R32_FLOAT,
+        TextureFormat::R32G32_FLOAT,       TextureFormat::R8_UNORM,
+        TextureFormat::R8G8_UNORM,         TextureFormat::R16_UNORM};
+    for (const TextureFormat format : fullColorFormats)
+    {
+        EXPECT_FALSE(device->IsTextureFormatSupported(format, UsageBits(TextureUsage::DepthStencil)))
+            << ToString(format) << " cannot be DepthStencil";
+        EXPECT_FALSE(device->IsTextureFormatSupported(
+            format, UsageBits(TextureUsage::TransferSrc | TextureUsage::TransferDst | TextureUsage::DepthStencil)))
+            << ToString(format) << " cannot combine transfer usages with DepthStencil";
+    }
+
+    for (const TextureFormat format : {TextureFormat::RGBA8_SRGB, TextureFormat::BGRA8_SRGB})
+    {
+        EXPECT_FALSE(device->IsTextureFormatSupported(format, UsageBits(TextureUsage::UnorderedAccess)))
+            << ToString(format) << " cannot be UnorderedAccess";
+        EXPECT_FALSE(device->IsTextureFormatSupported(
+            format, UsageBits(TextureUsage::ShaderResource | TextureUsage::UnorderedAccess)))
+            << ToString(format) << " cannot combine ShaderResource and UnorderedAccess";
+        EXPECT_FALSE(device->IsTextureFormatSupported(format, UsageBits(TextureUsage::DepthStencil)))
+            << ToString(format) << " cannot be DepthStencil";
+    }
+
+    for (const TextureFormat format :
+         {TextureFormat::Unknown, TextureFormat::R32G32B32_UINT, TextureFormat::R32G32B32_SINT,
+          static_cast<TextureFormat>(0xFFFFu), static_cast<TextureFormat>(0xFFFFFFFFu)})
+    {
+        EXPECT_FALSE(device->IsTextureFormatSupported(format, 0u))
+            << "format " << static_cast<uint32_t>(format) << " is unsupported";
+        EXPECT_FALSE(device->IsTextureFormatSupported(format, UsageBits(TextureUsage::ShaderResource)))
+            << "format " << static_cast<uint32_t>(format) << " is unsupported for ShaderResource";
+    }
+
+    const uint32_t kFullColorUsage = UsageBits(TextureUsage::ShaderResource | TextureUsage::RenderTarget |
+                                               TextureUsage::UnorderedAccess | TextureUsage::TransferSrc |
+                                               TextureUsage::TransferDst);
+    for (const TextureFormat format : fullColorFormats)
+    {
+        EXPECT_TRUE(device->IsTextureFormatSupported(format, kFullColorUsage))
+            << ToString(format) << " must support full color usages";
+    }
+
+    const uint32_t kSrgbColorUsage =
+        UsageBits(TextureUsage::ShaderResource | TextureUsage::RenderTarget | TextureUsage::TransferSrc |
+                  TextureUsage::TransferDst);
+    for (const TextureFormat format : {TextureFormat::RGBA8_SRGB, TextureFormat::BGRA8_SRGB})
+    {
+        EXPECT_TRUE(device->IsTextureFormatSupported(format, kSrgbColorUsage))
+            << ToString(format) << " must support sampled, render-target, and transfer usages";
+    }
+
+    const uint32_t kDepthSampledUsage =
+        UsageBits(TextureUsage::DepthStencil | TextureUsage::ShaderResource | TextureUsage::TransferSrc |
+                  TextureUsage::TransferDst);
+    for (const TextureFormat format :
+         {TextureFormat::D32_FLOAT, TextureFormat::D32_SFLOAT_S8_UINT, TextureFormat::D16_UNORM})
+    {
+        EXPECT_TRUE(device->IsTextureFormatSupported(format, kDepthSampledUsage))
+            << ToString(format) << " must support DepthStencil, ShaderResource, and transfer usages";
+    }
+    const uint32_t kStencilUsage =
+        UsageBits(TextureUsage::DepthStencil | TextureUsage::TransferSrc | TextureUsage::TransferDst);
+    EXPECT_TRUE(device->IsTextureFormatSupported(TextureFormat::S8_UINT, kStencilUsage))
+        << "S8_UINT must support DepthStencil and transfer usages";
+
+#if defined(GE_DEV_DIAG)
+    const std::array<TextureDesc, 3> refusedDescs{
+        MakeFormatTestTextureDesc(TextureFormat::D32_FLOAT, UsageBits(TextureUsage::RenderTarget),
+                                  "GateRefusedDepthAsColor"),
+        MakeFormatTestTextureDesc(TextureFormat::BC7_UNORM, UsageBits(TextureUsage::UnorderedAccess),
+                                  "GateRefusedBc7Uav"),
+        MakeFormatTestTextureDesc(TextureFormat::RGBA8_SRGB, UsageBits(TextureUsage::UnorderedAccess),
+                                  "GateRefusedSrgbUav")};
+    for (const TextureDesc& refusedDesc : refusedDescs)
+    {
+        const TextureHandle handle = device->CreateTexture(refusedDesc);
+        EXPECT_FALSE(handle.IsValid()) << refusedDesc.debugName << " must be refused in GE_DEV_DIAG";
+        if (handle.IsValid())
+        {
+            device->DestroyTexture(handle);
+        }
+    }
+#endif
+
+    std::vector<TextureDesc> controlDescs;
+    for (const TextureFormat format : fullColorFormats)
+    {
+        controlDescs.push_back(MakeFormatTestTextureDesc(format, kFullColorUsage, ToString(format)));
+    }
+    for (const TextureFormat format : {TextureFormat::RGBA8_SRGB, TextureFormat::BGRA8_SRGB})
+    {
+        controlDescs.push_back(MakeFormatTestTextureDesc(format, kSrgbColorUsage, ToString(format)));
+    }
+    for (const TextureFormat format :
+         {TextureFormat::D32_FLOAT, TextureFormat::D32_SFLOAT_S8_UINT, TextureFormat::D16_UNORM})
+    {
+        controlDescs.push_back(MakeFormatTestTextureDesc(format, kDepthSampledUsage, ToString(format)));
+    }
+    controlDescs.push_back(MakeFormatTestTextureDesc(TextureFormat::S8_UINT, kStencilUsage, "S8_UINT"));
+    if (supportsBc)
+    {
+        const uint32_t kBcUsage =
+            UsageBits(TextureUsage::ShaderResource | TextureUsage::TransferSrc | TextureUsage::TransferDst);
+        for (const TextureFormat format : bcFormats)
+        {
+            controlDescs.push_back(MakeFormatTestTextureDesc(format, kBcUsage, ToString(format)));
+        }
+    }
+    for (const TextureDesc& controlDesc : controlDescs)
+    {
+        const TextureHandle handle = device->CreateTexture(controlDesc);
+        EXPECT_TRUE(handle.IsValid()) << controlDesc.debugName << " must succeed";
+        if (handle.IsValid())
+        {
+            device->DestroyTexture(handle);
+        }
+    }
+
+    device->WaitForIdle();
     device->Shutdown();
 }
 
@@ -1450,6 +1763,104 @@ TEST(MetalFrameSync, AFrameEndWaitsOnlyForTheFrameBeforeIt)
     device->Shutdown();
 }
 
+// A submitted draw can wait in the submit queue before Metal sees it. Check its
+// residency without asking the GPU to read a potentially unmapped address.
+TEST(MetalFrameSync, ASubmittedBufferKeepsItsAddressResidentWhileTheSubmitWaits)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device || !static_cast<MetalDevice&>(*device).UsesResidencySet())
+    {
+        GTEST_SKIP() << "Metal residency sets unavailable";
+    }
+    auto& metal = static_cast<MetalDevice&>(*device);
+    BufferDesc desc{};
+    desc.size = 256;
+    desc.usage = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::ShaderDeviceAddress);
+    const BufferHandle buffer = device->CreateBuffer(desc);
+    ASSERT_TRUE(buffer.IsValid());
+    const auto object = NS::RetainPtr(metal.GetMetalBuffer(buffer)->buffer);
+    const SemaphoreHandle gate = device->CreateTimelineSemaphore(0);
+    ASSERT_TRUE(gate.IsValid());
+    auto held = device->CreateCommandList(IDevice::QueueType::Graphics);
+    held->Begin();
+    held->End();
+    auto open = device->CreateCommandList(IDevice::QueueType::Compute);
+    open->Begin();
+    open->End();
+
+    ASSERT_TRUE(device->QueueSubmit(IDevice::QueueType::Graphics, {held.get()}, {{gate, 1}}, {}));
+    const auto submitted = NS::RetainPtr(MetalDeviceTestAccess::AddressSet(metal));
+    device->DestroyBuffer(buffer);
+    const BufferHandle replacement = device->CreateBuffer(desc);
+    // The command buffer must still hold the old set alongside this test's reference.
+    EXPECT_GT(submitted->retainCount(), 1u);
+    EXPECT_FALSE(device->IsPreviousFrameGraphicsComplete());
+    // The signal commits the new membership before it lets the first submit run.
+    ASSERT_TRUE(device->QueueSubmit(IDevice::QueueType::Compute, {open.get()}, {}, {{gate, 1}}));
+    device->WaitForIdle();
+    ASSERT_TRUE(replacement.IsValid());
+    EXPECT_EQ(metal.GetMetalBuffer(buffer), nullptr);
+    ASSERT_NE(submitted.get(), nullptr);
+    auto* current = MetalDeviceTestAccess::AddressSet(metal);
+    ASSERT_NE(current, nullptr);
+    EXPECT_TRUE(submitted->containsAllocation(object.get()));
+    EXPECT_NE(current, submitted.get());
+    EXPECT_TRUE(current->containsAllocation(metal.GetMetalBuffer(replacement)->buffer));
+    device->DestroyBuffer(replacement);
+    device->DestroySemaphore(gate);
+    device->Shutdown();
+}
+
+// A pass can record an address, and a later step of the same frame can replace the buffer before the submit.
+// Check the residency of that submit without a GPU read of a potentially unmapped address.
+TEST(MetalFrameSync, ABufferDestroyedBeforeTheSubmitKeepsItsAddressResident)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device || !static_cast<MetalDevice&>(*device).UsesResidencySet())
+    {
+        GTEST_SKIP() << "Metal residency sets unavailable";
+    }
+    auto& metal = static_cast<MetalDevice&>(*device);
+    BufferDesc desc{};
+    desc.size = 256;
+    desc.usage = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::ShaderDeviceAddress);
+    const BufferHandle kept = device->CreateBuffer(desc);
+    const BufferHandle replaced = device->CreateBuffer(desc);
+    ASSERT_TRUE(kept.IsValid());
+    ASSERT_TRUE(replaced.IsValid());
+    const auto object = NS::RetainPtr(metal.GetMetalBuffer(replaced)->buffer);
+
+    const auto record = [&device] {
+        auto list = device->CreateCommandList(IDevice::QueueType::Graphics);
+        list->Begin();
+        list->End();
+        return list;
+    };
+    ASSERT_TRUE(device->BeginFrame());
+    auto recorded = record();
+    device->DestroyBuffer(replaced);
+    ASSERT_TRUE(device->QueueSubmit(IDevice::QueueType::Graphics, {recorded.get()}, {}, {}));
+    EXPECT_TRUE(MetalDeviceTestAccess::AddressSet(metal)->containsAllocation(object.get()))
+        << "commands recorded before the destroy read an address that is not resident";
+    device->FinalizeFrame();
+
+    // Every slot is recycled once within GetFramesInFlight() frame ends.
+    for (uint32_t frame = 0; frame < device->GetFramesInFlight(); ++frame)
+    {
+        ASSERT_TRUE(device->BeginFrame());
+        device->FinalizeFrame();
+    }
+    ASSERT_TRUE(device->BeginFrame());
+    auto later = record();
+    ASSERT_TRUE(device->QueueSubmit(IDevice::QueueType::Graphics, {later.get()}, {}, {}));
+    EXPECT_FALSE(MetalDeviceTestAccess::AddressSet(metal)->containsAllocation(object.get()))
+        << "a released buffer stays in the address set";
+    EXPECT_TRUE(MetalDeviceTestAccess::AddressSet(metal)->containsAllocation(metal.GetMetalBuffer(kept)->buffer));
+    device->FinalizeFrame();
+    device->WaitForIdle();
+    device->Shutdown();
+}
+
 // A buffer destroyed between two frames keeps the device's reference past the next BeginFrame,
 // until the frame end that recycles its slot: work enqueued between the frames can still read it.
 TEST(MetalFrameSync, ABufferDestroyedBetweenFramesStaysAliveUntilItsSlotIsRecycled)
@@ -1639,6 +2050,91 @@ void main()
     EXPECT_NE(translation.Msl.find("raytracing::acceleration_structure"), std::string::npos)
         << translation.Msl;
     EXPECT_NE(translation.Msl.find("uTlas [[id(3)]]"), std::string::npos) << translation.Msl;
+}
+
+// Helpers whose prototype carries `raytracing::intersection_query` must be emitted
+// `static __attribute__((noinline))` so AGX keeps ray-query traversal out of line,
+// while pure math helpers remain `always_inline`.
+TEST(MetalSpirvPipeline, RayQueryHelpersAreMarkedNoInline)
+{
+    static const char* kComp = R"(
+#version 460
+#extension GL_EXT_ray_query : require
+layout(local_size_x = 8) in;
+layout(std430, set = 0, binding = 0) buffer Out { vec4 values[]; } uOut;
+layout(set = 0, binding = 1) uniform accelerationStructureEXT uTlas;
+
+float PureMathHelper(float x)
+{
+    return x * 2.0 + 1.0;
+}
+
+float TraceHelper(vec3 origin, vec3 dir)
+{
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTlas, gl_RayFlagsOpaqueEXT, 0xFFu, origin, 0.01, dir, 100.0);
+    while (rayQueryProceedEXT(rq)) { }
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT
+               ? -1.0 : rayQueryGetIntersectionTEXT(rq, true);
+}
+
+float AccumulateHelper(vec3 origin, vec3 dir)
+{
+    return TraceHelper(origin, dir) + 0.5;
+}
+
+void main()
+{
+    uint idx = gl_GlobalInvocationID.x;
+    float t = AccumulateHelper(vec3(0.0, float(idx), 0.0), vec3(0.0, 0.0, 1.0));
+    uOut.values[idx] = vec4(PureMathHelper(t), t, 0.0, 1.0);
+}
+)";
+    std::vector<uint8_t> spv = CompileGlsl(kComp, shaderc_compute_shader, "rayquery_noinline.comp");
+    ASSERT_FALSE(spv.empty());
+
+    DescriptorSetLayoutDesc layout{};
+    DescriptorBinding storage{};
+    storage.binding = 0;
+    storage.type = DescriptorType::StorageBuffer;
+    storage.shaderStages = kShaderStageCompute;
+    DescriptorBinding tlas{};
+    tlas.binding = 1;
+    tlas.type = DescriptorType::AccelerationStructure;
+    tlas.shaderStages = kShaderStageCompute;
+    layout.bindings = {storage, tlas};
+
+    const MetalShaderTranslation translation =
+        TranslateSpirvToMsl(spv, MetalShaderStage::Compute, {&layout}, nullptr);
+    ASSERT_TRUE(translation.Success) << "translation error: " << translation.Error;
+
+    EXPECT_NE(translation.Msl.find("static __attribute__((noinline))\nfloat TraceHelper("),
+              std::string::npos)
+        << translation.Msl;
+    EXPECT_NE(translation.Msl.find("static __attribute__((noinline))\nfloat AccumulateHelper("),
+              std::string::npos)
+        << translation.Msl;
+    EXPECT_NE(translation.Msl.find("static inline __attribute__((always_inline))\nfloat PureMathHelper("),
+              std::string::npos)
+        << translation.Msl;
+
+    auto device = CreateHeadlessMetalDevice();
+    if (device && device->GetCapabilities().supportsRayQuery)
+    {
+        const DescriptorSetLayoutId layoutId = device->InternDescriptorSetLayout(layout);
+        ComputePipelineDesc desc{};
+        desc.DebugName = "RayQueryNoInlineHelperCompileCheck";
+        desc.ComputeShader = std::make_shared<const std::vector<uint8_t>>(std::move(spv));
+        desc.DescriptorSetLayouts = {layoutId};
+        const ComputePipelineId pipeId = device->InternComputePipeline(desc);
+        ASSERT_TRUE(pipeId.IsValid());
+        const PipelineHandle handle = device->GetOrCreateComputePipeline(pipeId);
+        EXPECT_TRUE(handle.IsValid());
+    }
+    if (device)
+    {
+        device->Shutdown();
+    }
 }
 
 TEST(MetalSpirvPipeline, TexturedQuadWithDescriptorSet)
@@ -3145,15 +3641,10 @@ void main() { uCounts.values[gl_LocalInvocationIndex] = kCounts[gl_LocalInvocati
 // Each counted record draws with its own index count, first index, vertex
 // offset, instance count and first instance, read at the call's byte offset
 // and stride, from a 32-bit index buffer; two calls in one pass read their own
-// counts.
+// counts. The records draw alike with a command each and, when Metal refuses
+// every command page, by the arguments that the translation writes.
 TEST(MetalCommandList, DrawIndexedIndirectCountDrawsEachRecordWithItsOwnArguments)
 {
-    auto device = CreateHeadlessMetalDevice();
-    if (!device)
-    {
-        GTEST_SKIP() << "Metal backend unavailable";
-    }
-
     // Padded records at a non-zero offset. Record j draws vertices
     // 4j .. 4j + 3 (cell j) through the second quad of the index buffer: an even
     // record as instances 0 and 1 (cells j and j + 8), an odd one as instance 1
@@ -3173,46 +3664,59 @@ TEST(MetalCommandList, DrawIndexedIndirectCountDrawsEachRecordWithItsOwnArgument
     }
     const uint32_t quadIndices[2 * kQuadIndexCount] = {60, 61, 62, 61, 63, 62, 0, 1, 2, 1, 3, 2};
     const uint32_t counts[2] = {3u, 1u};
-    const BufferHandle recordBuffer = CreateBufferWithData(
-        *device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::Indirect), recordBytes.data(),
-        recordBytes.size());
-    const BufferHandle indexBuffer = CreateBufferWithData(
-        *device, static_cast<uint32_t>(BufferUsage::Index), quadIndices, sizeof(quadIndices));
-    const BufferHandle countBuffer = CreateBufferWithData(
-        *device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::Indirect), counts, sizeof(counts));
-    ASSERT_TRUE(recordBuffer.IsValid());
-    ASSERT_TRUE(indexBuffer.IsValid());
-    ASSERT_TRUE(countBuffer.IsValid());
+    for (const uint32_t commandPages : {UINT32_MAX, 0u})
+    {
+        SCOPED_TRACE(commandPages == 0u ? "no command pages" : "command pages");
+        auto device = CreateHeadlessMetalDevice();
+        if (!device)
+        {
+            GTEST_SKIP() << "Metal backend unavailable";
+        }
+        const BufferHandle recordBuffer = CreateBufferWithData(
+            *device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::Indirect), recordBytes.data(),
+            recordBytes.size());
+        const BufferHandle indexBuffer = CreateBufferWithData(
+            *device, static_cast<uint32_t>(BufferUsage::Index), quadIndices, sizeof(quadIndices));
+        const BufferHandle countBuffer = CreateBufferWithData(
+            *device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::Indirect), counts, sizeof(counts));
+        ASSERT_TRUE(recordBuffer.IsValid());
+        ASSERT_TRUE(indexBuffer.IsValid());
+        ASSERT_TRUE(countBuffer.IsValid());
 
-    const PipelineHandle pipeline = CreateCellQuadPipeline(*device, TextureFormat::BGRA8_UNORM, /*additive=*/false);
-    ASSERT_TRUE(pipeline.IsValid());
-    const TextureHandle target = CreateCellTarget(*device, TextureFormat::BGRA8_UNORM);
-    const BufferHandle readback = CreateCellReadback(*device, 4);
-    ASSERT_TRUE(target.IsValid());
-    ASSERT_TRUE(readback.IsValid());
+        const PipelineHandle pipeline = CreateCellQuadPipeline(*device, TextureFormat::BGRA8_UNORM, /*additive=*/false);
+        ASSERT_TRUE(pipeline.IsValid());
+        const TextureHandle target = CreateCellTarget(*device, TextureFormat::BGRA8_UNORM);
+        const BufferHandle readback = CreateCellReadback(*device, 4);
+        ASSERT_TRUE(target.IsValid());
+        ASSERT_TRUE(readback.IsValid());
 
-    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
-    cl->Begin();
-    BeginCellPass(*cl, target, pipeline, indexBuffer, IndexType::Uint32);
-    // Records 0..3 with count 3 (cells 0, 8; 9; 2, 10), then records 4..7 with
-    // count 1 (cells 4, 12).
-    cl->DrawIndexedIndirectCount(recordBuffer, countBuffer, kMaxDrawCount, kStride, kFirstRecordOffset, 0);
-    cl->DrawIndexedIndirectCount(recordBuffer, countBuffer, kMaxDrawCount, kStride,
-                                 kFirstRecordOffset + kMaxDrawCount * kStride, sizeof(uint32_t));
-    cl->EndRenderPass();
-    cl->CopyTextureToBuffer(target, readback, kCellTargetDim, kCellTargetDim);
-    cl->End();
-    device->ExecuteCommandLists({cl.get()});
-    device->WaitForIdle();
+        MetalIndirectCountResources& resources = *static_cast<MetalDevice&>(*device).GetIndirectCountResources();
+        resources.SetPageLimitsForTests({.CommandPages = commandPages});
+        auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+        cl->Begin();
+        BeginCellPass(*cl, target, pipeline, indexBuffer, IndexType::Uint32);
+        // Records 0..3 with count 3 (cells 0, 8; 9; 2, 10), then records 4..7 with
+        // count 1 (cells 4, 12).
+        cl->DrawIndexedIndirectCount(recordBuffer, countBuffer, kMaxDrawCount, kStride, kFirstRecordOffset, 0);
+        cl->DrawIndexedIndirectCount(recordBuffer, countBuffer, kMaxDrawCount, kStride,
+                                     kFirstRecordOffset + kMaxDrawCount * kStride, sizeof(uint32_t));
+        cl->EndRenderPass();
+        cl->CopyTextureToBuffer(target, readback, kCellTargetDim, kCellTargetDim);
+        cl->End();
+        device->ExecuteCommandLists({cl.get()});
+        device->WaitForIdle();
 
-    EXPECT_EQ(ReadLitCells(*device, readback), (std::vector<uint32_t>{0u, 2u, 4u, 8u, 9u, 10u, 12u}));
+        EXPECT_EQ(resources.GetCommandPagesMadeForTests() == 0u, commandPages == 0u);
+        EXPECT_EQ(device->GetSkippedIndirectDrawCount(), 0u);
+        EXPECT_EQ(ReadLitCells(*device, readback), (std::vector<uint32_t>{0u, 2u, 4u, 8u, 9u, 10u, 12u}));
 
-    device->DestroyBuffer(readback);
-    device->DestroyTexture(target);
-    device->DestroyBuffer(countBuffer);
-    device->DestroyBuffer(indexBuffer);
-    device->DestroyBuffer(recordBuffer);
-    device->Shutdown();
+        device->DestroyBuffer(readback);
+        device->DestroyTexture(target);
+        device->DestroyBuffer(countBuffer);
+        device->DestroyBuffer(indexBuffer);
+        device->DestroyBuffer(recordBuffer);
+        device->Shutdown();
+    }
 }
 
 // A call whose maxDrawCount spans several indirect command pages still draws
@@ -3409,10 +3913,9 @@ bool WarningNames(const std::vector<std::string>& warnings, uint64_t draws, uint
 
 } // namespace
 
-// Metal refuses a second command page while a draw of 5000 records is encoded: the first page's 2040 records
-// still draw, the rest of that draw and the whole next draw are skipped and counted, and the refusal is not
-// tried again in the pass. A later frame with memory draws everything.
-TEST(MetalCommandList, DrawIndexedIndirectCountCountsDrawsSkippedWhenACommandPageIsRefused)
+// The translation writes into command pages that exist before its encoder does. A pass that needs more records
+// than the pages hold draws the rest without them, and the next pass finds pages for all of them.
+TEST(MetalCommandList, DrawIndexedIndirectCountMakesItsCommandPagesBeforeTheTranslationIsEncoded)
 {
     auto device = CreateHeadlessMetalDevice();
     if (!device)
@@ -3421,27 +3924,93 @@ TEST(MetalCommandList, DrawIndexedIndirectCountCountsDrawsSkippedWhenACommandPag
     }
     constexpr uint32_t kMaxDrawCount = 5000;
     constexpr uint32_t kCount = 4500;
-    constexpr uint32_t kCommandPageCapacity = 2040;
+    constexpr uint32_t kPassCount = 2;
 
-    const LimitedPagesFrame refused =
-        DrawFrameWithPageLimits(*device, {.CommandPages = 1}, /*drawCount=*/2, kMaxDrawCount, kCount);
-    EXPECT_EQ(refused.CellDrawCounts, CellDrawCountsOfFirstRecords(kCommandPageCapacity));
-    EXPECT_EQ(refused.SkippedDraws, 2u);
-    EXPECT_EQ(refused.AllocationErrors, 1u) << "the refused page is tried once in the pass";
-    EXPECT_TRUE(WarningNames(refused.SkipWarnings, 2, (kMaxDrawCount - kCommandPageCapacity) + kMaxDrawCount))
-        << refused.SkipWarnings.size() << " warnings: " << (refused.SkipWarnings.empty() ? "" : refused.SkipWarnings[0]);
+    std::vector<DrawRecord> records(kMaxDrawCount);
+    for (uint32_t i = 0; i < kMaxDrawCount; ++i)
+    {
+        records[i] = DrawRecord{kQuadIndexCount, 1u, 0u, static_cast<int32_t>(kQuadVertexCount * (i % kCellCount)), 0u};
+    }
+    const uint16_t quadIndices[kQuadIndexCount] = {0, 1, 2, 1, 3, 2};
+    const BufferHandle recordBuffer = CreateBufferWithData(
+        *device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::Indirect), records.data(),
+        records.size() * sizeof(DrawRecord));
+    const BufferHandle indexBuffer = CreateBufferWithData(
+        *device, static_cast<uint32_t>(BufferUsage::Index), quadIndices, sizeof(quadIndices));
+    const BufferHandle countBuffer = CreateBufferWithData(
+        *device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::Indirect), &kCount, sizeof(kCount));
+    const PipelineHandle pipeline = CreateCellQuadPipeline(*device, TextureFormat::R16_FLOAT, /*additive=*/true);
+    ASSERT_TRUE(recordBuffer.IsValid());
+    ASSERT_TRUE(indexBuffer.IsValid());
+    ASSERT_TRUE(countBuffer.IsValid());
+    ASSERT_TRUE(pipeline.IsValid());
+    const TextureHandle targets[kPassCount] = {CreateCellTarget(*device, TextureFormat::R16_FLOAT),
+                                               CreateCellTarget(*device, TextureFormat::R16_FLOAT)};
+    const BufferHandle readbacks[kPassCount] = {CreateCellReadback(*device, /*bytesPerPixel=*/2),
+                                                CreateCellReadback(*device, /*bytesPerPixel=*/2)};
 
-    const LimitedPagesFrame next = DrawFrameWithPageLimits(*device, {}, /*drawCount=*/1, kMaxDrawCount, kCount);
-    EXPECT_EQ(next.CellDrawCounts, CellDrawCountsOfFirstRecords(kCount));
-    EXPECT_EQ(next.SkippedDraws, 0u);
-    EXPECT_EQ(next.AllocationErrors, 0u);
-    EXPECT_TRUE(next.SkipWarnings.empty());
+    const MetalIndirectCountResources& resources =
+        *static_cast<MetalDevice&>(*device).GetIndirectCountResources();
+    uint32_t pagesAtPassBegin[kPassCount] = {};
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    cl->Begin();
+    for (uint32_t pass = 0; pass < kPassCount; ++pass)
+    {
+        BeginCellPass(*cl, targets[pass], pipeline, indexBuffer, IndexType::Uint16);
+        pagesAtPassBegin[pass] = resources.GetCommandPagesMadeForTests();
+        cl->DrawIndexedIndirectCount(recordBuffer, countBuffer, kMaxDrawCount, sizeof(DrawRecord), 0, 0);
+        EXPECT_EQ(resources.GetCommandPagesMadeForTests(), pagesAtPassBegin[pass]) << "pass " << pass;
+        cl->EndRenderPass();
+    }
+    for (uint32_t pass = 0; pass < kPassCount; ++pass)
+    {
+        cl->CopyTextureToBuffer(targets[pass], readbacks[pass], kCellTargetDim, kCellTargetDim);
+    }
+    cl->End();
+    device->ExecuteCommandLists({cl.get()});
+    device->WaitForIdle();
+
+    EXPECT_GT(pagesAtPassBegin[1], pagesAtPassBegin[0]) << "the second pass has pages for what the first one needed";
+    EXPECT_EQ(device->GetSkippedIndirectDrawCount(), 0u);
+    for (uint32_t pass = 0; pass < kPassCount; ++pass)
+    {
+        EXPECT_EQ(ReadCellDrawCounts(*device, readbacks[pass]), CellDrawCountsOfFirstRecords(kCount)) << "pass " << pass;
+        device->DestroyBuffer(readbacks[pass]);
+        device->DestroyTexture(targets[pass]);
+    }
+    device->DestroyBuffer(countBuffer);
+    device->DestroyBuffer(indexBuffer);
+    device->DestroyBuffer(recordBuffer);
+    device->Shutdown();
+}
+
+// Metal refuses every command page after the first: the records that find no command draw all the same, in the
+// pass that needs them first and in the pass whose reservation is refused, which tries one page.
+TEST(MetalCommandList, DrawIndexedIndirectCountDrawsEveryRecordWhenACommandPageIsRefused)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    constexpr uint32_t kMaxDrawCount = 5000;
+    constexpr uint32_t kCount = 4500;
+
+    for (const size_t allocationErrors : {size_t{0}, size_t{1}})
+    {
+        const LimitedPagesFrame frame =
+            DrawFrameWithPageLimits(*device, {.CommandPages = 1}, /*drawCount=*/1, kMaxDrawCount, kCount);
+        EXPECT_EQ(frame.CellDrawCounts, CellDrawCountsOfFirstRecords(kCount));
+        EXPECT_EQ(frame.SkippedDraws, 0u);
+        EXPECT_EQ(frame.AllocationErrors, allocationErrors);
+        EXPECT_TRUE(frame.SkipWarnings.empty());
+    }
     device->Shutdown();
 }
 
 // Metal refuses the upload page for the pass's segment table when the pass closes: no draw of the pass runs,
 // and every one is counted. The execution ranges of 800 one-record draws take 12800 bytes of the first 64 KiB
-// upload page, so the 57600-byte table needs a second page.
+// upload page, so the 64000-byte table needs a second page.
 TEST(MetalCommandList, DrawIndexedIndirectCountCountsThePassWhenItsSegmentTableIsRefused)
 {
     auto device = CreateHeadlessMetalDevice();
@@ -3482,9 +4051,10 @@ TEST(MetalCommandList, DrawIndexedIndirectCountCountsThePassWhenItsTranslationIs
     device->Shutdown();
 }
 
-// Metal refuses a second upload page while the pass encodes execution ranges: 4094 ranges of one-record draws
-// fill the first 64 KiB page. The draw with no range and each later draw are skipped and counted, with no new
-// page tried. The segment table is then refused too, so the whole pass is counted.
+// Metal refuses a second upload page while the pass encodes its draws: the execution ranges of 4200 one-record
+// draws, 16 bytes each, do not fit the first 64 KiB page. The warm-up frame, one draw of as many records, leaves
+// command pages for all of them and one upload page. The draw with no range and each later draw are skipped and
+// counted, with no new page tried. The segment table is then refused too, so the whole pass is counted.
 TEST(MetalCommandList, DrawIndexedIndirectCountCountsDrawsSkippedWhenAnExecutionRangeIsRefused)
 {
     auto device = CreateHeadlessMetalDevice();
@@ -3494,11 +4064,39 @@ TEST(MetalCommandList, DrawIndexedIndirectCountCountsDrawsSkippedWhenAnExecution
     }
     constexpr uint32_t kDrawCount = 4200;
 
+    const LimitedPagesFrame warmUp = DrawFrameWithPageLimits(*device, {.UploadPages = 1}, /*drawCount=*/1,
+                                                             /*maxDrawCount=*/kDrawCount, /*count=*/1);
+    ASSERT_EQ(warmUp.SkippedDraws, 0u);
+    const MetalIndirectCountResources& resources =
+        *static_cast<MetalDevice&>(*device).GetIndirectCountResources();
+    ASSERT_GE(resources.GetMostPassRecordSlots(), kDrawCount);
+
     const LimitedPagesFrame refused =
         DrawFrameWithPageLimits(*device, {.UploadPages = 1}, kDrawCount, /*maxDrawCount=*/1, /*count=*/1);
     EXPECT_EQ(refused.CellDrawCounts, std::vector<uint32_t>(kCellCount, 0u));
     EXPECT_EQ(refused.SkippedDraws, kDrawCount);
     EXPECT_EQ(refused.AllocationErrors, 1u) << "the refused page is tried once in the pass";
+    EXPECT_TRUE(WarningNames(refused.SkipWarnings, kDrawCount, kDrawCount))
+        << refused.SkipWarnings.size() << " warnings: " << (refused.SkipWarnings.empty() ? "" : refused.SkipWarnings[0]);
+    device->Shutdown();
+}
+
+// The same refusal where the records have no command: without command pages, the arguments of 4200 one-record
+// draws, 32 bytes each, do not fit the first upload page.
+TEST(MetalCommandList, DrawIndexedIndirectCountCountsDrawsSkippedWhenRecordArgumentsAreRefused)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    constexpr uint32_t kDrawCount = 4200;
+
+    const LimitedPagesFrame refused = DrawFrameWithPageLimits(*device, {.CommandPages = 0, .UploadPages = 1},
+                                                              kDrawCount, /*maxDrawCount=*/1, /*count=*/1);
+    EXPECT_EQ(refused.CellDrawCounts, std::vector<uint32_t>(kCellCount, 0u));
+    EXPECT_EQ(refused.SkippedDraws, kDrawCount);
+    EXPECT_EQ(refused.AllocationErrors, 2u) << "one command page and one upload page are tried once in the pass";
     EXPECT_TRUE(WarningNames(refused.SkipWarnings, kDrawCount, kDrawCount))
         << refused.SkipWarnings.size() << " warnings: " << (refused.SkipWarnings.empty() ? "" : refused.SkipWarnings[0]);
     device->Shutdown();
@@ -5143,6 +5741,81 @@ TEST(MetalDescriptorSets, ASetUpdatedBetweenTwoBindsOnOneEncoderDeclaresItsNewRe
     device->Shutdown();
 }
 
+// A worker writes a texture into a bindless array while the recording thread binds the set. The resident list that
+// the next bind declares holds that texture: without it the GPU may sample the texture as zero.
+TEST(MetalDescriptorSets, ATextureWrittenDuringABindStaysInTheResidentList)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    auto& metalDevice = static_cast<MetalDevice&>(*device);
+
+    // Many slots make the walk over the array long, so that a write falls inside it.
+    constexpr uint32_t kSlots = 8192;
+    constexpr uint32_t kWrites = 512;
+    DescriptorSetDesc setDesc{};
+    DescriptorBinding images{};
+    images.binding = 0;
+    images.type = DescriptorType::Texture;
+    images.count = kSlots;
+    images.shaderStages = kShaderStageFragment;
+    setDesc.layout.bindings.push_back(images);
+    const DescriptorSetHandle set = device->CreateDescriptorSet(setDesc);
+    ASSERT_TRUE(set.IsValid());
+
+    TextureDesc textureDesc{};
+    textureDesc.width = 4;
+    textureDesc.height = 4;
+    textureDesc.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+    textureDesc.usage = static_cast<uint32_t>(TextureUsage::ShaderResource);
+    std::vector<TextureHandle> textures;
+    for (uint32_t i = 0; i < kWrites; ++i)
+    {
+        textures.push_back(device->CreateTexture(textureDesc));
+        ASSERT_TRUE(textures.back().IsValid());
+    }
+
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    cl->Begin();
+    JobSystem::WorkStealingThreadPool pool(1);
+    uint32_t lost = 0;
+    for (uint32_t i = 0; i < kWrites; ++i)
+    {
+        // Each round dirties the set, then one more write meets the bind that rebuilds the list.
+        device->UpdateImageBinding(set, 0, textures[i], kWrites + i);
+        std::atomic<bool> started{false};
+        JobSystem::JobCounter written;
+        pool.Run(
+            [&]
+            {
+                started.store(true, std::memory_order_release);
+                device->UpdateImageBinding(set, 0, textures[i], i);
+            },
+            written);
+        while (!started.load(std::memory_order_acquire))
+        {
+        }
+        cl->BindDescriptorSet(0, set, PipelineHandle{});
+        pool.Wait(written);
+        cl->BindDescriptorSet(0, set, PipelineHandle{});
+        // The set holds each written texture at two slots, and the list has one entry for each slot.
+        const MetalDescriptorSet* const table = metalDevice.GetMetalDescriptorSet(set);
+        ASSERT_NE(table, nullptr);
+        lost += table->compactResidents.Size() != 2u * (i + 1u) ? 1u : 0u;
+    }
+    EXPECT_EQ(lost, 0u) << "binds whose resident list misses a written texture, of " << kWrites;
+
+    cl->End();
+    for (const TextureHandle texture : textures)
+    {
+        device->DestroyTexture(texture);
+    }
+    device->DestroyDescriptorSet(set);
+    device->Shutdown();
+}
+
 // A recycled frame slot gives a new transient set the table of an old one: the same buffer and
 // offset, and storage with the same history of writes. An encoder that bound the old set must
 // still declare the new set's resources. The renderer does not reach this state today: the test pins the clock.
@@ -6529,6 +7202,609 @@ TEST(MetalTimestampSpans, PassAfterADispatchOutsideAnyEventGetsItsOwnNamedEncode
     device->Shutdown();
 }
 
+namespace
+{
+// Single-triangle BLAS/TLAS setup shared across the acceleration-structure timestamp tests.
+struct TriangleAccelerationStructureFixture
+{
+    BufferHandle VertexBuffer{};
+    BufferHandle IndexBuffer{};
+    BlasTriangleGeometry Geometry{};
+    AccelerationStructureHandle Blas{};
+    TlasSlotHandle TlasSlot{};
+    BufferHandle InstanceBuffer{};
+
+    // Optional compute resources for tests that mix AS builds with compute dispatches.
+    PipelineHandle ComputePipeline{};
+    BufferHandle UniformBuffer{};
+    BufferHandle StorageBuffer{};
+    DescriptorSetHandle ComputeSet{};
+
+    void Create(IDevice& device, MetalAccelerationStructures& backend, const char* tlasName,
+                bool includeCompute = false)
+    {
+        const std::array<GameEngine::Mathematics::Vector3, 3> triangleVertices{
+            GameEngine::Mathematics::Vector3(-1.0f, -1.0f, 0.0f),
+            GameEngine::Mathematics::Vector3(1.0f, -1.0f, 0.0f),
+            GameEngine::Mathematics::Vector3(0.0f, 1.0f, 0.0f),
+        };
+        const std::array<uint16_t, 3> triangleIndices{0u, 1u, 2u};
+
+        BufferDesc vertexDesc{};
+        vertexDesc.size = sizeof(triangleVertices);
+        vertexDesc.usage = static_cast<uint32_t>(BufferUsage::Vertex | BufferUsage::AccelerationStructureBuildInput |
+                                                 BufferUsage::ShaderDeviceAddress | BufferUsage::TransferDst);
+        vertexDesc.memoryUsage = BufferMemoryUsage::Upload;
+        vertexDesc.debugName = "AsTimestampSpan.Verts";
+        VertexBuffer = device.CreateBuffer(vertexDesc);
+        ASSERT_TRUE(VertexBuffer.IsValid());
+        device.UpdateBuffer(VertexBuffer, 0u, sizeof(triangleVertices), triangleVertices.data());
+
+        BufferDesc indexDesc{};
+        indexDesc.size = sizeof(triangleIndices);
+        indexDesc.usage = static_cast<uint32_t>(BufferUsage::Index | BufferUsage::AccelerationStructureBuildInput |
+                                                BufferUsage::ShaderDeviceAddress | BufferUsage::TransferDst);
+        indexDesc.memoryUsage = BufferMemoryUsage::Upload;
+        indexDesc.debugName = "AsTimestampSpan.Indices";
+        IndexBuffer = device.CreateBuffer(indexDesc);
+        ASSERT_TRUE(IndexBuffer.IsValid());
+        device.UpdateBuffer(IndexBuffer, 0u, sizeof(triangleIndices), triangleIndices.data());
+
+        Geometry = BlasTriangleGeometry{};
+        Geometry.VertexAddress = device.GetBufferDeviceAddress(VertexBuffer);
+        Geometry.VertexStrideBytes = sizeof(GameEngine::Mathematics::Vector3);
+        Geometry.FirstVertex = 0u;
+        Geometry.MaxVertex = 2u;
+        Geometry.IndexAddress = device.GetBufferDeviceAddress(IndexBuffer);
+        Geometry.FirstIndex = 0u;
+        Geometry.IndexCount = 3u;
+        Geometry.IndexKind = IndexType::Uint16;
+
+        Blas = backend.CreateBlas(BlasDesc{Geometry});
+        ASSERT_TRUE(Blas.IsValid());
+        const uint64_t blasAddress = backend.GetBlasDeviceAddress(Blas);
+        ASSERT_NE(blasAddress, 0u);
+        ASSERT_TRUE(backend.ReserveBlasScratch(Blas, BlasBuildMode::Build));
+
+        TlasSlot = backend.AcquireTlasSlot(tlasName);
+        ASSERT_TRUE(TlasSlot.IsValid());
+
+        BufferDesc instanceDesc{};
+        instanceDesc.size = sizeof(TlasInstanceData);
+        instanceDesc.usage = static_cast<uint32_t>(BufferUsage::AccelerationStructureBuildInput);
+        instanceDesc.memoryUsage = BufferMemoryUsage::Upload;
+        instanceDesc.flags = BufferCreateFlags::PersistentlyMapped;
+        instanceDesc.debugName = "AsTimestampSpan.Instance";
+        InstanceBuffer = device.CreateBuffer(instanceDesc);
+        ASSERT_TRUE(InstanceBuffer.IsValid());
+        auto* instanceData = static_cast<TlasInstanceData*>(device.MapBuffer(InstanceBuffer));
+        ASSERT_NE(instanceData, nullptr);
+        std::memset(instanceData, 0, sizeof(TlasInstanceData));
+        instanceData->Transform[0] = 1.0f;
+        instanceData->Transform[5] = 1.0f;
+        instanceData->Transform[10] = 1.0f;
+        instanceData->CustomIndexAndMask = (0xFFu << 24) | 1u;
+        instanceData->SbtOffsetAndFlags = kTlasInstanceFlagTriangleFacingCullDisable << 24;
+        instanceData->BlasAddress = blasAddress;
+        ASSERT_TRUE(backend.PrepareTlas(TlasSlot, 1u));
+
+        if (includeCompute)
+        {
+            const DescriptorSetLayoutDesc layout = MakeUniformStorageLayout();
+            ComputePipeline = CreateUniformStoragePipeline(device, layout);
+            ASSERT_TRUE(ComputePipeline.IsValid());
+            UniformBuffer = CreateBindingBuffer(device, static_cast<uint32_t>(BufferUsage::Uniform));
+            StorageBuffer = CreateBindingBuffer(device, static_cast<uint32_t>(BufferUsage::Storage));
+            ASSERT_TRUE(UniformBuffer.IsValid() && StorageBuffer.IsValid());
+            ComputeSet = CreateUniformStorageSet(device, layout, UniformBuffer, StorageBuffer);
+            ASSERT_TRUE(ComputeSet.IsValid());
+        }
+    }
+
+    void Destroy(IDevice& device, MetalAccelerationStructures& backend)
+    {
+        if (TlasSlot.IsValid())
+        {
+            backend.ReleaseTlasSlot(TlasSlot);
+            TlasSlot = {};
+        }
+        if (Blas.IsValid())
+        {
+            backend.DestroyBlas(Blas);
+            Blas = {};
+        }
+        backend.CollectGarbage();
+        if (ComputeSet.IsValid())
+        {
+            device.DestroyDescriptorSet(ComputeSet);
+            ComputeSet = {};
+        }
+        if (ComputePipeline.IsValid())
+        {
+            device.DestroyPipeline(ComputePipeline);
+            ComputePipeline = {};
+        }
+        for (BufferHandle* buffer : {&UniformBuffer, &StorageBuffer, &InstanceBuffer, &IndexBuffer, &VertexBuffer})
+        {
+            if (buffer->IsValid())
+            {
+                device.DestroyBuffer(*buffer);
+                *buffer = {};
+            }
+        }
+    }
+};
+} // namespace
+
+// Acceleration-structure builds must attach boundary samples to their AS encoder and mark the encoder open for
+// spans, so back-to-back builds share one encoder and an AS build after a blit samples its own encoder boundaries.
+TEST(MetalTimestampSpans, AccelerationStructureBuildsSampleTheirOwnEncoderBoundaries)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    if (!device->GetCapabilities().supportsRayQuery)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "device has no ray query support";
+    }
+    auto* rawBackend = device->GetAccelerationStructureBackend();
+    if (rawBackend == nullptr)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Metal device lacks acceleration-structure support";
+    }
+    IQueryPool* pool = device->GetQueryPool();
+    if (pool == nullptr || !pool->IsValid())
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "device has no timestamp query pool";
+    }
+    EXPECT_EQ(pool->GetTimestampSemantics(), TimestampSemantics::EncoderSpan);
+
+    auto* backend = static_cast<MetalAccelerationStructures*>(rawBackend);
+    TriangleAccelerationStructureFixture fixture{};
+    ASSERT_NO_FATAL_FAILURE(fixture.Create(*device, *backend, "AsTimestampSpan.Tlas"));
+
+    const AccelerationStructureHandle isolatedBlas = backend->CreateBlas(BlasDesc{fixture.Geometry});
+    ASSERT_TRUE(isolatedBlas.IsValid());
+    ASSERT_TRUE(backend->ReserveBlasScratch(isolatedBlas, BlasBuildMode::Build));
+
+    constexpr size_t kCopySize = 256;
+    BufferDesc copyDesc{};
+    copyDesc.size = kCopySize;
+    copyDesc.usage = static_cast<uint32_t>(BufferUsage::TransferSrc | BufferUsage::TransferDst);
+    const BufferHandle copySource = device->CreateBuffer(copyDesc);
+    const BufferHandle copyDestination = device->CreateBuffer(copyDesc);
+    ASSERT_TRUE(copySource.IsValid());
+    ASSERT_TRUE(copyDestination.IsValid());
+
+    const uint32_t slot = device->GetFrameIndex();
+    pool->BeginFrame(slot);
+
+    // Command list 1: BLAS build and TLAS build back-to-back share one open AS encoder.
+    SpanResult blasSpan;
+    SpanResult tlasSpan;
+    {
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        ASSERT_NE(commandList, nullptr);
+        commandList->Begin();
+        backend->RecordPreBuildBarrier(*commandList);
+        blasSpan.BeginQuery = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanBegin);
+        backend->RecordBlasBuild(*commandList, fixture.Blas, fixture.Geometry);
+        blasSpan.EndQuery = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanEnd);
+
+        tlasSpan.BeginQuery = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanBegin);
+        backend->RecordTlasBuild(*commandList, fixture.TlasSlot, fixture.InstanceBuffer, 0u, 1u);
+        tlasSpan.EndQuery = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanEnd);
+        commandList->End();
+        device->ExecuteCommandLists({commandList.get()});
+        device->WaitForIdle();
+    }
+
+    pool->BeginFrame(slot);
+    ResolveSpan(*pool, blasSpan);
+    ResolveSpan(*pool, tlasSpan);
+
+    ASSERT_TRUE(blasSpan.Resolved) << "BLAS build timestamps were not resolved";
+    ASSERT_TRUE(tlasSpan.Resolved) << "TLAS build timestamps were not resolved";
+    EXPECT_NE(blasSpan.BeginUnit, IQueryPool::kInvalidTimestampUnit);
+    EXPECT_EQ(blasSpan.BeginUnit, blasSpan.EndUnit);
+    EXPECT_EQ(tlasSpan.BeginUnit, blasSpan.BeginUnit);
+    EXPECT_EQ(tlasSpan.EndUnit, blasSpan.EndUnit);
+
+    uint64_t blasTicks = 0;
+    uint64_t tlasTicks = 0;
+    ASSERT_TRUE(pool->GetTimestampSpanTicks(blasSpan.BeginQuery, blasSpan.EndQuery, blasTicks));
+    ASSERT_TRUE(pool->GetTimestampSpanTicks(tlasSpan.BeginQuery, tlasSpan.EndQuery, tlasTicks));
+    EXPECT_GT(blasTicks, 0u);
+    EXPECT_EQ(tlasTicks, blasTicks);
+
+    // Command list 2: a blit span followed by an AS build span must open a distinct AS encoder.
+    SpanResult blitSpan;
+    SpanResult asIsolatedSpan;
+    {
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        ASSERT_NE(commandList, nullptr);
+        commandList->Begin();
+        blitSpan.BeginQuery = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanBegin);
+        commandList->CopyBuffer(copySource, copyDestination, kCopySize);
+        blitSpan.EndQuery = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanEnd);
+
+        asIsolatedSpan.BeginQuery = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanBegin);
+        backend->RecordBlasBuild(*commandList, isolatedBlas, fixture.Geometry);
+        asIsolatedSpan.EndQuery = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanEnd);
+        commandList->End();
+        device->ExecuteCommandLists({commandList.get()});
+        device->WaitForIdle();
+    }
+
+    pool->BeginFrame(slot);
+    ResolveSpan(*pool, blitSpan);
+    ResolveSpan(*pool, asIsolatedSpan);
+
+    ASSERT_TRUE(blitSpan.Resolved);
+    ASSERT_TRUE(asIsolatedSpan.Resolved);
+    EXPECT_NE(blitSpan.BeginUnit, IQueryPool::kInvalidTimestampUnit);
+    EXPECT_EQ(blitSpan.BeginUnit, blitSpan.EndUnit);
+    EXPECT_NE(asIsolatedSpan.BeginUnit, IQueryPool::kInvalidTimestampUnit);
+    EXPECT_EQ(asIsolatedSpan.BeginUnit, asIsolatedSpan.EndUnit);
+    EXPECT_NE(asIsolatedSpan.BeginUnit, blitSpan.BeginUnit)
+        << "AS span must sample its own AS encoder rather than the preceding blit encoder";
+
+    uint64_t blitTicks = 0;
+    uint64_t asIsolatedTicks = 0;
+    uint64_t combinedTicks = 0;
+    ASSERT_TRUE(pool->GetTimestampSpanTicks(blitSpan.BeginQuery, blitSpan.EndQuery, blitTicks));
+    ASSERT_TRUE(pool->GetTimestampSpanTicks(asIsolatedSpan.BeginQuery, asIsolatedSpan.EndQuery, asIsolatedTicks));
+    ASSERT_TRUE(pool->GetTimestampSpanTicks(blitSpan.BeginQuery, asIsolatedSpan.EndQuery, combinedTicks));
+    EXPECT_GT(asIsolatedTicks, 0u);
+    EXPECT_EQ(combinedTicks, blitTicks + asIsolatedTicks);
+
+    backend->DestroyBlas(isolatedBlas);
+    fixture.Destroy(*device, *backend);
+    device->DestroyBuffer(copySource);
+    device->DestroyBuffer(copyDestination);
+    device->WaitForIdle();
+    device->Shutdown();
+}
+
+// Covers boundary cases for acceleration-structure encoder timestamps:
+// - a single span crossing BLAS -> blit -> compute -> TLAS encoders
+// - a failed/no-op AS build (no encoder opened) and an empty AS encoder
+// - sample-slot exhaustion and subsequent frame recovery
+// - reusing one CommandList across all ring slices and without profiling
+TEST(MetalTimestampSpans, AccelerationStructureEdgeCasesAndPoolExhaustion)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    if (!device->GetCapabilities().supportsRayQuery)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "device has no ray query support";
+    }
+    auto* rawBackend = device->GetAccelerationStructureBackend();
+    if (rawBackend == nullptr)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Metal device lacks acceleration-structure support";
+    }
+    IQueryPool* pool = device->GetQueryPool();
+    if (pool == nullptr || !pool->IsValid())
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "device has no timestamp query pool";
+    }
+
+    auto* backend = static_cast<MetalAccelerationStructures*>(rawBackend);
+    TriangleAccelerationStructureFixture fixture{};
+    ASSERT_NO_FATAL_FAILURE(fixture.Create(*device, *backend, "AsEdge.Tlas", /*includeCompute=*/true));
+
+    constexpr size_t kCopySize = 256;
+    BufferDesc copyDesc{};
+    copyDesc.size = kCopySize;
+    copyDesc.usage = static_cast<uint32_t>(BufferUsage::TransferSrc | BufferUsage::TransferDst);
+    const BufferHandle copySource = device->CreateBuffer(copyDesc);
+    const BufferHandle copyDestination = device->CreateBuffer(copyDesc);
+    ASSERT_TRUE(copySource.IsValid() && copyDestination.IsValid());
+
+    // 1. No-timestamp baseline (m_TimestampPool == nullptr) with AS build.
+    {
+        auto untimestampedList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        untimestampedList->Begin();
+        backend->RecordBlasBuild(*untimestampedList, fixture.Blas, fixture.Geometry);
+        untimestampedList->End();
+        device->ExecuteCommandLists({untimestampedList.get()});
+        device->WaitForIdle();
+    }
+
+    // 1b. AS timestamps recorded before BeginFrame() has ever been called resolve when frame 0 opens.
+    SpanResult preBeginFrameSpan{};
+    {
+        auto preBeginList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        preBeginList->Begin();
+        preBeginFrameSpan.BeginQuery = pool->WriteTimestamp(preBeginList.get(), TimestampPoint::SpanBegin);
+        backend->RecordBlasBuild(*preBeginList, fixture.Blas, fixture.Geometry);
+        preBeginFrameSpan.EndQuery = pool->WriteTimestamp(preBeginList.get(), TimestampPoint::SpanEnd);
+        preBeginList->End();
+        device->ExecuteCommandLists({preBeginList.get()});
+        device->WaitForIdle();
+    }
+
+    // 2. Single span across BLAS -> CopyBuffer -> Compute Dispatch -> TLAS,
+    // plus no-op invalid-handle AS build and empty AS encoder.
+    const uint32_t slot0 = 0u;
+    pool->BeginFrame(slot0);
+    ResolveSpan(*pool, preBeginFrameSpan);
+    ASSERT_TRUE(preBeginFrameSpan.Resolved);
+    uint64_t preBeginFrameTicks = 0;
+    ASSERT_TRUE(pool->GetTimestampSpanTicks(preBeginFrameSpan.BeginQuery, preBeginFrameSpan.EndQuery,
+                                            preBeginFrameTicks));
+    EXPECT_GT(preBeginFrameTicks, 0u);
+    SpanResult leadBlitSpan{};
+    SpanResult noopAsSpan{};
+    SpanResult multiSpan{};
+    SpanResult emptyAsSpan{};
+    {
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        commandList->Begin();
+
+        leadBlitSpan.BeginQuery = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanBegin);
+        commandList->CopyBuffer(copySource, copyDestination, kCopySize);
+        leadBlitSpan.EndQuery = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanEnd);
+
+        // Invalid BLAS returns early without opening an AS encoder: must resolve to 0 ticks.
+        noopAsSpan.BeginQuery = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanBegin);
+        backend->RecordBlasBuild(*commandList, AccelerationStructureHandle{}, fixture.Geometry);
+        noopAsSpan.EndQuery = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanEnd);
+
+        // One span crossing AS -> Blit -> Compute -> AS.
+        multiSpan.BeginQuery = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanBegin);
+        backend->RecordBlasBuild(*commandList, fixture.Blas, fixture.Geometry);
+        commandList->CopyBuffer(copySource, copyDestination, kCopySize);
+        commandList->SetPipeline(fixture.ComputePipeline);
+        commandList->BindDescriptorSet(0, fixture.ComputeSet, fixture.ComputePipeline);
+        commandList->Dispatch(1, 1, 1);
+        backend->RecordTlasBuild(*commandList, fixture.TlasSlot, fixture.InstanceBuffer, 0u, 1u);
+        multiSpan.EndQuery = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanEnd);
+
+        // Empty AS encoder after closing the previous encoder via CopyBuffer.
+        commandList->CopyBuffer(copySource, copyDestination, kCopySize);
+        emptyAsSpan.BeginQuery = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanBegin);
+        EXPECT_NE(static_cast<MetalCommandList&>(*commandList).EnsureAccelerationStructureEncoder(), nullptr);
+        emptyAsSpan.EndQuery = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanEnd);
+
+        commandList->End();
+        device->ExecuteCommandLists({commandList.get()});
+        device->WaitForIdle();
+    }
+
+    pool->BeginFrame(slot0);
+    ResolveSpan(*pool, leadBlitSpan);
+    ResolveSpan(*pool, noopAsSpan);
+    ResolveSpan(*pool, multiSpan);
+    ResolveSpan(*pool, emptyAsSpan);
+
+    ASSERT_TRUE(leadBlitSpan.Resolved);
+    ASSERT_TRUE(noopAsSpan.Resolved);
+    ASSERT_TRUE(multiSpan.Resolved);
+    // An empty AS encoder (no builds encoded) does not resolve GPU timestamps on Apple GPUs;
+    // both boundary slots stay invalid and GetTimestampSpanTicks reports 0 without failing validation.
+    uint64_t emptyAsTicks = 1;
+    ASSERT_TRUE(pool->GetTimestampSpanTicks(emptyAsSpan.BeginQuery, emptyAsSpan.EndQuery, emptyAsTicks));
+    if (emptyAsSpan.Resolved)
+    {
+        EXPECT_EQ(emptyAsSpan.BeginUnit, emptyAsSpan.EndUnit);
+        EXPECT_GE(emptyAsSpan.EndTicks, emptyAsSpan.BeginTicks);
+    }
+    else
+    {
+        EXPECT_EQ(emptyAsTicks, 0u);
+    }
+
+    uint64_t noopTicks = 1;
+    ASSERT_TRUE(pool->GetTimestampSpanTicks(noopAsSpan.BeginQuery, noopAsSpan.EndQuery, noopTicks));
+    EXPECT_EQ(noopTicks, 0u);
+
+    EXPECT_EQ(multiSpan.BeginUnit, leadBlitSpan.EndUnit + 1u);
+    EXPECT_EQ(multiSpan.EndUnit, multiSpan.BeginUnit + 3u)
+        << "multiSpan must cross 4 encoders: AS(BLAS), Blit, Compute, AS(TLAS)";
+    uint64_t leadTicks = 0;
+    uint64_t multiTicks = 0;
+    uint64_t leadPlusMultiTicks = 0;
+    ASSERT_TRUE(pool->GetTimestampSpanTicks(leadBlitSpan.BeginQuery, leadBlitSpan.EndQuery, leadTicks));
+    ASSERT_TRUE(pool->GetTimestampSpanTicks(multiSpan.BeginQuery, multiSpan.EndQuery, multiTicks));
+    ASSERT_TRUE(pool->GetTimestampSpanTicks(leadBlitSpan.BeginQuery, multiSpan.EndQuery, leadPlusMultiTicks));
+    EXPECT_GT(multiTicks, 0u);
+    EXPECT_EQ(leadPlusMultiTicks, leadTicks + multiTicks);
+
+    // 3. Exhaust the query pool's sample budget and verify AS encoder fallback and next-frame recovery.
+    const IQueryPool::Config defaultPoolConfig{};
+    const uint32_t exhaustionPairs = defaultPoolConfig.MaxTimestampQueries / 4u;
+    pool->BeginFrame(slot0);
+    uint32_t exhaustedBegin = UINT32_MAX;
+    uint32_t exhaustedEnd = UINT32_MAX;
+    {
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        commandList->Begin();
+        // Each iteration opens two 2-sample encoders (blit + compute = 4 sample slots).
+        // Write only one initial timestamp so queryCount does not exhaust before sampleCount.
+        (void)pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanBegin);
+        for (uint32_t pairIndex = 0; pairIndex < exhaustionPairs; ++pairIndex)
+        {
+            commandList->CopyBuffer(copySource, copyDestination, kCopySize);
+            commandList->SetPipeline(fixture.ComputePipeline);
+            commandList->BindDescriptorSet(0, fixture.ComputeSet, fixture.ComputePipeline);
+            commandList->Dispatch(1, 1, 1);
+        }
+        exhaustedBegin = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanBegin);
+        backend->RecordBlasBuild(*commandList, fixture.Blas, fixture.Geometry);
+        exhaustedEnd = pool->WriteTimestamp(commandList.get(), TimestampPoint::SpanEnd);
+        commandList->End();
+        device->ExecuteCommandLists({commandList.get()});
+        device->WaitForIdle();
+    }
+    pool->BeginFrame(slot0);
+    EXPECT_NE(exhaustedBegin, UINT32_MAX);
+    EXPECT_NE(exhaustedEnd, UINT32_MAX);
+    uint64_t exhaustedTicks = 0;
+    EXPECT_FALSE(pool->GetTimestampSpanTicks(exhaustedBegin, exhaustedEnd, exhaustedTicks))
+        << "exhausted AS span must stay unresolved rather than fabricating ticks";
+
+    // 4. Reuse one CommandList across every ring slice (with frame 1 untimestamped) and wrap back to slice 0.
+    const uint32_t framesInFlight = defaultPoolConfig.FramesInFlight;
+    ASSERT_GE(framesInFlight, 2u);
+    auto reusableCommandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+    std::vector<SpanResult> ringSpans(framesInFlight + 1u);
+    for (uint32_t frame = 0; frame <= framesInFlight; ++frame)
+    {
+        const uint32_t ringSlot = frame % framesInFlight;
+        pool->BeginFrame(ringSlot);
+        if (frame >= framesInFlight)
+        {
+            ResolveSpan(*pool, ringSpans[frame - framesInFlight]);
+            ASSERT_TRUE(ringSpans[frame - framesInFlight].Resolved);
+            uint64_t ticks = 0;
+            ASSERT_TRUE(pool->GetTimestampSpanTicks(ringSpans[frame - framesInFlight].BeginQuery,
+                                                    ringSpans[frame - framesInFlight].EndQuery, ticks));
+            EXPECT_GT(ticks, 0u);
+        }
+        reusableCommandList->Begin();
+        if (frame == 1u)
+        {
+            // No WriteTimestamp on this frame while m_TimestampPool stays non-null from frame 0.
+            backend->RecordBlasBuild(*reusableCommandList, fixture.Blas, fixture.Geometry);
+        }
+        else
+        {
+            ringSpans[frame].BeginQuery = pool->WriteTimestamp(reusableCommandList.get(), TimestampPoint::SpanBegin);
+            backend->RecordBlasBuild(*reusableCommandList, fixture.Blas, fixture.Geometry);
+            backend->RecordTlasBuild(*reusableCommandList, fixture.TlasSlot, fixture.InstanceBuffer, 0u, 1u);
+            ringSpans[frame].EndQuery = pool->WriteTimestamp(reusableCommandList.get(), TimestampPoint::SpanEnd);
+        }
+        reusableCommandList->End();
+        device->ExecuteCommandLists({reusableCommandList.get()});
+        device->WaitForIdle();
+    }
+    // Resolve the remaining timestamped frames (2..framesInFlight).
+    for (uint32_t frame = 2u; frame <= framesInFlight; ++frame)
+    {
+        pool->BeginFrame(frame % framesInFlight);
+        ResolveSpan(*pool, ringSpans[frame]);
+        ASSERT_TRUE(ringSpans[frame].Resolved);
+        uint64_t frameTicks = 0;
+        ASSERT_TRUE(pool->GetTimestampSpanTicks(ringSpans[frame].BeginQuery, ringSpans[frame].EndQuery, frameTicks));
+        EXPECT_GT(frameTicks, 0u);
+    }
+
+    fixture.Destroy(*device, *backend);
+    device->DestroyBuffer(copySource);
+    device->DestroyBuffer(copyDestination);
+    device->WaitForIdle();
+    device->Shutdown();
+}
+
+// A profiled render graph gives each pass a nonzero GPU span. Back-to-back BLAS and TLAS passes share one encoder
+// span; the compute pass that follows has its own.
+TEST(MetalTimestampSpans, RenderGraphAccelerationStructurePassesProfileCleanly)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    if (!device->GetCapabilities().supportsRayQuery)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "device has no ray query support";
+    }
+    auto* rawBackend = device->GetAccelerationStructureBackend();
+    if (rawBackend == nullptr)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Metal device lacks acceleration-structure support";
+    }
+    IQueryPool* pool = device->GetQueryPool();
+    if (pool == nullptr || !pool->IsValid())
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "device has no timestamp query pool";
+    }
+
+    auto* backend = static_cast<MetalAccelerationStructures*>(rawBackend);
+    TriangleAccelerationStructureFixture fixture{};
+    ASSERT_NO_FATAL_FAILURE(fixture.Create(*device, *backend, "RenderGraphAsTimestamp.Tlas", /*includeCompute=*/true));
+
+    BufferDesc written{};
+    written.size = 256;
+    written.usage = static_cast<uint32_t>(BufferUsage::Storage);
+
+    RenderGraph::RGResourcePool persistent(device.get());
+    RenderGraph::RGTransientPool transient(device.get());
+    RenderGraph::RGUploadRing ring(device.get(), 2, 4096);
+    RenderGraph::RGFrame frame(device.get(), &persistent, &transient, &ring);
+    frame.SetProfilingEnabled(true);
+
+    for (uint64_t frameIndex = 0; frameIndex < 2; ++frameIndex)
+    {
+        frame.BeginFrame(frameIndex);
+        RenderGraph::RGBuffer blasOutput = frame.CreateBuffer("BlasOutput", written);
+        RenderGraph::RGBuffer tlasOutput = frame.CreateBuffer("TlasOutput", written);
+        RenderGraph::RGBuffer computeOutput = frame.CreateBuffer("ComputeOutput", written);
+        frame.AddPass(
+            "BuildBlas", 0, [blasOutput](RenderGraph::RGPassBuilder& builder) { builder.Write(blasOutput); },
+            [backend, &fixture](RenderGraph::RGContext& context) {
+                backend->RecordPreBuildBarrier(*context.Cmd);
+                backend->RecordBlasBuild(*context.Cmd, fixture.Blas, fixture.Geometry);
+            });
+        frame.AddPass(
+            "BuildTlas", 0,
+            [blasOutput, tlasOutput](RenderGraph::RGPassBuilder& builder) {
+                builder.Read(blasOutput);
+                builder.Write(tlasOutput);
+            },
+            [backend, &fixture](RenderGraph::RGContext& context) {
+                backend->RecordTlasBuild(*context.Cmd, fixture.TlasSlot, fixture.InstanceBuffer, 0u, 1u);
+            });
+        frame.AddPass(
+            "UseTlasCompute", 0,
+            [tlasOutput, computeOutput](RenderGraph::RGPassBuilder& builder) {
+                builder.Read(tlasOutput);
+                builder.Write(computeOutput);
+            },
+            [&fixture](RenderGraph::RGContext& context) {
+                context.Cmd->SetPipeline(fixture.ComputePipeline);
+                context.Cmd->BindDescriptorSet(0, fixture.ComputeSet, fixture.ComputePipeline);
+                context.Cmd->Dispatch(1, 1, 1);
+            });
+        frame.MarkOutput(computeOutput);
+        frame.Execute();
+        device->WaitForIdle();
+        pool->BeginFrame(device->GetFrameIndex());
+    }
+
+    const auto timings = frame.LastFrameProfiling().Passes;
+    ASSERT_EQ(timings.size(), 3u);
+    EXPECT_GT(timings[0].GpuSpanMs, 0.0);
+    EXPECT_GT(timings[1].GpuSpanMs, 0.0);
+    EXPECT_GT(timings[2].GpuSpanMs, 0.0);
+    // BuildBlas and BuildTlas share one AS encoder when nothing separates them, and UseTlasCompute gets its own.
+    EXPECT_EQ(timings[0].BeginUnit, timings[1].BeginUnit);
+    EXPECT_TRUE(timings[0].SpanShared);
+    EXPECT_TRUE(timings[1].SpanShared);
+    EXPECT_NE(timings[2].BeginUnit, timings[0].BeginUnit);
+    EXPECT_FALSE(timings[2].SpanShared);
+
+    fixture.Destroy(*device, *backend);
+    device->WaitForIdle();
+    device->Shutdown();
+}
+
 // ClearColorImageSubresource is a transfer clear: the engine contract (and
 // vkCmdClearColorImage) needs only TransferDst usage. Metal's render-pass
 // clear needs MTLTextureUsageRenderTarget, which a texture created
@@ -7176,6 +8452,802 @@ TEST(MetalCommandListDeathTest, DrawIndexedIndirectCountWithoutIndirectPassFlagA
 #endif
 }
 
+#if RENDERING_HAS_SHADERC
+// A single instanced draw whose vertex shader writes gl_Layer = gl_InstanceIndex routes distinct
+// reverse-Z depths into every layer of a D32_FLOAT Texture2DArray, both for a whole-array attach
+// and for a multi-layer sub-range view attached through RenderGraph.
+TEST(MetalRenderPasses, VertexShaderOutputLayerRoutesDepthAcrossArray)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    auto& metal = static_cast<MetalDevice&>(*device);
+    const bool supportsLayered =
+        metal.GetMTLDevice()->supportsFamily(MTL::GPUFamilyApple5) ||
+        metal.GetMTLDevice()->supportsFamily(MTL::GPUFamilyMac2);
+    EXPECT_EQ(device->GetCapabilities().supportsShaderOutputLayer, supportsLayered);
+    if (!supportsLayered)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Metal GPU family lacks vertex layer output";
+    }
+
+    constexpr uint32_t kDim = 8;
+    constexpr uint32_t kLayers = 4;
+    static constexpr const char* kVertSrc = R"(
+#version 460
+#extension GL_ARB_shader_viewport_layer_array : require
+layout(push_constant) uniform LayerDepths
+{
+    vec4 depths;
+} pc;
+void main()
+{
+    vec2 pos = vec2((gl_VertexIndex == 1) ? 3.0 : -1.0,
+                    (gl_VertexIndex == 2) ? 3.0 : -1.0);
+    float z = pc.depths.x;
+    if (gl_InstanceIndex == 1) z = pc.depths.y;
+    else if (gl_InstanceIndex == 2) z = pc.depths.z;
+    else if (gl_InstanceIndex == 3) z = pc.depths.w;
+    gl_Position = vec4(pos, z, 1.0);
+    gl_Layer = gl_InstanceIndex;
+}
+)";
+    const std::vector<uint8_t> vertSpv = CompileGlsl(kVertSrc, shaderc_vertex_shader, "layered-depth.vert");
+    ASSERT_FALSE(vertSpv.empty());
+
+    TextureDesc depthDesc{};
+    depthDesc.width = kDim;
+    depthDesc.height = kDim;
+    depthDesc.arrayLayers = kLayers;
+    depthDesc.format = static_cast<uint32_t>(TextureFormat::D32_FLOAT);
+    depthDesc.usage = static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::TransferSrc);
+    depthDesc.debugName = "LayeredDepthArray";
+    const TextureHandle depth = device->CreateTexture(depthDesc);
+    ASSERT_TRUE(depth.IsValid());
+
+    PipelineDesc pipeDesc{};
+    pipeDesc.type = PipelineType::Graphics;
+    pipeDesc.vertexShader = vertSpv;
+    pipeDesc.depthAttachmentFormat = static_cast<uint32_t>(TextureFormat::D32_FLOAT);
+    pipeDesc.pushConstantSize = sizeof(float) * 4;
+    pipeDesc.pushConstantStagesMask = kShaderStageVertex;
+    pipeDesc.rasterizationState.cullMode = CullModeFlagBits::None;
+    pipeDesc.depthStencilState.depthTestEnable = true;
+    pipeDesc.depthStencilState.depthWriteEnable = true;
+    pipeDesc.depthStencilState.depthCompareOp = ReverseZ::kNearerOrEqual;
+    pipeDesc.debugName = "LayeredDepthOnly";
+    const PipelineHandle pipeline = device->CreatePipeline(pipeDesc);
+    ASSERT_TRUE(pipeline.IsValid());
+
+    RenderGraph::RGResourcePool persistent(device.get());
+    RenderGraph::RGTransientPool transient(device.get());
+    RenderGraph::RGUploadRing ring(device.get(), 2, 4096);
+    RenderGraph::RGFrame frame(device.get(), &persistent, &transient, &ring);
+
+    // Pass 1: whole-array attach via RenderGraph (BaseLayer = 0, LayerCount = 4).
+    // Four scalar per-layer depths match the vec4 GPU push-constant block layout.
+    const std::array<float, kLayers> fullDepths = {0.25f, 0.5f, 0.75f, 0.875f};
+    frame.BeginFrame(0);
+    const RenderGraph::RGTexture rgDepth0 = frame.ImportExternalTexture(
+        "LayeredDepth.Full", depth, ResourceState::Undefined, TextureFormat::D32_FLOAT, 1u, kLayers);
+    frame.AddPass(
+        "LayeredDepthFull", 0,
+        [rgDepth0](RenderGraph::RGPassBuilder& builder)
+        {
+            builder.AttachDepth(rgDepth0,
+                                {.Load = RenderGraph::RGLoadOp::Clear, .Clear = {.Depth = ReverseZ::kClearFar}},
+                                RenderGraph::RGDepthAccess::ReadWrite,
+                                RenderGraph::RGRange{.BaseLayer = 0, .LayerCount = kLayers});
+            builder.PreventCulling();
+        },
+        [pipeline, &fullDepths](RenderGraph::RGContext& context)
+        {
+            context.Cmd->SetPipeline(pipeline);
+            context.Cmd->SetViewport(0.0f, 0.0f, static_cast<float>(kDim), static_cast<float>(kDim));
+            context.Cmd->SetScissor(0, 0, kDim, kDim);
+            context.Cmd->SetPushConstants(fullDepths);
+            context.Cmd->Draw(3, kLayers);
+        });
+    frame.Execute();
+    device->WaitForIdle();
+
+    for (uint32_t layer = 0; layer < kLayers; ++layer)
+    {
+        const std::vector<uint8_t> bytes =
+            ReadBackSubresource(*device, depth, 0u, layer, kDim, kDim, sizeof(float));
+        float first = -1.0f;
+        std::memcpy(&first, bytes.data(), sizeof(first));
+        EXPECT_EQ(CountFloatsNotEqualTo(bytes, fullDepths[layer]), 0u)
+            << "whole-array depth mismatch on layer " << layer << " (first=" << first
+            << ", expected=" << fullDepths[layer] << ")";
+    }
+
+    // Pass 2: multi-layer sub-range attach (layers 1..2); outer layers 0 and 3 must stay untouched.
+    // Four scalar per-layer depths match the vec4 GPU push-constant block layout.
+    const std::array<float, kLayers> subDepths = {0.125f, 0.625f, 0.0f, 0.0f};
+    frame.BeginFrame(1);
+    const RenderGraph::RGTexture rgDepth1 = frame.ImportExternalTexture(
+        "LayeredDepth.Sub", depth, ResourceState::DepthWrite, TextureFormat::D32_FLOAT, 1u, kLayers);
+    frame.AddPass(
+        "LayeredDepthSubRange", 0,
+        [rgDepth1](RenderGraph::RGPassBuilder& builder)
+        {
+            builder.AttachDepth(rgDepth1,
+                                {.Load = RenderGraph::RGLoadOp::Clear, .Clear = {.Depth = ReverseZ::kClearFar}},
+                                RenderGraph::RGDepthAccess::ReadWrite,
+                                RenderGraph::RGRange{.BaseLayer = 1, .LayerCount = 2});
+            builder.PreventCulling();
+        },
+        [pipeline, &subDepths](RenderGraph::RGContext& context)
+        {
+            context.Cmd->SetPipeline(pipeline);
+            context.Cmd->SetViewport(0.0f, 0.0f, static_cast<float>(kDim), static_cast<float>(kDim));
+            context.Cmd->SetScissor(0, 0, kDim, kDim);
+            context.Cmd->SetPushConstants(subDepths);
+            context.Cmd->Draw(3, 2);
+        });
+    frame.Execute();
+    device->WaitForIdle();
+
+    const std::array<float, kLayers> expectedAfterSub = {0.25f, 0.125f, 0.625f, 0.875f};
+    for (uint32_t layer = 0; layer < kLayers; ++layer)
+    {
+        const std::vector<uint8_t> bytes =
+            ReadBackSubresource(*device, depth, 0u, layer, kDim, kDim, sizeof(float));
+        float first = -1.0f;
+        std::memcpy(&first, bytes.data(), sizeof(first));
+        EXPECT_EQ(CountFloatsNotEqualTo(bytes, expectedAfterSub[layer]), 0u)
+            << "sub-range depth mismatch on layer " << layer << " (first=" << first
+            << ", expected=" << expectedAfterSub[layer] << ")";
+    }
+
+    device->DestroyPipeline(pipeline);
+    device->DestroyTexture(depth);
+    device->Shutdown();
+}
+
+// Explicit 2D-array attachment views on both color and D32 depth route each instanced draw slice
+// to its matching array layer in one render pass.
+TEST(MetalRenderPasses, VertexShaderOutputLayerRoutesColorAndDepth)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    auto& metal = static_cast<MetalDevice&>(*device);
+    const bool supportsLayered =
+        metal.GetMTLDevice()->supportsFamily(MTL::GPUFamilyApple5) ||
+        metal.GetMTLDevice()->supportsFamily(MTL::GPUFamilyMac2);
+    EXPECT_EQ(device->GetCapabilities().supportsShaderOutputLayer, supportsLayered);
+    if (!supportsLayered)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Metal GPU family lacks vertex layer output";
+    }
+
+    constexpr uint32_t kDim = 8;
+    constexpr uint32_t kLayers = 2;
+    static constexpr const char* kVertSrc = R"(
+#version 460
+#extension GL_ARB_shader_viewport_layer_array : require
+layout(location = 0) flat out uint vLayer;
+void main()
+{
+    vec2 pos = vec2((gl_VertexIndex == 1) ? 3.0 : -1.0,
+                    (gl_VertexIndex == 2) ? 3.0 : -1.0);
+    float z = (gl_InstanceIndex == 0) ? 0.25 : 0.75;
+    gl_Position = vec4(pos, z, 1.0);
+    gl_Layer = gl_InstanceIndex;
+    vLayer = uint(gl_InstanceIndex);
+}
+)";
+    static constexpr const char* kFragSrc = R"(
+#version 460
+layout(location = 0) flat in uint vLayer;
+layout(location = 0) out vec4 oColor;
+void main()
+{
+    oColor = (vLayer == 0u) ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(0.0, 1.0, 0.0, 1.0);
+}
+)";
+    const std::vector<uint8_t> vertSpv = CompileGlsl(kVertSrc, shaderc_vertex_shader, "layered-color.vert");
+    const std::vector<uint8_t> fragSpv = CompileGlsl(kFragSrc, shaderc_fragment_shader, "layered-color.frag");
+    ASSERT_FALSE(vertSpv.empty());
+    ASSERT_FALSE(fragSpv.empty());
+
+    TextureDesc colorDesc{};
+    colorDesc.width = kDim;
+    colorDesc.height = kDim;
+    colorDesc.arrayLayers = kLayers;
+    colorDesc.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+    colorDesc.usage = static_cast<uint32_t>(TextureUsage::RenderTarget | TextureUsage::TransferSrc);
+    colorDesc.debugName = "LayeredColorArray";
+    const TextureHandle color = device->CreateTexture(colorDesc);
+    ASSERT_TRUE(color.IsValid());
+
+    TextureDesc depthDesc{};
+    depthDesc.width = kDim;
+    depthDesc.height = kDim;
+    depthDesc.arrayLayers = kLayers;
+    depthDesc.format = static_cast<uint32_t>(TextureFormat::D32_FLOAT);
+    depthDesc.usage = static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::TransferSrc);
+    depthDesc.debugName = "LayeredColorDepthArray";
+    const TextureHandle depth = device->CreateTexture(depthDesc);
+    ASSERT_TRUE(depth.IsValid());
+
+    PipelineDesc pipeDesc{};
+    pipeDesc.type = PipelineType::Graphics;
+    pipeDesc.vertexShader = vertSpv;
+    pipeDesc.pixelShader = fragSpv;
+    pipeDesc.colorAttachmentFormats = {static_cast<uint32_t>(TextureFormat::RGBA8_UNORM)};
+    pipeDesc.depthAttachmentFormat = static_cast<uint32_t>(TextureFormat::D32_FLOAT);
+    pipeDesc.rasterizationState.cullMode = CullModeFlagBits::None;
+    pipeDesc.depthStencilState.depthTestEnable = true;
+    pipeDesc.depthStencilState.depthWriteEnable = true;
+    pipeDesc.depthStencilState.depthCompareOp = ReverseZ::kNearerOrEqual;
+    pipeDesc.debugName = "LayeredColorAndDepth";
+    const PipelineHandle pipeline = device->CreatePipeline(pipeDesc);
+    ASSERT_TRUE(pipeline.IsValid());
+
+    ASSERT_TRUE(device->BeginFrame());
+    auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+    commandList->Begin();
+    RenderPassDesc pass{};
+    pass.colorTargets[0] = color;
+    pass.colorTargetCount = 1;
+    pass.clearColor[0] = true;
+    pass.clearColorValue[0] = GameEngine::ColorLinear(0.0f, 0.0f, 0.0f, 1.0f);
+    pass.colorStoreOp[0] = RenderPassDesc::StoreOp::Store;
+    pass.useColorView[0] = true;
+    pass.colorViewDesc[0].viewType = TextureViewType::View2DArray;
+    pass.colorViewDesc[0].aspect = TextureAspect::Color;
+    pass.colorViewDesc[0].baseLayer = 0;
+    pass.colorViewDesc[0].layerCount = kLayers;
+    pass.depthTarget = depth;
+    pass.clearDepth = true;
+    pass.clearDepthValue = ReverseZ::kClearFar;
+    pass.depthLoadOp = RenderPassDesc::LoadOp::Clear;
+    pass.depthStoreOp = RenderPassDesc::StoreOp::Store;
+    pass.useDepthView = true;
+    pass.depthViewDesc.viewType = TextureViewType::View2DArray;
+    pass.depthViewDesc.aspect = TextureAspect::Depth;
+    pass.depthViewDesc.baseLayer = 0;
+    pass.depthViewDesc.layerCount = kLayers;
+    commandList->BeginRenderPass(pass);
+    commandList->SetPipeline(pipeline);
+    commandList->SetViewport(0.0f, 0.0f, static_cast<float>(kDim), static_cast<float>(kDim));
+    commandList->SetScissor(0, 0, kDim, kDim);
+    commandList->Draw(3, kLayers);
+    commandList->EndRenderPass();
+    commandList->End();
+    device->ExecuteCommandLists({commandList.get()});
+    device->FinalizeFrame();
+    device->WaitForIdle();
+
+    const std::array<std::array<uint8_t, 4>, kLayers> expectedColor = {
+        std::array<uint8_t, 4>{255, 0, 0, 255},
+        std::array<uint8_t, 4>{0, 255, 0, 255},
+    };
+    const std::array<float, kLayers> expectedDepth = {0.25f, 0.75f};
+    for (uint32_t layer = 0; layer < kLayers; ++layer)
+    {
+        const std::vector<uint8_t> colorBytes = ReadBackSubresource(*device, color, 0u, layer, kDim, kDim, 4u);
+        size_t colorMismatches = 0;
+        for (size_t offset = 0; offset + 4 <= colorBytes.size(); offset += 4)
+        {
+            if (std::memcmp(colorBytes.data() + offset, expectedColor[layer].data(), 4) != 0)
+            {
+                ++colorMismatches;
+            }
+        }
+        EXPECT_EQ(colorMismatches, 0u)
+            << "color mismatch on layer " << layer << " (first RGBA=" << int(colorBytes[0]) << ","
+            << int(colorBytes[1]) << "," << int(colorBytes[2]) << "," << int(colorBytes[3]) << ")";
+
+        const std::vector<uint8_t> depthBytes =
+            ReadBackSubresource(*device, depth, 0u, layer, kDim, kDim, sizeof(float));
+        float firstDepth = -1.0f;
+        std::memcpy(&firstDepth, depthBytes.data(), sizeof(firstDepth));
+        EXPECT_EQ(CountFloatsNotEqualTo(depthBytes, expectedDepth[layer]), 0u)
+            << "depth mismatch on layer " << layer << " (first=" << firstDepth
+            << ", expected=" << expectedDepth[layer] << ")";
+    }
+
+    device->DestroyPipeline(pipeline);
+    device->DestroyTexture(depth);
+    device->DestroyTexture(color);
+    device->Shutdown();
+}
+
+namespace
+{
+void RunLayeredDepthViewPass(IDevice& device, TextureHandle depth, PipelineHandle pipeline, uint32_t dimension,
+                             uint32_t baseLayer, uint32_t requestedLayerCount, uint32_t instanceCount,
+                             std::span<const float> pushDepths)
+{
+    ASSERT_TRUE(device.BeginFrame());
+    auto commandList = device.CreateCommandList(IDevice::QueueType::Graphics);
+    commandList->Begin();
+    RenderPassDesc pass{};
+    pass.depthTarget = depth;
+    pass.clearDepth = true;
+    pass.clearDepthValue = ReverseZ::kClearFar;
+    pass.depthLoadOp = RenderPassDesc::LoadOp::Clear;
+    pass.depthStoreOp = RenderPassDesc::StoreOp::Store;
+    pass.useDepthView = true;
+    pass.depthViewDesc.viewType = TextureViewType::View2DArray;
+    pass.depthViewDesc.aspect = TextureAspect::Depth;
+    pass.depthViewDesc.baseLayer = baseLayer;
+    pass.depthViewDesc.layerCount = requestedLayerCount;
+    commandList->BeginRenderPass(pass);
+    commandList->SetPipeline(pipeline);
+    commandList->SetViewport(0.0f, 0.0f, static_cast<float>(dimension), static_cast<float>(dimension));
+    commandList->SetScissor(0, 0, dimension, dimension);
+    if (!pushDepths.empty())
+    {
+        commandList->SetConstants(0u, pushDepths.size() * sizeof(float), pushDepths.data());
+    }
+    commandList->Draw(3, instanceCount);
+    commandList->EndRenderPass();
+    commandList->End();
+    device.ExecuteCommandLists({commandList.get()});
+    device.FinalizeFrame();
+    device.WaitForIdle();
+}
+} // namespace
+
+// Explicit attachment views with layerCount == 0 resolve to all remaining layers from baseLayer,
+// and an oversized layerCount clamps to the remaining slice count without dropping the attachment.
+TEST(MetalRenderPasses, VertexShaderOutputLayerRemainingLayersFromBaseLayer)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    auto& metal = static_cast<MetalDevice&>(*device);
+    const bool supportsLayered =
+        metal.GetMTLDevice()->supportsFamily(MTL::GPUFamilyApple5) ||
+        metal.GetMTLDevice()->supportsFamily(MTL::GPUFamilyMac2);
+    if (!supportsLayered)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Metal GPU family lacks vertex layer output";
+    }
+
+    constexpr uint32_t kDim = 8;
+    constexpr uint32_t kLayers = 4;
+    static constexpr const char* kVertSrc = R"(
+#version 460
+#extension GL_ARB_shader_viewport_layer_array : require
+layout(push_constant) uniform LayerDepths
+{
+    vec4 depths;
+} pc;
+void main()
+{
+    vec2 pos = vec2((gl_VertexIndex == 1) ? 3.0 : -1.0,
+                    (gl_VertexIndex == 2) ? 3.0 : -1.0);
+    float z = pc.depths.x;
+    if (gl_InstanceIndex == 1) z = pc.depths.y;
+    else if (gl_InstanceIndex == 2) z = pc.depths.z;
+    else if (gl_InstanceIndex == 3) z = pc.depths.w;
+    gl_Position = vec4(pos, z, 1.0);
+    gl_Layer = gl_InstanceIndex;
+}
+)";
+    const std::vector<uint8_t> vertSpv = CompileGlsl(kVertSrc, shaderc_vertex_shader, "layered-remaining.vert");
+    ASSERT_FALSE(vertSpv.empty());
+
+    TextureDesc depthDesc{};
+    depthDesc.width = kDim;
+    depthDesc.height = kDim;
+    depthDesc.arrayLayers = kLayers;
+    depthDesc.format = static_cast<uint32_t>(TextureFormat::D32_FLOAT);
+    depthDesc.usage = static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::TransferSrc);
+    depthDesc.debugName = "LayeredRemainingDepthArray";
+    const TextureHandle depth = device->CreateTexture(depthDesc);
+    ASSERT_TRUE(depth.IsValid());
+
+    PipelineDesc pipeDesc{};
+    pipeDesc.type = PipelineType::Graphics;
+    pipeDesc.vertexShader = vertSpv;
+    pipeDesc.depthAttachmentFormat = static_cast<uint32_t>(TextureFormat::D32_FLOAT);
+    pipeDesc.pushConstantSize = sizeof(float) * kLayers;
+    pipeDesc.pushConstantStagesMask = kShaderStageVertex;
+    pipeDesc.rasterizationState.cullMode = CullModeFlagBits::None;
+    pipeDesc.depthStencilState.depthTestEnable = true;
+    pipeDesc.depthStencilState.depthWriteEnable = true;
+    pipeDesc.depthStencilState.depthCompareOp = ReverseZ::kNearerOrEqual;
+    pipeDesc.debugName = "LayeredRemainingDepthOnly";
+    const PipelineHandle pipeline = device->CreatePipeline(pipeDesc);
+    ASSERT_TRUE(pipeline.IsValid());
+
+    // Pass 1: seed all 4 slices; four scalar depths match the vec4 GPU push-constant block layout.
+    const std::array<float, kLayers> initialDepths = {0.25f, 0.5f, 0.75f, 0.875f};
+    RunLayeredDepthViewPass(*device, depth, pipeline, kDim, 0u, kLayers, kLayers, initialDepths);
+
+    // Pass 2: baseLayer = 1, layerCount = 0 resolves to remaining slices 1..3; layer 0 stays 0.25.
+    const std::array<float, kLayers> remainingDepths = {0.125f, 0.375f, 0.625f, 0.0f};
+    RunLayeredDepthViewPass(*device, depth, pipeline, kDim, 1u, 0u, 3u, remainingDepths);
+
+    const std::array<float, kLayers> expectedAfterRemaining = {0.25f, 0.125f, 0.375f, 0.625f};
+    for (uint32_t layer = 0; layer < kLayers; ++layer)
+    {
+        const std::vector<uint8_t> bytes =
+            ReadBackSubresource(*device, depth, 0u, layer, kDim, kDim, sizeof(float));
+        float first = -1.0f;
+        std::memcpy(&first, bytes.data(), sizeof(first));
+        EXPECT_EQ(CountFloatsNotEqualTo(bytes, expectedAfterRemaining[layer]), 0u)
+            << "remaining-layers mismatch on layer " << layer << " (first=" << first
+            << ", expected=" << expectedAfterRemaining[layer] << ")";
+    }
+
+    // Pass 3: baseLayer = 2, oversized layerCount = 10 clamps to remaining slices 2..3.
+    const std::array<float, kLayers> clampedDepths = {0.1875f, 0.9375f, 0.0f, 0.0f};
+    RunLayeredDepthViewPass(*device, depth, pipeline, kDim, 2u, 10u, 2u, clampedDepths);
+
+    const std::array<float, kLayers> expectedAfterClamp = {0.25f, 0.125f, 0.1875f, 0.9375f};
+    for (uint32_t layer = 0; layer < kLayers; ++layer)
+    {
+        const std::vector<uint8_t> bytes =
+            ReadBackSubresource(*device, depth, 0u, layer, kDim, kDim, sizeof(float));
+        float first = -1.0f;
+        std::memcpy(&first, bytes.data(), sizeof(first));
+        EXPECT_EQ(CountFloatsNotEqualTo(bytes, expectedAfterClamp[layer]), 0u)
+            << "clamped-layers mismatch on layer " << layer << " (first=" << first
+            << ", expected=" << expectedAfterClamp[layer] << ")";
+    }
+
+    device->DestroyPipeline(pipeline);
+    device->DestroyTexture(depth);
+    device->Shutdown();
+}
+
+// A single instanced draw targets slices past index 255 (layers 0, 256, and 259 of a 260-layer array)
+// without aliasing or truncating the layer index.
+TEST(MetalRenderPasses, VertexShaderOutputLayerExceeds256Layers)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    auto& metal = static_cast<MetalDevice&>(*device);
+    const bool supportsLayered =
+        metal.GetMTLDevice()->supportsFamily(MTL::GPUFamilyApple5) ||
+        metal.GetMTLDevice()->supportsFamily(MTL::GPUFamilyMac2);
+    if (!supportsLayered)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Metal GPU family lacks vertex layer output";
+    }
+
+    constexpr uint32_t kDim = 4;
+    constexpr uint32_t kLayers = 260;
+    EXPECT_GE(device->GetCapabilities().maxRenderTargetArrayLayers, kLayers);
+
+    static constexpr const char* kVertSrc = R"(
+#version 460
+#extension GL_ARB_shader_viewport_layer_array : require
+void main()
+{
+    vec2 pos = vec2((gl_VertexIndex == 1) ? 3.0 : -1.0,
+                    (gl_VertexIndex == 2) ? 3.0 : -1.0);
+    int targetLayer = 0;
+    float z = 0.25;
+    if (gl_InstanceIndex == 1)
+    {
+        targetLayer = 256;
+        z = 0.5;
+    }
+    else if (gl_InstanceIndex == 2)
+    {
+        targetLayer = 259;
+        z = 0.75;
+    }
+    gl_Position = vec4(pos, z, 1.0);
+    gl_Layer = targetLayer;
+}
+)";
+    const std::vector<uint8_t> vertSpv = CompileGlsl(kVertSrc, shaderc_vertex_shader, "layered-260.vert");
+    ASSERT_FALSE(vertSpv.empty());
+
+    TextureDesc depthDesc{};
+    depthDesc.width = kDim;
+    depthDesc.height = kDim;
+    depthDesc.arrayLayers = kLayers;
+    depthDesc.format = static_cast<uint32_t>(TextureFormat::D32_FLOAT);
+    depthDesc.usage = static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::TransferSrc);
+    depthDesc.debugName = "Layered260DepthArray";
+    const TextureHandle depth = device->CreateTexture(depthDesc);
+    ASSERT_TRUE(depth.IsValid());
+
+    PipelineDesc pipeDesc{};
+    pipeDesc.type = PipelineType::Graphics;
+    pipeDesc.vertexShader = vertSpv;
+    pipeDesc.depthAttachmentFormat = static_cast<uint32_t>(TextureFormat::D32_FLOAT);
+    pipeDesc.rasterizationState.cullMode = CullModeFlagBits::None;
+    pipeDesc.depthStencilState.depthTestEnable = true;
+    pipeDesc.depthStencilState.depthWriteEnable = true;
+    pipeDesc.depthStencilState.depthCompareOp = ReverseZ::kNearerOrEqual;
+    pipeDesc.debugName = "Layered260DepthOnly";
+    const PipelineHandle pipeline = device->CreatePipeline(pipeDesc);
+    ASSERT_TRUE(pipeline.IsValid());
+
+    RunLayeredDepthViewPass(*device, depth, pipeline, kDim, 0u, kLayers, 3u, {});
+
+    struct LayerExpectation
+    {
+        uint32_t Layer;
+        float Depth;
+    };
+    const std::array<LayerExpectation, 5> checks = {{
+        {0u, 0.25f},
+        {1u, ReverseZ::kClearFar},
+        {255u, ReverseZ::kClearFar},
+        {256u, 0.5f},
+        {259u, 0.75f},
+    }};
+    for (const LayerExpectation& check : checks)
+    {
+        const std::vector<uint8_t> bytes =
+            ReadBackSubresource(*device, depth, 0u, check.Layer, kDim, kDim, sizeof(float));
+        float first = -1.0f;
+        std::memcpy(&first, bytes.data(), sizeof(first));
+        EXPECT_EQ(CountFloatsNotEqualTo(bytes, check.Depth), 0u)
+            << "260-layer depth mismatch on layer " << check.Layer << " (first=" << first
+            << ", expected=" << check.Depth << ")";
+    }
+
+    device->DestroyPipeline(pipeline);
+    device->DestroyTexture(depth);
+    device->Shutdown();
+}
+
+// A 1-layer ForceArrayView Texture2DArray (both whole-resource and explicit 1-slice View2DArray)
+// sets renderTargetArrayLength = 1 so a vertex shader writing gl_Layer = 0 validates and writes cleanly.
+TEST(MetalRenderPasses, VertexShaderOutputLayerSingleLayerForceArrayView)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    auto& metal = static_cast<MetalDevice&>(*device);
+    const bool supportsLayered =
+        metal.GetMTLDevice()->supportsFamily(MTL::GPUFamilyApple5) ||
+        metal.GetMTLDevice()->supportsFamily(MTL::GPUFamilyMac2);
+    if (!supportsLayered)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Metal GPU family lacks vertex layer output";
+    }
+
+    constexpr uint32_t kDim = 8u;
+    static constexpr const char* kVertSrc = R"(
+#version 460
+#extension GL_ARB_shader_viewport_layer_array : require
+layout(push_constant) uniform SingleLayerDepth
+{
+    float depthValue;
+} pc;
+void main()
+{
+    vec2 pos = vec2((gl_VertexIndex == 1) ? 3.0 : -1.0,
+                    (gl_VertexIndex == 2) ? 3.0 : -1.0);
+    gl_Position = vec4(pos, pc.depthValue, 1.0);
+    gl_Layer = 0;
+}
+)";
+    const std::vector<uint8_t> vertSpv = CompileGlsl(kVertSrc, shaderc_vertex_shader, "layered-single.vert");
+    ASSERT_FALSE(vertSpv.empty());
+
+    TextureDesc depthDesc{};
+    depthDesc.width = kDim;
+    depthDesc.height = kDim;
+    depthDesc.arrayLayers = 1u;
+    depthDesc.flags = TextureCreateFlags::ForceArrayView;
+    depthDesc.format = static_cast<uint32_t>(TextureFormat::D32_FLOAT);
+    depthDesc.usage = static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::TransferSrc);
+    depthDesc.debugName = "SingleLayerForceArrayDepth";
+    const TextureHandle depth = device->CreateTexture(depthDesc);
+    ASSERT_TRUE(depth.IsValid());
+
+    PipelineDesc pipeDesc{};
+    pipeDesc.type = PipelineType::Graphics;
+    pipeDesc.vertexShader = vertSpv;
+    pipeDesc.depthAttachmentFormat = static_cast<uint32_t>(TextureFormat::D32_FLOAT);
+    pipeDesc.pushConstantSize = sizeof(float);
+    pipeDesc.pushConstantStagesMask = kShaderStageVertex;
+    pipeDesc.rasterizationState.cullMode = CullModeFlagBits::None;
+    pipeDesc.depthStencilState.depthTestEnable = true;
+    pipeDesc.depthStencilState.depthWriteEnable = true;
+    pipeDesc.depthStencilState.depthCompareOp = ReverseZ::kNearerOrEqual;
+    pipeDesc.debugName = "SingleLayerDepthOnly";
+    const PipelineHandle pipeline = device->CreatePipeline(pipeDesc);
+    ASSERT_TRUE(pipeline.IsValid());
+
+    // Pass 1: whole-resource attach (useDepthView == false) on a 1-layer Texture2DArray.
+    constexpr float kWholeDepth = 0.625f;
+    ASSERT_TRUE(device->BeginFrame());
+    {
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        commandList->Begin();
+        RenderPassDesc pass{};
+        pass.depthTarget = depth;
+        pass.clearDepth = true;
+        pass.clearDepthValue = ReverseZ::kClearFar;
+        pass.depthLoadOp = RenderPassDesc::LoadOp::Clear;
+        pass.depthStoreOp = RenderPassDesc::StoreOp::Store;
+        pass.useDepthView = false;
+        commandList->BeginRenderPass(pass);
+        commandList->SetPipeline(pipeline);
+        commandList->SetViewport(0.0f, 0.0f, static_cast<float>(kDim), static_cast<float>(kDim));
+        commandList->SetScissor(0, 0, kDim, kDim);
+        commandList->SetPushConstants(kWholeDepth);
+        commandList->Draw(3u, 1u);
+        commandList->EndRenderPass();
+        commandList->End();
+        device->ExecuteCommandLists({commandList.get()});
+    }
+    device->FinalizeFrame();
+    device->WaitForIdle();
+
+    {
+        const std::vector<uint8_t> bytes = ReadBackSubresource(*device, depth, 0u, 0u, kDim, kDim, sizeof(float));
+        float first = -1.0f;
+        std::memcpy(&first, bytes.data(), sizeof(first));
+        EXPECT_EQ(CountFloatsNotEqualTo(bytes, kWholeDepth), 0u)
+            << "whole-resource 1-layer ForceArrayView depth mismatch (first=" << first
+            << ", expected=" << kWholeDepth << ")";
+    }
+
+    // Pass 2: explicit 1-slice View2DArray attach keeps TextureType2DArray and sets renderTargetArrayLength = 1.
+    constexpr float kViewDepth = 0.375f;
+    const std::array<float, 1> viewDepthPush = {kViewDepth};
+    RunLayeredDepthViewPass(*device, depth, pipeline, kDim, 0u, 1u, 1u, viewDepthPush);
+
+    {
+        const std::vector<uint8_t> bytes = ReadBackSubresource(*device, depth, 0u, 0u, kDim, kDim, sizeof(float));
+        float first = -1.0f;
+        std::memcpy(&first, bytes.data(), sizeof(first));
+        EXPECT_EQ(CountFloatsNotEqualTo(bytes, kViewDepth), 0u)
+            << "explicit 1-slice View2DArray depth mismatch (first=" << first
+            << ", expected=" << kViewDepth << ")";
+    }
+
+    device->DestroyPipeline(pipeline);
+    device->DestroyTexture(depth);
+    device->Shutdown();
+}
+
+// Mixing a 1-layer ForceArrayView Texture2DArray color attachment with a plain Texture2D depth
+// attachment leaves renderTargetArrayLength at 0 so Metal validation accepts the pass.
+TEST(MetalRenderPasses, VertexShaderOutputLayerMixedSingleLayerArrayAndPlain2D)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+
+    constexpr uint32_t kDim = 8u;
+    static constexpr const char* kVertSrc = R"(
+#version 460
+void main()
+{
+    vec2 pos = vec2((gl_VertexIndex == 1) ? 3.0 : -1.0,
+                    (gl_VertexIndex == 2) ? 3.0 : -1.0);
+    gl_Position = vec4(pos, 0.5, 1.0);
+}
+)";
+    static constexpr const char* kFragSrc = R"(
+#version 460
+layout(location = 0) out vec4 oColor;
+void main()
+{
+    oColor = vec4(0.0, 1.0, 0.0, 1.0);
+}
+)";
+    const std::vector<uint8_t> vertSpv = CompileGlsl(kVertSrc, shaderc_vertex_shader, "mixed-nonlayered.vert");
+    const std::vector<uint8_t> fragSpv = CompileGlsl(kFragSrc, shaderc_fragment_shader, "mixed-nonlayered.frag");
+    ASSERT_FALSE(vertSpv.empty());
+    ASSERT_FALSE(fragSpv.empty());
+
+    TextureDesc colorDesc{};
+    colorDesc.width = kDim;
+    colorDesc.height = kDim;
+    colorDesc.arrayLayers = 1u;
+    colorDesc.flags = TextureCreateFlags::ForceArrayView;
+    colorDesc.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+    colorDesc.usage = static_cast<uint32_t>(TextureUsage::RenderTarget | TextureUsage::TransferSrc);
+    colorDesc.debugName = "MixedForceArrayColor";
+    const TextureHandle color = device->CreateTexture(colorDesc);
+    ASSERT_TRUE(color.IsValid());
+
+    TextureDesc depthDesc{};
+    depthDesc.width = kDim;
+    depthDesc.height = kDim;
+    depthDesc.arrayLayers = 1u;
+    depthDesc.format = static_cast<uint32_t>(TextureFormat::D32_FLOAT);
+    depthDesc.usage = static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::TransferSrc);
+    depthDesc.debugName = "MixedPlain2DDepth";
+    const TextureHandle depth = device->CreateTexture(depthDesc);
+    ASSERT_TRUE(depth.IsValid());
+
+    PipelineDesc pipeDesc{};
+    pipeDesc.type = PipelineType::Graphics;
+    pipeDesc.vertexShader = vertSpv;
+    pipeDesc.pixelShader = fragSpv;
+    pipeDesc.colorAttachmentFormats = {static_cast<uint32_t>(TextureFormat::RGBA8_UNORM)};
+    pipeDesc.depthAttachmentFormat = static_cast<uint32_t>(TextureFormat::D32_FLOAT);
+    pipeDesc.rasterizationState.cullMode = CullModeFlagBits::None;
+    pipeDesc.depthStencilState.depthTestEnable = true;
+    pipeDesc.depthStencilState.depthWriteEnable = true;
+    pipeDesc.depthStencilState.depthCompareOp = ReverseZ::kNearerOrEqual;
+    pipeDesc.debugName = "MixedSingleLayerNonLayered";
+    const PipelineHandle pipeline = device->CreatePipeline(pipeDesc);
+    ASSERT_TRUE(pipeline.IsValid());
+
+    ASSERT_TRUE(device->BeginFrame());
+    auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+    commandList->Begin();
+    RenderPassDesc pass{};
+    pass.colorTargets[0] = color;
+    pass.colorTargetCount = 1u;
+    pass.clearColor[0] = true;
+    pass.clearColorValue[0] = GameEngine::ColorLinear(0.0f, 0.0f, 0.0f, 1.0f);
+    pass.colorStoreOp[0] = RenderPassDesc::StoreOp::Store;
+    pass.useColorView[0] = false;
+    pass.depthTarget = depth;
+    pass.clearDepth = true;
+    pass.clearDepthValue = ReverseZ::kClearFar;
+    pass.depthLoadOp = RenderPassDesc::LoadOp::Clear;
+    pass.depthStoreOp = RenderPassDesc::StoreOp::Store;
+    pass.useDepthView = false;
+    commandList->BeginRenderPass(pass);
+    commandList->SetPipeline(pipeline);
+    commandList->SetViewport(0.0f, 0.0f, static_cast<float>(kDim), static_cast<float>(kDim));
+    commandList->SetScissor(0, 0, kDim, kDim);
+    commandList->Draw(3u, 1u);
+    commandList->EndRenderPass();
+    commandList->End();
+    device->ExecuteCommandLists({commandList.get()});
+    device->FinalizeFrame();
+    device->WaitForIdle();
+
+    const std::array<uint8_t, 4> expectedGreen = {0, 255, 0, 255};
+    const std::vector<uint8_t> colorBytes = ReadBackSubresource(*device, color, 0u, 0u, kDim, kDim, 4u);
+    size_t colorMismatches = 0;
+    for (size_t offset = 0; offset + 4 <= colorBytes.size(); offset += 4)
+    {
+        if (std::memcmp(colorBytes.data() + offset, expectedGreen.data(), 4) != 0)
+        {
+            ++colorMismatches;
+        }
+    }
+    EXPECT_EQ(colorMismatches, 0u)
+        << "mixed pass color mismatch (first RGBA=" << int(colorBytes[0]) << ","
+        << int(colorBytes[1]) << "," << int(colorBytes[2]) << "," << int(colorBytes[3]) << ")";
+
+    const std::vector<uint8_t> depthBytes = ReadBackSubresource(*device, depth, 0u, 0u, kDim, kDim, sizeof(float));
+    float firstDepth = -1.0f;
+    std::memcpy(&firstDepth, depthBytes.data(), sizeof(firstDepth));
+    EXPECT_EQ(CountFloatsNotEqualTo(depthBytes, 0.5f), 0u)
+        << "mixed pass depth mismatch (first=" << firstDepth << ", expected=0.5)";
+
+    device->DestroyPipeline(pipeline);
+    device->DestroyTexture(depth);
+    device->DestroyTexture(color);
+    device->Shutdown();
+}
+#endif
+
 namespace
 {
 // The median and the 95th percentile of one list of frame times.
@@ -7276,3 +9348,1432 @@ TEST(MetalIndirectCountBench, DISABLED_RecordSubmitAndFrameEndMilliseconds)
     DestroyStripQuadScene(*device, scene);
     device->Shutdown();
 }
+
+// Back-to-back TLAS rebuilds across in-flight frames must rotate translated
+// instance staging buffers instead of overwriting a live GPU build's input.
+TEST(MetalAccelerationStructures, BackToBackTlasBuildsUseDistinctStagingBuffers)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+        GTEST_SKIP() << "No headless Metal device available";
+    auto* rawBackend = device->GetAccelerationStructureBackend();
+    if (!rawBackend)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Metal device lacks acceleration-structure support";
+    }
+    auto* backend = static_cast<MetalAccelerationStructures*>(rawBackend);
+    const TlasSlotHandle slot = backend->AcquireTlasSlot("StagingRingTest");
+    ASSERT_TRUE(slot.IsValid());
+
+    BufferDesc srcDesc{};
+    srcDesc.size = sizeof(TlasInstanceData);
+    srcDesc.usage = static_cast<uint32_t>(BufferUsage::AccelerationStructureBuildInput);
+    srcDesc.memoryUsage = BufferMemoryUsage::Upload;
+    srcDesc.flags = BufferCreateFlags::PersistentlyMapped;
+    srcDesc.debugName = "StagingRingTest.Src";
+    const BufferHandle sourceBuffer = device->CreateBuffer(srcDesc);
+    ASSERT_TRUE(sourceBuffer.IsValid());
+    auto* sourceInstances = static_cast<TlasInstanceData*>(device->MapBuffer(sourceBuffer));
+    ASSERT_NE(sourceInstances, nullptr);
+
+    constexpr uint32_t kInFlight = IDevice::kMaxSupportedFramesInFlight + 1u;
+    std::vector<BufferHandle> handles;
+    handles.reserve(kInFlight);
+    for (uint32_t frameSlot = 0; frameSlot < kInFlight; ++frameSlot)
+    {
+        std::memset(sourceInstances, 0, sizeof(TlasInstanceData));
+        sourceInstances->Transform[0] = 1.0f;
+        sourceInstances->Transform[5] = 1.0f;
+        sourceInstances->Transform[10] = 1.0f;
+        sourceInstances->Transform[3] = static_cast<float>(frameSlot + 1) * 10.0f; // tx in row-major 3x4
+        sourceInstances->CustomIndexAndMask = (0xFFu << 24) | frameSlot;
+
+        ASSERT_TRUE(backend->PrepareTlas(slot, 1u));
+        const BufferHandle active = backend->GetActiveInstanceStagingBuffer(slot);
+        ASSERT_TRUE(active.IsValid());
+        for (uint32_t previousSlot = 0; previousSlot < frameSlot; ++previousSlot)
+            EXPECT_NE(active, handles[previousSlot]) << "staging buffer overwritten at frame " << frameSlot;
+        handles.push_back(active);
+
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        ASSERT_NE(commandList, nullptr);
+        commandList->Begin();
+        backend->RecordTlasBuild(*commandList, slot, sourceBuffer, 0u, 1u);
+        commandList->End();
+    }
+
+    // Earlier recorded buffers must still retain their exact translated tx values.
+    for (uint32_t frameSlot = 0; frameSlot < kInFlight; ++frameSlot)
+    {
+        const auto* translated = static_cast<const MTL::AccelerationStructureUserIDInstanceDescriptor*>(
+            device->MapBuffer(handles[frameSlot]));
+        ASSERT_NE(translated, nullptr);
+        EXPECT_FLOAT_EQ(translated->transformationMatrix.columns[3].x, static_cast<float>(frameSlot + 1) * 10.0f)
+            << "slot " << frameSlot << " clobbered by later RecordTlasBuild";
+    }
+
+    device->DestroyBuffer(sourceBuffer);
+    backend->ReleaseTlasSlot(slot);
+    device->WaitForIdle();
+    device->Shutdown();
+}
+
+// Binding an unbuilt TLAS slot must log the unpacked slot index and generation
+// rather than the raw 64-bit packed handle id.
+TEST(MetalAccelerationStructures, UnbuiltTlasDescriptorUpdateLogsUnpackedSlotAndGeneration)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "No headless Metal device available";
+    }
+    auto* rawBackend = device->GetAccelerationStructureBackend();
+    if (rawBackend == nullptr)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Metal device lacks acceleration-structure support";
+    }
+    auto* backend = static_cast<MetalAccelerationStructures*>(rawBackend);
+
+    // Keep slot 0 live and recycle slot 1 so the unbuilt handle carries a
+    // non-zero index and generation > 1, making its packed id distinct from
+    // both unpacked fields.
+    const TlasSlotHandle heldSlot = backend->AcquireTlasSlot("TlasLogTest.Held");
+    const TlasSlotHandle discardedSlot = backend->AcquireTlasSlot("TlasLogTest.Discarded");
+    ASSERT_TRUE(heldSlot.IsValid());
+    ASSERT_TRUE(discardedSlot.IsValid());
+    const ::GenerationalVector::Handle discardedRaw =
+        ToGenerationalHandle<::GenerationalVector::Handle>(discardedSlot);
+    backend->ReleaseTlasSlot(discardedSlot);
+
+    const TlasSlotHandle unbuiltSlot = backend->AcquireTlasSlot("TlasLogTest.Unbuilt");
+    ASSERT_TRUE(unbuiltSlot.IsValid());
+    const ::GenerationalVector::Handle unbuiltRaw =
+        ToGenerationalHandle<::GenerationalVector::Handle>(unbuiltSlot);
+    ASSERT_EQ(unbuiltRaw.Index(), discardedRaw.Index());
+    ASSERT_GT(unbuiltRaw.Index(), 0u);
+    ASSERT_GT(unbuiltRaw.Generation(), discardedRaw.Generation());
+    ASSERT_NE(unbuiltSlot.id, static_cast<uint64_t>(unbuiltRaw.Index()));
+    ASSERT_EQ(backend->GetTlasDeviceAddress(unbuiltSlot), 0u);
+
+    constexpr uint32_t kTlasBinding = 3u;
+    DescriptorBinding tlasBinding{};
+    tlasBinding.binding = kTlasBinding;
+    tlasBinding.type = DescriptorType::AccelerationStructure;
+    tlasBinding.shaderStages = kShaderStageCompute;
+
+    DescriptorSetDesc descriptorSetDesc{};
+    descriptorSetDesc.layout.bindings = {tlasBinding};
+    descriptorSetDesc.debugName = "TlasLogTest.Set";
+    const DescriptorSetHandle descriptorSet = device->CreateDescriptorSet(descriptorSetDesc);
+    ASSERT_TRUE(descriptorSet.IsValid());
+
+    std::vector<std::string> errorLines;
+    {
+        GameEngine::TestLog::ScopedUninitializedLoggerRestore loggerRestore;
+        GameEngine::TestLog::ScopedLogCapture capture(&errorLines, Logger::LogLevel::Error);
+        device->UpdateAccelerationStructureBinding(descriptorSet, kTlasBinding, unbuiltSlot);
+        Logger::Log::Flush();
+    }
+
+    const std::string expectedMessage = "TLAS slot " + std::to_string(unbuiltRaw.Index()) + " (gen " +
+                                        std::to_string(unbuiltRaw.Generation()) +
+                                        ") has no acceleration structure yet (binding " +
+                                        std::to_string(kTlasBinding) + ")";
+    const std::string packedIdSlot = "TLAS slot " + std::to_string(unbuiltSlot.id);
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(errorLines, expectedMessage), 1u)
+        << "captured error: "
+        << GameEngine::TestLog::FirstLineContaining(errorLines, "UpdateDescriptorSet");
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(errorLines, packedIdSlot), 0u)
+        << "error must not print packed handle id " << unbuiltSlot.id << " as slot number";
+
+    device->WaitForIdle();
+    device->DestroyDescriptorSet(descriptorSet);
+    backend->ReleaseTlasSlot(unbuiltSlot);
+    backend->ReleaseTlasSlot(heldSlot);
+    device->WaitForIdle();
+    device->Shutdown();
+}
+
+#if RENDERING_HAS_SHADERC
+namespace
+{
+
+struct MetalRayQueryInput
+{
+    GameEngine::Mathematics::Vector3 Origin;
+    float TMin = 0.01f;
+    GameEngine::Mathematics::Vector3 Direction;
+    float TMax = 100.0f;
+};
+static_assert(sizeof(MetalRayQueryInput) == 32u);
+
+struct MetalRayQueryOutput
+{
+    uint32_t Hit = 0u;
+    uint32_t CustomIndex = 0u;
+    float HitT = -1.0f;
+    uint32_t Padding = 0u;
+};
+static_assert(sizeof(MetalRayQueryOutput) == 16u);
+
+struct MetalTriangleGeometryBuffers
+{
+    BufferHandle VertexBuffer{};
+    BufferHandle IndexBuffer{};
+    BlasTriangleGeometry Geometry{};
+};
+
+MetalTriangleGeometryBuffers CreateSingleTriangleBlasGeometry(
+    IDevice& device,
+    const std::array<GameEngine::Mathematics::Vector3, 3>& vertices,
+    const char* debugPrefix)
+{
+    MetalTriangleGeometryBuffers created{};
+    const std::array<uint16_t, 3> indices{0u, 1u, 2u};
+
+    BufferDesc vertexDesc{};
+    vertexDesc.size = sizeof(vertices);
+    vertexDesc.usage = static_cast<uint32_t>(BufferUsage::Vertex | BufferUsage::AccelerationStructureBuildInput |
+                                             BufferUsage::ShaderDeviceAddress | BufferUsage::TransferDst);
+    vertexDesc.memoryUsage = BufferMemoryUsage::Upload;
+    vertexDesc.debugName = debugPrefix;
+    created.VertexBuffer = device.CreateBuffer(vertexDesc);
+    EXPECT_TRUE(created.VertexBuffer.IsValid());
+    device.UpdateBuffer(created.VertexBuffer, 0u, sizeof(vertices), vertices.data());
+
+    BufferDesc indexDesc{};
+    indexDesc.size = sizeof(indices);
+    indexDesc.usage = static_cast<uint32_t>(BufferUsage::Index | BufferUsage::AccelerationStructureBuildInput |
+                                            BufferUsage::ShaderDeviceAddress | BufferUsage::TransferDst);
+    indexDesc.memoryUsage = BufferMemoryUsage::Upload;
+    indexDesc.debugName = debugPrefix;
+    created.IndexBuffer = device.CreateBuffer(indexDesc);
+    EXPECT_TRUE(created.IndexBuffer.IsValid());
+    device.UpdateBuffer(created.IndexBuffer, 0u, sizeof(indices), indices.data());
+
+    created.Geometry.VertexAddress = device.GetBufferDeviceAddress(created.VertexBuffer);
+    created.Geometry.VertexStrideBytes = sizeof(GameEngine::Mathematics::Vector3);
+    created.Geometry.FirstVertex = 0u;
+    created.Geometry.MaxVertex = 2u;
+    created.Geometry.IndexAddress = device.GetBufferDeviceAddress(created.IndexBuffer);
+    created.Geometry.FirstIndex = 0u;
+    created.Geometry.IndexCount = 3u;
+    created.Geometry.IndexKind = IndexType::Uint16;
+    return created;
+}
+
+TlasInstanceData MakeTranslatedTlasInstance(const GameEngine::Mathematics::Vector3& translation,
+                                            uint32_t customIndex,
+                                            uint64_t blasAddress)
+{
+    TlasInstanceData instance{};
+    instance.Transform[0] = 1.0f;
+    instance.Transform[3] = translation.x;
+    instance.Transform[5] = 1.0f;
+    instance.Transform[7] = translation.y;
+    instance.Transform[10] = 1.0f;
+    instance.Transform[11] = translation.z;
+    instance.CustomIndexAndMask = (0xFFu << 24) | (customIndex & 0x00FFFFFFu);
+    instance.SbtOffsetAndFlags = kTlasInstanceFlagTriangleFacingCullDisable << 24;
+    instance.BlasAddress = blasAddress;
+    return instance;
+}
+
+struct MetalRayQueryHarness
+{
+    DescriptorSetLayoutDesc Layout{};
+    PipelineHandle Pipeline{};
+    BufferHandle RayBuffer{};
+    BufferHandle OutBuffer{};
+    uint32_t MaxRays = 0u;
+};
+
+MetalRayQueryHarness CreateMetalRayQueryHarness(IDevice& device, uint32_t maxRays)
+{
+    static constexpr const char* kRayQueryShader = R"(
+#version 460
+#extension GL_EXT_ray_query : require
+layout(local_size_x = 1) in;
+
+struct RayInput
+{
+    vec4 OriginAndTMin;
+    vec4 DirectionAndTMax;
+};
+
+struct RayOutput
+{
+    uint Hit;
+    uint CustomIndex;
+    float HitT;
+    uint Padding;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer Rays { RayInput Items[]; } uRays;
+layout(std430, set = 0, binding = 1) writeonly buffer Results { RayOutput Items[]; } uOut;
+layout(set = 0, binding = 2) uniform accelerationStructureEXT uTlas;
+
+void main()
+{
+    uint rayIndex = gl_GlobalInvocationID.x;
+    RayInput inputRay = uRays.Items[rayIndex];
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, uTlas, gl_RayFlagsOpaqueEXT, 0xFFu,
+                          inputRay.OriginAndTMin.xyz, inputRay.OriginAndTMin.w,
+                          inputRay.DirectionAndTMax.xyz, inputRay.DirectionAndTMax.w);
+    while (rayQueryProceedEXT(query))
+    {
+    }
+    RayOutput result;
+    result.Padding = 0u;
+    if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
+    {
+        result.Hit = 1u;
+        result.CustomIndex = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true));
+        result.HitT = rayQueryGetIntersectionTEXT(query, true);
+    }
+    else
+    {
+        result.Hit = 0u;
+        result.CustomIndex = 0u;
+        result.HitT = -1.0;
+    }
+    uOut.Items[rayIndex] = result;
+}
+)";
+    MetalRayQueryHarness harness{};
+    harness.MaxRays = maxRays;
+
+    const std::vector<uint8_t> spv = CompileGlsl(kRayQueryShader, shaderc_compute_shader, "metal-as-rayquery.comp");
+    EXPECT_FALSE(spv.empty());
+
+    DescriptorBinding rayBinding{};
+    rayBinding.binding = 0u;
+    rayBinding.type = DescriptorType::StorageBuffer;
+    rayBinding.shaderStages = kShaderStageCompute;
+    DescriptorBinding outBinding{};
+    outBinding.binding = 1u;
+    outBinding.type = DescriptorType::StorageBuffer;
+    outBinding.shaderStages = kShaderStageCompute;
+    DescriptorBinding tlasBinding{};
+    tlasBinding.binding = 2u;
+    tlasBinding.type = DescriptorType::AccelerationStructure;
+    tlasBinding.shaderStages = kShaderStageCompute;
+    harness.Layout.bindings = {rayBinding, outBinding, tlasBinding};
+
+    PipelineDesc pipelineDesc{};
+    pipelineDesc.type = PipelineType::Compute;
+    pipelineDesc.computeShader = spv;
+    pipelineDesc.descriptorSetLayouts = {harness.Layout};
+    pipelineDesc.debugName = "MetalAsRayQueryVerify";
+    harness.Pipeline = device.CreatePipeline(pipelineDesc);
+    EXPECT_TRUE(harness.Pipeline.IsValid());
+
+    BufferDesc rayDesc{};
+    rayDesc.size = static_cast<size_t>(maxRays) * sizeof(MetalRayQueryInput);
+    rayDesc.usage = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::TransferDst);
+    rayDesc.memoryUsage = BufferMemoryUsage::Upload;
+    rayDesc.debugName = "MetalAsRayQuery.Rays";
+    harness.RayBuffer = device.CreateBuffer(rayDesc);
+    EXPECT_TRUE(harness.RayBuffer.IsValid());
+
+    BufferDesc outDesc{};
+    outDesc.size = static_cast<size_t>(maxRays) * sizeof(MetalRayQueryOutput);
+    outDesc.usage = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::TransferSrc);
+    outDesc.memoryUsage = BufferMemoryUsage::Upload;
+    outDesc.debugName = "MetalAsRayQuery.Out";
+    harness.OutBuffer = device.CreateBuffer(outDesc);
+    EXPECT_TRUE(harness.OutBuffer.IsValid());
+
+    return harness;
+}
+
+void DestroyMetalRayQueryHarness(IDevice& device, const MetalRayQueryHarness& harness)
+{
+    if (harness.Pipeline.IsValid())
+    {
+        device.DestroyPipeline(harness.Pipeline);
+    }
+    if (harness.OutBuffer.IsValid())
+    {
+        device.DestroyBuffer(harness.OutBuffer);
+    }
+    if (harness.RayBuffer.IsValid())
+    {
+        device.DestroyBuffer(harness.RayBuffer);
+    }
+}
+
+std::vector<MetalRayQueryOutput> TraceMetalTlasRays(IDevice& device,
+                                                    const MetalRayQueryHarness& harness,
+                                                    TlasSlotHandle tlasSlot,
+                                                    std::span<const MetalRayQueryInput> rays)
+{
+    EXPECT_LE(rays.size(), harness.MaxRays);
+    device.UpdateBuffer(harness.RayBuffer, 0u, rays.size() * sizeof(MetalRayQueryInput), rays.data());
+
+    DescriptorSetDesc setDesc{};
+    setDesc.layout = harness.Layout;
+    setDesc.debugName = "MetalAsRayQuery.Set";
+    const DescriptorSetHandle set = device.CreateDescriptorSet(setDesc);
+    EXPECT_TRUE(set.IsValid());
+    device.UpdateStorageBufferBinding(set, 0u, harness.RayBuffer, 0u,
+                                      static_cast<size_t>(harness.MaxRays) * sizeof(MetalRayQueryInput));
+    device.UpdateStorageBufferBinding(set, 1u, harness.OutBuffer, 0u,
+                                      static_cast<size_t>(harness.MaxRays) * sizeof(MetalRayQueryOutput));
+    device.UpdateAccelerationStructureBinding(set, 2u, tlasSlot);
+
+    auto commandList = device.CreateCommandList(IDevice::QueueType::Graphics);
+    EXPECT_NE(commandList, nullptr);
+    commandList->Begin();
+    commandList->SetPipeline(harness.Pipeline);
+    commandList->BindDescriptorSet(0u, set, harness.Pipeline);
+    commandList->Dispatch(static_cast<uint32_t>(rays.size()), 1u, 1u);
+    commandList->End();
+    device.ExecuteCommandLists({commandList.get()});
+    device.WaitForIdle();
+
+    std::vector<MetalRayQueryOutput> results(rays.size());
+    const auto* mapped = static_cast<const MetalRayQueryOutput*>(device.MapBuffer(harness.OutBuffer));
+    EXPECT_NE(mapped, nullptr);
+    if (mapped != nullptr)
+    {
+        std::memcpy(results.data(), mapped, rays.size() * sizeof(MetalRayQueryOutput));
+    }
+    device.DestroyDescriptorSet(set);
+    return results;
+}
+
+void BuildSingleBlasOnGpu(IDevice& device,
+                          MetalAccelerationStructures& backend,
+                          AccelerationStructureHandle blas,
+                          const BlasTriangleGeometry& geometry)
+{
+    ASSERT_TRUE(backend.ReserveBlasScratch(blas, BlasBuildMode::Build));
+    auto commandList = device.CreateCommandList(IDevice::QueueType::Graphics);
+    ASSERT_NE(commandList, nullptr);
+    commandList->Begin();
+    backend.RecordPreBuildBarrier(*commandList);
+    backend.RecordBlasBuild(*commandList, blas, geometry);
+    commandList->End();
+    device.ExecuteCommandLists({commandList.get()});
+    device.WaitForIdle();
+}
+
+MetalRayQueryInput MakeForwardZRay(float originX, float originY)
+{
+    return {GameEngine::Mathematics::Vector3(originX, originY, -5.0f), 0.01f,
+            GameEngine::Mathematics::Vector3(0.0f, 0.0f, 1.0f), 100.0f};
+}
+
+void BuildMetalTlasFrame(IDevice& device,
+                         MetalAccelerationStructures& backend,
+                         TlasSlotHandle tlasSlot,
+                         BufferHandle instBuffer,
+                         uint32_t instanceCount)
+{
+    ASSERT_TRUE(backend.PrepareTlas(tlasSlot, instanceCount));
+    auto commandList = device.CreateCommandList(IDevice::QueueType::Graphics);
+    ASSERT_NE(commandList, nullptr);
+    commandList->Begin();
+    backend.RecordTlasBuild(*commandList, tlasSlot, instBuffer, 0u, instanceCount);
+    commandList->End();
+    device.ExecuteCommandLists({commandList.get()});
+    device.WaitForIdle();
+    backend.CollectGarbage();
+}
+
+uint64_t MeasureWarmTlasTranslationAllocations(IDevice& device,
+                                               MetalAccelerationStructures& backend,
+                                               TlasSlotHandle tlasSlot,
+                                               BufferHandle instBuffer,
+                                               uint32_t instanceCount)
+{
+    // A non-recording command list executes CPU instance translation and descriptor
+    // assembly while returning early before the Metal driver's own encoder allocations.
+    auto idleList = device.CreateCommandList(IDevice::QueueType::Graphics);
+    EXPECT_NE(idleList, nullptr);
+    const GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+    backend.RecordTlasBuild(*idleList, tlasSlot, instBuffer, 0u, instanceCount);
+    return scope.Count();
+}
+
+} // namespace
+
+// Repeated BLAS and TLAS churn must recycle slot storage within peak live count,
+// reject stale handles and stale instance addresses across generations, and
+// exclude recycled slots from older TLAS residency lists.
+TEST(MetalAccelerationStructures, BlasAndTlasSlotsRecycleAndRejectStaleHandlesAndAddresses)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "No headless Metal device available";
+    }
+    auto* rawBackend = device->GetAccelerationStructureBackend();
+    if (rawBackend == nullptr)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Metal device lacks acceleration-structure support";
+    }
+    auto* backend = static_cast<MetalAccelerationStructures*>(rawBackend);
+
+    const std::array<GameEngine::Mathematics::Vector3, 3> triVertices{
+        GameEngine::Mathematics::Vector3(-2.0f, -1.0f, 0.0f),
+        GameEngine::Mathematics::Vector3(2.0f, -1.0f, 0.0f),
+        GameEngine::Mathematics::Vector3(0.0f, 2.0f, 0.0f),
+    };
+    const MetalTriangleGeometryBuffers mesh =
+        CreateSingleTriangleBlasGeometry(*device, triVertices, "RecycleTest.Mesh");
+
+    constexpr uint32_t kBatchSize = 8u;
+    constexpr uint32_t kBatches = 64u; // 512 BLASes created/destroyed, peak live <= 8
+    AccelerationStructureHandle staleBlas{};
+    uint64_t staleBlasAddress = 0u;
+    std::array<AccelerationStructureHandle, kBatchSize> batchHandles{};
+
+    for (uint32_t batchIndex = 0u; batchIndex < kBatches; ++batchIndex)
+    {
+        const NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+        for (uint32_t slotIndex = 0u; slotIndex < kBatchSize; ++slotIndex)
+        {
+            batchHandles[slotIndex] = backend->CreateBlas(BlasDesc{mesh.Geometry});
+            ASSERT_TRUE(batchHandles[slotIndex].IsValid());
+        }
+        if (batchIndex == 0u)
+        {
+            staleBlas = batchHandles[0];
+            staleBlasAddress = backend->GetBlasDeviceAddress(staleBlas);
+            ASSERT_NE(staleBlasAddress, 0u);
+        }
+        for (uint32_t slotIndex = 0u; slotIndex < kBatchSize; ++slotIndex)
+        {
+            backend->DestroyBlas(batchHandles[slotIndex]);
+        }
+        backend->CollectGarbage();
+    }
+    EXPECT_EQ(backend->GetLiveBlasCount(), 0u);
+    EXPECT_LE(backend->GetBlasSlotPoolSize(), kBatchSize)
+        << "BLAS slot pool grew unboundedly across scrolling create/destroy cycles";
+
+    // Create a live BLAS occupying staleBlas's exact recycled slot index and prove
+    // the earlier-generation handle and address are rejected everywhere.
+    const AccelerationStructureHandle recycledBlas = backend->CreateBlas(BlasDesc{mesh.Geometry});
+    ASSERT_TRUE(recycledBlas.IsValid());
+    const ::GenerationalVector::Handle staleRaw = ToGenerationalHandle<::GenerationalVector::Handle>(staleBlas);
+    const ::GenerationalVector::Handle recycledRaw = ToGenerationalHandle<::GenerationalVector::Handle>(recycledBlas);
+    EXPECT_EQ(recycledRaw.Index(), staleRaw.Index());
+    EXPECT_GT(recycledRaw.Generation(), staleRaw.Generation());
+    const uint64_t recycledAddress = backend->GetBlasDeviceAddress(recycledBlas);
+    ASSERT_NE(recycledAddress, 0u);
+    EXPECT_NE(recycledAddress, staleBlasAddress);
+
+    EXPECT_EQ(backend->GetBlasDeviceAddress(staleBlas), 0u);
+    EXPECT_FALSE(backend->ReserveBlasScratch(staleBlas, BlasBuildMode::Build));
+    backend->DestroyBlas(staleBlas);
+    EXPECT_EQ(backend->GetLiveBlasCount(), 1u);
+    EXPECT_EQ(backend->GetBlasDeviceAddress(recycledBlas), recycledAddress);
+
+    BuildSingleBlasOnGpu(*device, *backend, recycledBlas, mesh.Geometry);
+
+    const TlasSlotHandle tlasSlot = backend->AcquireTlasSlot("RecycleTest.Tlas");
+    ASSERT_TRUE(tlasSlot.IsValid());
+
+    BufferDesc instDesc{};
+    instDesc.size = 2u * sizeof(TlasInstanceData);
+    instDesc.usage = static_cast<uint32_t>(BufferUsage::AccelerationStructureBuildInput);
+    instDesc.memoryUsage = BufferMemoryUsage::Upload;
+    instDesc.flags = BufferCreateFlags::PersistentlyMapped;
+    instDesc.debugName = "RecycleTest.Instances";
+    const BufferHandle instBuffer = device->CreateBuffer(instDesc);
+    ASSERT_TRUE(instBuffer.IsValid());
+    auto* instances = static_cast<TlasInstanceData*>(device->MapBuffer(instBuffer));
+    ASSERT_NE(instances, nullptr);
+
+    instances[0] = MakeTranslatedTlasInstance(GameEngine::Mathematics::Vector3(0.0f, 0.0f, 5.0f), 77u,
+                                              staleBlasAddress);
+    instances[1] = MakeTranslatedTlasInstance(GameEngine::Mathematics::Vector3(10.0f, 0.0f, 5.0f), 88u,
+                                              recycledAddress);
+
+    ASSERT_TRUE(backend->PrepareTlas(tlasSlot, 2u));
+    {
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        ASSERT_NE(commandList, nullptr);
+        commandList->Begin();
+        backend->RecordTlasBuild(*commandList, tlasSlot, instBuffer, 0u, 2u);
+        commandList->End();
+        device->ExecuteCommandLists({commandList.get()});
+        device->WaitForIdle();
+    }
+
+    const MetalRayQueryHarness harness = CreateMetalRayQueryHarness(*device, 2u);
+    ASSERT_TRUE(harness.Pipeline.IsValid());
+    const std::array<MetalRayQueryInput, 2> rays{{
+        {GameEngine::Mathematics::Vector3(0.0f, 0.0f, 0.0f), 0.01f, GameEngine::Mathematics::Vector3(0.0f, 0.0f, 1.0f),
+         100.0f},
+        {GameEngine::Mathematics::Vector3(10.0f, 0.0f, 0.0f), 0.01f, GameEngine::Mathematics::Vector3(0.0f, 0.0f, 1.0f),
+         100.0f},
+    }};
+    const std::vector<MetalRayQueryOutput> hits = TraceMetalTlasRays(*device, harness, tlasSlot, rays);
+    ASSERT_EQ(hits.size(), 2u);
+    EXPECT_EQ(hits[0].Hit, 0u) << "stale earlier-generation BLAS address must not intersect any geometry";
+    EXPECT_EQ(hits[1].Hit, 1u);
+    EXPECT_EQ(hits[1].CustomIndex, 88u);
+    EXPECT_NEAR(hits[1].HitT, 5.0f, 1e-3f);
+
+    // Residency list must reject a recycled slot that now holds a newer BLAS generation.
+    std::vector<MTL::Resource*> residentsBefore;
+    backend->CollectTlasResidentResources(tlasSlot, residentsBefore);
+    EXPECT_EQ(residentsBefore.size(), 2u); // TLAS + recycledBlas
+
+    backend->DestroyBlas(recycledBlas);
+    const AccelerationStructureHandle replacementBlas = backend->CreateBlas(BlasDesc{mesh.Geometry});
+    ASSERT_TRUE(replacementBlas.IsValid());
+    const ::GenerationalVector::Handle replacementRaw =
+        ToGenerationalHandle<::GenerationalVector::Handle>(replacementBlas);
+    EXPECT_EQ(replacementRaw.Index(), recycledRaw.Index());
+    EXPECT_GT(replacementRaw.Generation(), recycledRaw.Generation());
+    std::vector<MTL::Resource*> residentsAfter;
+    backend->CollectTlasResidentResources(tlasSlot, residentsAfter);
+    EXPECT_EQ(residentsAfter.size(), 1u)
+        << "CollectTlasResidentResources must not report a recycled slot's newer BLAS as resident";
+
+    backend->DestroyBlas(replacementBlas);
+    backend->ReleaseTlasSlot(tlasSlot);
+
+    // TLAS slot recycling and stale TlasSlotHandle rejection.
+    constexpr uint32_t kTlasBatch = 4u;
+    constexpr uint32_t kTlasRounds = 32u;
+    TlasSlotHandle staleTlas{};
+    std::array<TlasSlotHandle, kTlasBatch> tlasHandles{};
+    for (uint32_t roundIndex = 0u; roundIndex < kTlasRounds; ++roundIndex)
+    {
+        for (uint32_t slotIndex = 0u; slotIndex < kTlasBatch; ++slotIndex)
+        {
+            tlasHandles[slotIndex] = backend->AcquireTlasSlot("RecycleTest.Slot");
+            ASSERT_TRUE(tlasHandles[slotIndex].IsValid());
+        }
+        if (roundIndex == 0u)
+        {
+            staleTlas = tlasHandles[0];
+        }
+        for (uint32_t slotIndex = 0u; slotIndex < kTlasBatch; ++slotIndex)
+        {
+            backend->ReleaseTlasSlot(tlasHandles[slotIndex]);
+        }
+    }
+    EXPECT_LE(backend->GetTlasSlotPoolSize(), kTlasBatch)
+        << "TLAS slot pool grew unboundedly across acquire/release cycles";
+
+    const TlasSlotHandle liveTlas = backend->AcquireTlasSlot("RecycleTest.Live");
+    ASSERT_TRUE(liveTlas.IsValid());
+    const ::GenerationalVector::Handle staleTlasRaw = ToGenerationalHandle<::GenerationalVector::Handle>(staleTlas);
+    const ::GenerationalVector::Handle liveTlasRaw = ToGenerationalHandle<::GenerationalVector::Handle>(liveTlas);
+    EXPECT_EQ(liveTlasRaw.Index(), staleTlasRaw.Index());
+    EXPECT_GT(liveTlasRaw.Generation(), staleTlasRaw.Generation());
+    ASSERT_TRUE(backend->PrepareTlas(liveTlas, 1u));
+    const uint64_t liveTlasAddr = backend->GetTlasDeviceAddress(liveTlas);
+    ASSERT_NE(liveTlasAddr, 0u);
+
+    EXPECT_FALSE(backend->PrepareTlas(staleTlas, 1u));
+    EXPECT_EQ(backend->GetTlasDeviceAddress(staleTlas), 0u);
+    EXPECT_FALSE(backend->IsTlasBuilt(staleTlas));
+    backend->ReleaseTlasSlot(staleTlas);
+    EXPECT_EQ(backend->GetTlasDeviceAddress(liveTlas), liveTlasAddr);
+
+    backend->ReleaseTlasSlot(liveTlas);
+    const AccelerationStructureHandle preClearBlas = backend->CreateBlas(BlasDesc{mesh.Geometry});
+    ASSERT_TRUE(preClearBlas.IsValid());
+    const uint64_t releasedBytes = backend->ReleaseAllStructures();
+    EXPECT_GT(releasedBytes, 0u);
+    EXPECT_EQ(backend->GetLiveBlasCount(), 0u);
+    EXPECT_EQ(backend->GetTotalBlasMemoryBytes(), 0u);
+    EXPECT_EQ(backend->GetBlasDeviceAddress(preClearBlas), 0u);
+
+    for (uint32_t drainIndex = 0u; drainIndex <= IDevice::kMaxSupportedFramesInFlight + 2u; ++drainIndex)
+    {
+        backend->CollectGarbage();
+    }
+
+    DestroyMetalRayQueryHarness(*device, harness);
+    device->DestroyBuffer(instBuffer);
+    device->DestroyBuffer(mesh.IndexBuffer);
+    device->DestroyBuffer(mesh.VertexBuffer);
+    device->WaitForIdle();
+    device->Shutdown();
+}
+
+// Incremental TLAS translation must stay exact across cold, steady (full-cache),
+// partial dirty (transform move + BLAS swap), and capacity-grow frames, while
+// performing zero C++ heap allocations inside RecordTlasBuild once warm.
+TEST(MetalAccelerationStructures, IncrementalTlasBuildPreservesRayQueryResultsAndAllocatesNothingOnceWarm)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "No headless Metal device available";
+    }
+    auto* rawBackend = device->GetAccelerationStructureBackend();
+    if (rawBackend == nullptr)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Metal device lacks acceleration-structure support";
+    }
+    auto* backend = static_cast<MetalAccelerationStructures*>(rawBackend);
+
+    // Mesh A covers local y=0; Mesh B covers local y=4 so rays distinguish which BLAS is bound.
+    const std::array<GameEngine::Mathematics::Vector3, 3> meshAVertices{
+        GameEngine::Mathematics::Vector3(-2.0f, -1.0f, 0.0f),
+        GameEngine::Mathematics::Vector3(2.0f, -1.0f, 0.0f),
+        GameEngine::Mathematics::Vector3(0.0f, 2.0f, 0.0f),
+    };
+    const std::array<GameEngine::Mathematics::Vector3, 3> meshBVertices{
+        GameEngine::Mathematics::Vector3(-2.0f, 3.0f, 0.0f),
+        GameEngine::Mathematics::Vector3(2.0f, 3.0f, 0.0f),
+        GameEngine::Mathematics::Vector3(0.0f, 6.0f, 0.0f),
+    };
+    const MetalTriangleGeometryBuffers meshA = CreateSingleTriangleBlasGeometry(*device, meshAVertices, "IncTlas.MeshA");
+    const MetalTriangleGeometryBuffers meshB = CreateSingleTriangleBlasGeometry(*device, meshBVertices, "IncTlas.MeshB");
+
+    const AccelerationStructureHandle blasA = backend->CreateBlas(BlasDesc{meshA.Geometry});
+    const AccelerationStructureHandle blasB = backend->CreateBlas(BlasDesc{meshB.Geometry});
+    ASSERT_TRUE(blasA.IsValid());
+    ASSERT_TRUE(blasB.IsValid());
+    const uint64_t addrA = backend->GetBlasDeviceAddress(blasA);
+    const uint64_t addrB = backend->GetBlasDeviceAddress(blasB);
+    ASSERT_NE(addrA, 0u);
+    ASSERT_NE(addrB, 0u);
+
+    BuildSingleBlasOnGpu(*device, *backend, blasA, meshA.Geometry);
+    BuildSingleBlasOnGpu(*device, *backend, blasB, meshB.Geometry);
+
+    const TlasSlotHandle tlasSlot = backend->AcquireTlasSlot("IncTlas.Slot");
+    ASSERT_TRUE(tlasSlot.IsValid());
+
+    constexpr uint32_t kMaxInstances = 6u;
+    BufferDesc instDesc{};
+    instDesc.size = kMaxInstances * sizeof(TlasInstanceData);
+    instDesc.usage = static_cast<uint32_t>(BufferUsage::AccelerationStructureBuildInput);
+    instDesc.memoryUsage = BufferMemoryUsage::Upload;
+    instDesc.flags = BufferCreateFlags::PersistentlyMapped;
+    instDesc.debugName = "IncTlas.Instances";
+    const BufferHandle instBuffer = device->CreateBuffer(instDesc);
+    ASSERT_TRUE(instBuffer.IsValid());
+    auto* instances = static_cast<TlasInstanceData*>(device->MapBuffer(instBuffer));
+    ASSERT_NE(instances, nullptr);
+
+    const MetalRayQueryHarness harness = CreateMetalRayQueryHarness(*device, 8u);
+    ASSERT_TRUE(harness.Pipeline.IsValid());
+
+    // Frame 1 (cold, 3 instances): Inst0=meshA@(0,0,0), Inst1=meshA@(10,0,0), Inst2=meshB@(20,0,0).
+    instances[0] = MakeTranslatedTlasInstance(GameEngine::Mathematics::Vector3(0.0f, 0.0f, 0.0f), 10u, addrA);
+    instances[1] = MakeTranslatedTlasInstance(GameEngine::Mathematics::Vector3(10.0f, 0.0f, 0.0f), 20u, addrA);
+    instances[2] = MakeTranslatedTlasInstance(GameEngine::Mathematics::Vector3(20.0f, 0.0f, 0.0f), 30u, addrB);
+    BuildMetalTlasFrame(*device, *backend, tlasSlot, instBuffer, 3u);
+    EXPECT_EQ(backend->DebugGetLastTlasTranslatedInstanceCount(tlasSlot), 3u);
+
+    const std::array<MetalRayQueryInput, 5> baseRays{{
+        MakeForwardZRay(0.0f, 0.0f),
+        MakeForwardZRay(10.0f, 0.0f),
+        MakeForwardZRay(10.0f, 4.0f),
+        MakeForwardZRay(20.0f, 4.0f),
+        MakeForwardZRay(20.0f, 0.0f),
+    }};
+    {
+        const std::vector<MetalRayQueryOutput> hits = TraceMetalTlasRays(*device, harness, tlasSlot, baseRays);
+        ASSERT_EQ(hits.size(), 5u);
+        EXPECT_EQ(hits[0].Hit, 1u);
+        EXPECT_EQ(hits[0].CustomIndex, 10u);
+        EXPECT_NEAR(hits[0].HitT, 5.0f, 1e-3f);
+        EXPECT_EQ(hits[1].Hit, 1u);
+        EXPECT_EQ(hits[1].CustomIndex, 20u);
+        EXPECT_NEAR(hits[1].HitT, 5.0f, 1e-3f);
+        EXPECT_EQ(hits[2].Hit, 0u);
+        EXPECT_EQ(hits[3].Hit, 1u);
+        EXPECT_EQ(hits[3].CustomIndex, 30u);
+        EXPECT_NEAR(hits[3].HitT, 5.0f, 1e-3f);
+        EXPECT_EQ(hits[4].Hit, 0u);
+    }
+
+    // Frames 2..6 (identical steady frames across the full staging ring):
+    // full fast path must skip every transpose, preserve hits, and make zero C++ allocations once warm.
+    for (uint32_t steadyIndex = 0u; steadyIndex < IDevice::kMaxFrameRingDepth + 2u; ++steadyIndex)
+    {
+        BuildMetalTlasFrame(*device, *backend, tlasSlot, instBuffer, 3u);
+        EXPECT_EQ(backend->DebugGetLastTlasTranslatedInstanceCount(tlasSlot), 0u)
+            << "steady frame " << steadyIndex << " re-transposed unchanged instances";
+    }
+    EXPECT_EQ(MeasureWarmTlasTranslationAllocations(*device, *backend, tlasSlot, instBuffer, 3u), 0u)
+        << "warm steady RecordTlasBuild translation allocated on the C++ heap";
+    {
+        const std::vector<MetalRayQueryOutput> hits = TraceMetalTlasRays(*device, harness, tlasSlot, baseRays);
+        ASSERT_EQ(hits.size(), 5u);
+        EXPECT_EQ(hits[0].Hit, 1u);
+        EXPECT_EQ(hits[0].CustomIndex, 10u);
+        EXPECT_NEAR(hits[0].HitT, 5.0f, 1e-3f);
+        EXPECT_EQ(hits[1].Hit, 1u);
+        EXPECT_EQ(hits[1].CustomIndex, 20u);
+        EXPECT_NEAR(hits[1].HitT, 5.0f, 1e-3f);
+        EXPECT_EQ(hits[2].Hit, 0u);
+        EXPECT_EQ(hits[3].Hit, 1u);
+        EXPECT_EQ(hits[3].CustomIndex, 30u);
+        EXPECT_NEAR(hits[3].HitT, 5.0f, 1e-3f);
+        EXPECT_EQ(hits[4].Hit, 0u);
+    }
+
+    // Partial dirty frame: move Inst0 along +Z to z=3, swap Inst1 BLAS meshA -> meshB
+    // keeping Inst1's transform unchanged, leave Inst2 untouched. Only Inst0 should re-transpose.
+    instances[0] = MakeTranslatedTlasInstance(GameEngine::Mathematics::Vector3(0.0f, 0.0f, 3.0f), 10u, addrA);
+    instances[1] = MakeTranslatedTlasInstance(GameEngine::Mathematics::Vector3(10.0f, 0.0f, 0.0f), 20u, addrB);
+    EXPECT_EQ(MeasureWarmTlasTranslationAllocations(*device, *backend, tlasSlot, instBuffer, 3u), 0u)
+        << "warm partial-dirty RecordTlasBuild translation allocated on the C++ heap";
+    EXPECT_EQ(backend->DebugGetLastTlasTranslatedInstanceCount(tlasSlot), 1u)
+        << "partial dirty frame must transpose only the single instance whose transform changed";
+    BuildMetalTlasFrame(*device, *backend, tlasSlot, instBuffer, 3u);
+    EXPECT_EQ(backend->DebugGetLastTlasTranslatedInstanceCount(tlasSlot), 0u);
+    {
+        const std::vector<MetalRayQueryOutput> hits = TraceMetalTlasRays(*device, harness, tlasSlot, baseRays);
+        ASSERT_EQ(hits.size(), 5u);
+        EXPECT_EQ(hits[0].Hit, 1u);
+        EXPECT_EQ(hits[0].CustomIndex, 10u);
+        EXPECT_NEAR(hits[0].HitT, 8.0f, 1e-3f);
+        EXPECT_EQ(hits[1].Hit, 0u) << "Inst1 swapped from meshA to meshB and must miss at y=0";
+        EXPECT_EQ(hits[2].Hit, 1u) << "Inst1 swapped to meshB and must hit at y=4";
+        EXPECT_EQ(hits[2].CustomIndex, 20u);
+        EXPECT_NEAR(hits[2].HitT, 5.0f, 1e-3f);
+        EXPECT_EQ(hits[3].Hit, 1u);
+        EXPECT_EQ(hits[3].CustomIndex, 30u);
+        EXPECT_NEAR(hits[3].HitT, 5.0f, 1e-3f);
+        EXPECT_EQ(hits[4].Hit, 0u);
+    }
+
+    // Grow frame: exceed initial capacity (3 -> 6), forcing TLAS + staging buffer reallocation.
+    // Rows 0..2 stay cached while rows 3..5 translate fresh; all 6 rows copy into the new staging buffer.
+    instances[3] = MakeTranslatedTlasInstance(GameEngine::Mathematics::Vector3(30.0f, 0.0f, 0.0f), 40u, addrA);
+    instances[4] = MakeTranslatedTlasInstance(GameEngine::Mathematics::Vector3(40.0f, 0.0f, 0.0f), 50u, addrB);
+    instances[5] = MakeTranslatedTlasInstance(GameEngine::Mathematics::Vector3(50.0f, 0.0f, 1.0f), 60u, addrA);
+    BuildMetalTlasFrame(*device, *backend, tlasSlot, instBuffer, 6u);
+    EXPECT_EQ(backend->DebugGetLastTlasTranslatedInstanceCount(tlasSlot), 3u);
+
+    // Also run identical steady builds after growth across the ring to verify freshly grown ring entries.
+    for (uint32_t postGrowIndex = 0u; postGrowIndex < IDevice::kMaxFrameRingDepth + 1u; ++postGrowIndex)
+    {
+        BuildMetalTlasFrame(*device, *backend, tlasSlot, instBuffer, 6u);
+        EXPECT_EQ(backend->DebugGetLastTlasTranslatedInstanceCount(tlasSlot), 0u)
+            << "post-grow steady frame " << postGrowIndex << " re-transposed unchanged instances";
+    }
+    EXPECT_EQ(MeasureWarmTlasTranslationAllocations(*device, *backend, tlasSlot, instBuffer, 6u), 0u)
+        << "warm post-grow steady RecordTlasBuild translation allocated on the C++ heap";
+
+    const std::array<MetalRayQueryInput, 6> grownRays{{
+        MakeForwardZRay(0.0f, 0.0f),
+        MakeForwardZRay(10.0f, 4.0f),
+        MakeForwardZRay(20.0f, 4.0f),
+        MakeForwardZRay(30.0f, 0.0f),
+        MakeForwardZRay(40.0f, 4.0f),
+        MakeForwardZRay(50.0f, 0.0f),
+    }};
+    {
+        const std::vector<MetalRayQueryOutput> hits = TraceMetalTlasRays(*device, harness, tlasSlot, grownRays);
+        ASSERT_EQ(hits.size(), 6u);
+        EXPECT_EQ(hits[0].Hit, 1u);
+        EXPECT_EQ(hits[0].CustomIndex, 10u);
+        EXPECT_NEAR(hits[0].HitT, 8.0f, 1e-3f);
+        EXPECT_EQ(hits[1].Hit, 1u);
+        EXPECT_EQ(hits[1].CustomIndex, 20u);
+        EXPECT_NEAR(hits[1].HitT, 5.0f, 1e-3f);
+        EXPECT_EQ(hits[2].Hit, 1u);
+        EXPECT_EQ(hits[2].CustomIndex, 30u);
+        EXPECT_NEAR(hits[2].HitT, 5.0f, 1e-3f);
+        EXPECT_EQ(hits[3].Hit, 1u);
+        EXPECT_EQ(hits[3].CustomIndex, 40u);
+        EXPECT_NEAR(hits[3].HitT, 5.0f, 1e-3f);
+        EXPECT_EQ(hits[4].Hit, 1u);
+        EXPECT_EQ(hits[4].CustomIndex, 50u);
+        EXPECT_NEAR(hits[4].HitT, 5.0f, 1e-3f);
+        EXPECT_EQ(hits[5].Hit, 1u);
+        EXPECT_EQ(hits[5].CustomIndex, 60u);
+        EXPECT_NEAR(hits[5].HitT, 6.0f, 1e-3f);
+    }
+
+    // Case B: toggle Inst1 BlasAddress valid -> 0 -> valid with identical 56-byte prefix.
+    // Mask must zero while BlasAddress == 0 and restore on re-enable without re-transposing.
+    instances[1].BlasAddress = 0u;
+    BuildMetalTlasFrame(*device, *backend, tlasSlot, instBuffer, 6u);
+    EXPECT_EQ(backend->DebugGetLastTlasTranslatedInstanceCount(tlasSlot), 0u)
+        << "zeroing BlasAddress with an unchanged prefix must not re-transpose";
+    {
+        const std::vector<MetalRayQueryOutput> hits = TraceMetalTlasRays(*device, harness, tlasSlot, grownRays);
+        ASSERT_EQ(hits.size(), 6u);
+        EXPECT_EQ(hits[0].Hit, 1u);
+        EXPECT_EQ(hits[1].Hit, 0u) << "instance with BlasAddress == 0 must have mask 0 and miss";
+        EXPECT_EQ(hits[2].Hit, 1u);
+        EXPECT_EQ(hits[3].Hit, 1u);
+        EXPECT_EQ(hits[4].Hit, 1u);
+        EXPECT_EQ(hits[5].Hit, 1u);
+    }
+    instances[1].BlasAddress = addrB;
+    BuildMetalTlasFrame(*device, *backend, tlasSlot, instBuffer, 6u);
+    EXPECT_EQ(backend->DebugGetLastTlasTranslatedInstanceCount(tlasSlot), 0u)
+        << "restoring BlasAddress with an unchanged prefix must not re-transpose";
+    {
+        const std::vector<MetalRayQueryOutput> hits = TraceMetalTlasRays(*device, harness, tlasSlot, grownRays);
+        ASSERT_EQ(hits.size(), 6u);
+        EXPECT_EQ(hits[1].Hit, 1u) << "restored BlasAddress must restore instance mask and hit";
+        EXPECT_EQ(hits[1].CustomIndex, 20u);
+        EXPECT_NEAR(hits[1].HitT, 5.0f, 1e-3f);
+    }
+
+    // Case C: shrink instance count (6 -> 2) and regrow (2 -> 6) with changed rows [2..6).
+    BuildMetalTlasFrame(*device, *backend, tlasSlot, instBuffer, 2u);
+    EXPECT_EQ(backend->DebugGetLastTlasTranslatedInstanceCount(tlasSlot), 0u);
+    {
+        const std::vector<MetalRayQueryOutput> hits = TraceMetalTlasRays(*device, harness, tlasSlot, grownRays);
+        ASSERT_EQ(hits.size(), 6u);
+        EXPECT_EQ(hits[0].Hit, 1u);
+        EXPECT_EQ(hits[1].Hit, 1u);
+        EXPECT_EQ(hits[2].Hit, 0u);
+        EXPECT_EQ(hits[3].Hit, 0u);
+        EXPECT_EQ(hits[4].Hit, 0u);
+        EXPECT_EQ(hits[5].Hit, 0u);
+    }
+    instances[2] = MakeTranslatedTlasInstance(GameEngine::Mathematics::Vector3(20.0f, 0.0f, 2.0f), 31u, addrA);
+    instances[3] = MakeTranslatedTlasInstance(GameEngine::Mathematics::Vector3(30.0f, 0.0f, 1.0f), 41u, addrB);
+    instances[4] = MakeTranslatedTlasInstance(GameEngine::Mathematics::Vector3(40.0f, 0.0f, 3.0f), 51u, addrA);
+    instances[5] = MakeTranslatedTlasInstance(GameEngine::Mathematics::Vector3(50.0f, 0.0f, 2.0f), 61u, addrB);
+    BuildMetalTlasFrame(*device, *backend, tlasSlot, instBuffer, 6u);
+    EXPECT_EQ(backend->DebugGetLastTlasTranslatedInstanceCount(tlasSlot), 4u)
+        << "regrowing past the shrunk count must freshly translate rows [2..6)";
+    const std::array<MetalRayQueryInput, 8> regrownRays{{
+        MakeForwardZRay(0.0f, 0.0f),
+        MakeForwardZRay(10.0f, 4.0f),
+        MakeForwardZRay(20.0f, 0.0f),
+        MakeForwardZRay(30.0f, 4.0f),
+        MakeForwardZRay(40.0f, 0.0f),
+        MakeForwardZRay(50.0f, 4.0f),
+        MakeForwardZRay(20.0f, 4.0f),
+        MakeForwardZRay(30.0f, 0.0f),
+    }};
+    {
+        const std::vector<MetalRayQueryOutput> hits = TraceMetalTlasRays(*device, harness, tlasSlot, regrownRays);
+        ASSERT_EQ(hits.size(), 8u);
+        EXPECT_EQ(hits[0].Hit, 1u);
+        EXPECT_EQ(hits[0].CustomIndex, 10u);
+        EXPECT_NEAR(hits[0].HitT, 8.0f, 1e-3f);
+        EXPECT_EQ(hits[1].Hit, 1u);
+        EXPECT_EQ(hits[1].CustomIndex, 20u);
+        EXPECT_NEAR(hits[1].HitT, 5.0f, 1e-3f);
+        EXPECT_EQ(hits[2].Hit, 1u);
+        EXPECT_EQ(hits[2].CustomIndex, 31u);
+        EXPECT_NEAR(hits[2].HitT, 7.0f, 1e-3f);
+        EXPECT_EQ(hits[3].Hit, 1u);
+        EXPECT_EQ(hits[3].CustomIndex, 41u);
+        EXPECT_NEAR(hits[3].HitT, 6.0f, 1e-3f);
+        EXPECT_EQ(hits[4].Hit, 1u);
+        EXPECT_EQ(hits[4].CustomIndex, 51u);
+        EXPECT_NEAR(hits[4].HitT, 8.0f, 1e-3f);
+        EXPECT_EQ(hits[5].Hit, 1u);
+        EXPECT_EQ(hits[5].CustomIndex, 61u);
+        EXPECT_NEAR(hits[5].HitT, 7.0f, 1e-3f);
+        EXPECT_EQ(hits[6].Hit, 0u) << "stale pre-shrink Inst2 meshB must not intersect";
+        EXPECT_EQ(hits[7].Hit, 0u) << "stale pre-shrink Inst3 meshA must not intersect";
+    }
+
+    // A destroyed BLAS under unchanged instance rows must drop out without a re-transpose.
+    backend->DestroyBlas(blasB);
+    BuildMetalTlasFrame(*device, *backend, tlasSlot, instBuffer, 6u);
+    EXPECT_EQ(backend->DebugGetLastTlasTranslatedInstanceCount(tlasSlot), 0u);
+    const std::vector<MetalRayQueryOutput> afterDestroy = TraceMetalTlasRays(*device, harness, tlasSlot, regrownRays);
+    ASSERT_EQ(afterDestroy.size(), 8u);
+    EXPECT_EQ(afterDestroy[0].Hit, 1u);
+    EXPECT_EQ(afterDestroy[1].Hit, 0u) << "rows naming a destroyed BLAS must not intersect";
+    EXPECT_EQ(afterDestroy[3].Hit, 0u);
+    EXPECT_EQ(afterDestroy[5].Hit, 0u);
+
+    // Case D: zero-instance cold and steady frames must stay valid and allocate nothing warm.
+    const TlasSlotHandle emptySlot = backend->AcquireTlasSlot("IncTlas.Empty");
+    ASSERT_TRUE(emptySlot.IsValid());
+    BuildMetalTlasFrame(*device, *backend, emptySlot, instBuffer, 0u);
+    EXPECT_TRUE(backend->IsTlasBuilt(emptySlot));
+    EXPECT_EQ(backend->DebugGetLastTlasTranslatedInstanceCount(emptySlot), 0u);
+    BuildMetalTlasFrame(*device, *backend, emptySlot, instBuffer, 0u);
+    EXPECT_EQ(backend->DebugGetLastTlasTranslatedInstanceCount(emptySlot), 0u);
+    EXPECT_EQ(MeasureWarmTlasTranslationAllocations(*device, *backend, emptySlot, instBuffer, 0u), 0u)
+        << "warm zero-instance RecordTlasBuild translation allocated on the C++ heap";
+    {
+        const std::array<MetalRayQueryInput, 1> singleRay{{MakeForwardZRay(0.0f, 0.0f)}};
+        const std::vector<MetalRayQueryOutput> hits = TraceMetalTlasRays(*device, harness, emptySlot, singleRay);
+        ASSERT_EQ(hits.size(), 1u);
+        EXPECT_EQ(hits[0].Hit, 0u);
+    }
+    backend->ReleaseTlasSlot(emptySlot);
+
+    backend->ReleaseTlasSlot(tlasSlot);
+    backend->DestroyBlas(blasB);
+    backend->DestroyBlas(blasA);
+    for (uint32_t drainIndex = 0u; drainIndex <= IDevice::kMaxSupportedFramesInFlight + 2u; ++drainIndex)
+    {
+        backend->CollectGarbage();
+    }
+
+    DestroyMetalRayQueryHarness(*device, harness);
+    device->DestroyBuffer(instBuffer);
+    device->DestroyBuffer(meshB.IndexBuffer);
+    device->DestroyBuffer(meshB.VertexBuffer);
+    device->DestroyBuffer(meshA.IndexBuffer);
+    device->DestroyBuffer(meshA.VertexBuffer);
+    device->WaitForIdle();
+    device->Shutdown();
+}
+
+// An AllowUpdate BLAS refits in place over deformed vertices, updates TLAS ray hits from
+// the original position to the deformed position, and allocates zero scratch on refit-only
+// frames when Metal reports refitScratchBufferSize == 0.
+TEST(MetalAccelerationStructures, BlasRefitZeroScratchAllocatesNothingAndUpdatesRayQuery)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "No headless Metal device available";
+    }
+    auto* rawBackend = device->GetAccelerationStructureBackend();
+    if (rawBackend == nullptr)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Metal device lacks acceleration-structure support";
+    }
+    auto* backend = static_cast<MetalAccelerationStructures*>(rawBackend);
+
+    const std::array<GameEngine::Mathematics::Vector3, 3> initialVerts{
+        GameEngine::Mathematics::Vector3(-2.0f, -1.0f, 0.0f),
+        GameEngine::Mathematics::Vector3(2.0f, -1.0f, 0.0f),
+        GameEngine::Mathematics::Vector3(0.0f, 2.0f, 0.0f),
+    };
+    const MetalTriangleGeometryBuffers mesh =
+        CreateSingleTriangleBlasGeometry(*device, initialVerts, "MetalRefit.Mesh");
+
+    const AccelerationStructureHandle blas = backend->CreateBlas(
+        BlasDesc{mesh.Geometry, BlasBuildFlags::AllowUpdate, "MetalRefit.TriangleBlas"});
+    ASSERT_TRUE(blas.IsValid());
+    const uint64_t blasAddr = backend->GetBlasDeviceAddress(blas);
+    ASSERT_NE(blasAddr, 0u);
+
+    // Frame 0: initial full Build.
+    BuildSingleBlasOnGpu(*device, *backend, blas, mesh.Geometry);
+
+    const TlasSlotHandle tlasSlot = backend->AcquireTlasSlot("MetalRefit.Tlas");
+    ASSERT_TRUE(tlasSlot.IsValid());
+    BufferDesc instDesc{};
+    instDesc.size = sizeof(TlasInstanceData);
+    instDesc.usage = static_cast<uint32_t>(BufferUsage::AccelerationStructureBuildInput);
+    instDesc.memoryUsage = BufferMemoryUsage::Upload;
+    instDesc.flags = BufferCreateFlags::PersistentlyMapped;
+    instDesc.debugName = "MetalRefit.Instance";
+    const BufferHandle instBuffer = device->CreateBuffer(instDesc);
+    ASSERT_TRUE(instBuffer.IsValid());
+    auto* instanceData = static_cast<TlasInstanceData*>(device->MapBuffer(instBuffer));
+    ASSERT_NE(instanceData, nullptr);
+    *instanceData = MakeTranslatedTlasInstance(GameEngine::Mathematics::Vector3(0.0f, 0.0f, 0.0f), 42u, blasAddr);
+
+    BuildMetalTlasFrame(*device, *backend, tlasSlot, instBuffer, 1u);
+
+    const MetalRayQueryHarness harness = CreateMetalRayQueryHarness(*device, 3u);
+    ASSERT_TRUE(harness.Pipeline.IsValid());
+
+    const std::array<MetalRayQueryInput, 3> probeRays{{
+        MakeForwardZRay(0.0f, 0.0f),
+        MakeForwardZRay(10.0f, 0.0f),
+        MakeForwardZRay(20.0f, 0.0f),
+    }};
+    {
+        const std::vector<MetalRayQueryOutput> hits = TraceMetalTlasRays(*device, harness, tlasSlot, probeRays);
+        ASSERT_EQ(hits.size(), 3u);
+        EXPECT_EQ(hits[0].Hit, 1u) << "initial build must hit triangle at x=0";
+        EXPECT_EQ(hits[0].CustomIndex, 42u);
+        EXPECT_NEAR(hits[0].HitT, 5.0f, 1e-3f);
+        EXPECT_EQ(hits[1].Hit, 0u);
+        EXPECT_EQ(hits[2].Hit, 0u);
+    }
+
+    // Frame 1: deform triangle to x=10, then Refit in place.
+    const std::array<GameEngine::Mathematics::Vector3, 3> deformedVerts1{
+        GameEngine::Mathematics::Vector3(8.0f, -1.0f, 0.0f),
+        GameEngine::Mathematics::Vector3(12.0f, -1.0f, 0.0f),
+        GameEngine::Mathematics::Vector3(10.0f, 2.0f, 0.0f),
+    };
+    device->UpdateBuffer(mesh.VertexBuffer, 0u, sizeof(deformedVerts1), deformedVerts1.data());
+
+    // BuildMetalTlasFrame already called CollectGarbage, so scratch cursor is 0.
+    EXPECT_EQ(backend->DebugGetScratchCursorBytes(), 0u);
+    const uint64_t refitScratchBytes = backend->DebugGetBlasRefitScratchBytes(blas);
+#if defined(__aarch64__)
+    EXPECT_EQ(refitScratchBytes, 0u) << "Apple Silicon Metal reports 0 refit scratch bytes";
+#endif
+    const uint64_t capacityBeforeRefit = backend->DebugGetScratchCapacityBytes();
+    ASSERT_TRUE(backend->ReserveBlasScratch(blas, BlasBuildMode::Refit));
+    if (refitScratchBytes == 0u)
+    {
+        EXPECT_EQ(backend->DebugGetScratchCursorBytes(), 0u)
+            << "refit with refitScratchBufferSize == 0 must not advance scratch cursor";
+        EXPECT_EQ(backend->DebugGetScratchCapacityBytes(), capacityBeforeRefit)
+            << "refit with refitScratchBufferSize == 0 must not grow scratch buffer";
+    }
+    {
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        ASSERT_NE(commandList, nullptr);
+        commandList->Begin();
+        backend->RecordPreBuildBarrier(*commandList);
+        backend->RecordBlasBuild(*commandList, blas, mesh.Geometry);
+        commandList->End();
+        device->ExecuteCommandLists({commandList.get()});
+        device->WaitForIdle();
+    }
+    BuildMetalTlasFrame(*device, *backend, tlasSlot, instBuffer, 1u);
+    {
+        const std::vector<MetalRayQueryOutput> hits = TraceMetalTlasRays(*device, harness, tlasSlot, probeRays);
+        ASSERT_EQ(hits.size(), 3u);
+        EXPECT_EQ(hits[0].Hit, 0u) << "after refit, old triangle position at x=0 must miss";
+        EXPECT_EQ(hits[1].Hit, 1u) << "after refit, deformed triangle position at x=10 must hit";
+        EXPECT_EQ(hits[1].CustomIndex, 42u);
+        EXPECT_NEAR(hits[1].HitT, 5.0f, 1e-3f);
+        EXPECT_EQ(hits[2].Hit, 0u);
+    }
+
+    // Frame 2: second consecutive refit to x=20.
+    const std::array<GameEngine::Mathematics::Vector3, 3> deformedVerts2{
+        GameEngine::Mathematics::Vector3(18.0f, -1.0f, 0.0f),
+        GameEngine::Mathematics::Vector3(22.0f, -1.0f, 0.0f),
+        GameEngine::Mathematics::Vector3(20.0f, 2.0f, 0.0f),
+    };
+    device->UpdateBuffer(mesh.VertexBuffer, 0u, sizeof(deformedVerts2), deformedVerts2.data());
+    ASSERT_TRUE(backend->ReserveBlasScratch(blas, BlasBuildMode::Refit));
+    if (refitScratchBytes == 0u)
+    {
+        EXPECT_EQ(backend->DebugGetScratchCursorBytes(), 0u);
+    }
+    {
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        ASSERT_NE(commandList, nullptr);
+        commandList->Begin();
+        backend->RecordPreBuildBarrier(*commandList);
+        backend->RecordBlasBuild(*commandList, blas, mesh.Geometry);
+        commandList->End();
+        device->ExecuteCommandLists({commandList.get()});
+        device->WaitForIdle();
+    }
+    BuildMetalTlasFrame(*device, *backend, tlasSlot, instBuffer, 1u);
+    {
+        const std::vector<MetalRayQueryOutput> hits = TraceMetalTlasRays(*device, harness, tlasSlot, probeRays);
+        ASSERT_EQ(hits.size(), 3u);
+        EXPECT_EQ(hits[0].Hit, 0u);
+        EXPECT_EQ(hits[1].Hit, 0u);
+        EXPECT_EQ(hits[2].Hit, 1u) << "second refit must hit triangle at x=20";
+        EXPECT_EQ(hits[2].CustomIndex, 42u);
+        EXPECT_NEAR(hits[2].HitT, 5.0f, 1e-3f);
+    }
+
+    // AllowUpdate | AllowCompaction and PreferFastBuild must all be accepted.
+    const AccelerationStructureHandle compactableUpdateBlas = backend->CreateBlas(
+        BlasDesc{mesh.Geometry, BlasBuildFlags::AllowUpdate | BlasBuildFlags::AllowCompaction, "MetalRefit.UpdComp"});
+    ASSERT_TRUE(compactableUpdateBlas.IsValid());
+    const AccelerationStructureHandle fastBuildBlas = backend->CreateBlas(
+        BlasDesc{mesh.Geometry, BlasBuildFlags::PreferFastBuild, "MetalRefit.FastBuild"});
+    ASSERT_TRUE(fastBuildBlas.IsValid());
+    BuildSingleBlasOnGpu(*device, *backend, compactableUpdateBlas, mesh.Geometry);
+    BuildSingleBlasOnGpu(*device, *backend, fastBuildBlas, mesh.Geometry);
+    backend->CollectGarbage();
+    ASSERT_TRUE(backend->ReserveBlasScratch(compactableUpdateBlas, BlasBuildMode::Refit));
+    {
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        ASSERT_NE(commandList, nullptr);
+        commandList->Begin();
+        backend->RecordPreBuildBarrier(*commandList);
+        backend->RecordBlasBuild(*commandList, compactableUpdateBlas, mesh.Geometry);
+        commandList->End();
+        device->ExecuteCommandLists({commandList.get()});
+        device->WaitForIdle();
+    }
+
+    backend->DestroyBlas(fastBuildBlas);
+    backend->DestroyBlas(compactableUpdateBlas);
+    backend->ReleaseTlasSlot(tlasSlot);
+    backend->DestroyBlas(blas);
+    for (uint32_t drainIndex = 0u; drainIndex <= IDevice::kMaxSupportedFramesInFlight + 2u; ++drainIndex)
+    {
+        backend->CollectGarbage();
+    }
+
+    DestroyMetalRayQueryHarness(*device, harness);
+    device->DestroyBuffer(instBuffer);
+    device->DestroyBuffer(mesh.IndexBuffer);
+    device->DestroyBuffer(mesh.VertexBuffer);
+    device->WaitForIdle();
+    device->Shutdown();
+}
+
+// Debug builds assert on all four BLAS refit and reservation violations:
+// Refit without AllowUpdate, Refit before initial Build, double reserve in one
+// frame, and RecordBlasBuild on an unreserved live BLAS.
+TEST(MetalAccelerationStructuresDeathTest, BlasRefitMisuseTriggersDebugAssertions)
+{
+#ifdef NDEBUG
+    GTEST_SKIP() << "Contract misuse assertions are active only in debug builds";
+#else
+    struct ScopedDeathTestStyle
+    {
+        std::string Previous = GTEST_FLAG_GET(death_test_style);
+        ScopedDeathTestStyle() { GTEST_FLAG_SET(death_test_style, "threadsafe"); }
+        ~ScopedDeathTestStyle() { GTEST_FLAG_SET(death_test_style, Previous); }
+    } deathStyleScope;
+
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "No headless Metal device available";
+    }
+    auto* rawBackend = device->GetAccelerationStructureBackend();
+    if (rawBackend == nullptr)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Metal device lacks acceleration-structure support";
+    }
+    auto* backend = static_cast<MetalAccelerationStructures*>(rawBackend);
+
+    const std::array<GameEngine::Mathematics::Vector3, 3> verts{
+        GameEngine::Mathematics::Vector3(-1.0f, -1.0f, 0.0f),
+        GameEngine::Mathematics::Vector3(1.0f, -1.0f, 0.0f),
+        GameEngine::Mathematics::Vector3(0.0f, 1.0f, 0.0f),
+    };
+    const MetalTriangleGeometryBuffers mesh =
+        CreateSingleTriangleBlasGeometry(*device, verts, "MetalRefitMisuse.Mesh");
+
+    const AccelerationStructureHandle staticBlas =
+        backend->CreateBlas(BlasDesc{mesh.Geometry, BlasBuildFlags::None, "MetalRefitMisuse.Static"});
+    const AccelerationStructureHandle unbuiltUpdateBlas =
+        backend->CreateBlas(BlasDesc{mesh.Geometry, BlasBuildFlags::AllowUpdate, "MetalRefitMisuse.Unbuilt"});
+    const AccelerationStructureHandle unreservedBlas =
+        backend->CreateBlas(BlasDesc{mesh.Geometry, BlasBuildFlags::AllowUpdate, "MetalRefitMisuse.Unreserved"});
+    ASSERT_TRUE(staticBlas.IsValid());
+    ASSERT_TRUE(unbuiltUpdateBlas.IsValid());
+    ASSERT_TRUE(unreservedBlas.IsValid());
+
+    // Build staticBlas once so only the missing AllowUpdate flag is tested on Refit.
+    BuildSingleBlasOnGpu(*device, *backend, staticBlas, mesh.Geometry);
+    backend->CollectGarbage();
+
+    // 1. Refit without AllowUpdate.
+    EXPECT_DEATH((void)backend->ReserveBlasScratch(staticBlas, BlasBuildMode::Refit), "AllowUpdate");
+
+    // 2. Refit before first Build was recorded.
+    EXPECT_DEATH((void)backend->ReserveBlasScratch(unbuiltUpdateBlas, BlasBuildMode::Refit),
+                 "BlasBuildMode::Build before Refit");
+
+    // 3. Double ReserveBlasScratch on the same live BLAS in the same frame.
+    ASSERT_TRUE(backend->ReserveBlasScratch(unbuiltUpdateBlas, BlasBuildMode::Build));
+    EXPECT_DEATH((void)backend->ReserveBlasScratch(unbuiltUpdateBlas, BlasBuildMode::Build), "already reserved");
+
+    // 4. RecordBlasBuild on a live BLAS not reserved in the current frame.
+    {
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        ASSERT_NE(commandList, nullptr);
+        commandList->Begin();
+        EXPECT_DEATH(backend->RecordBlasBuild(*commandList, unreservedBlas, mesh.Geometry), "not reserved");
+        commandList->End();
+    }
+
+    backend->DestroyBlas(unreservedBlas);
+    backend->DestroyBlas(unbuiltUpdateBlas);
+    backend->DestroyBlas(staticBlas);
+    for (uint32_t drainIndex = 0u; drainIndex <= IDevice::kMaxSupportedFramesInFlight + 2u; ++drainIndex)
+    {
+        backend->CollectGarbage();
+    }
+    device->DestroyBuffer(mesh.IndexBuffer);
+    device->DestroyBuffer(mesh.VertexBuffer);
+    device->WaitForIdle();
+    device->Shutdown();
+#endif
+}
+
+namespace
+{
+void RunMetalCompactionPass(IDevice& device, IAccelerationStructureBackend& backend)
+{
+    auto cl = device.CreateCommandList(IDevice::QueueType::Graphics);
+    ASSERT_NE(cl, nullptr);
+    cl->Begin();
+    backend.RecordBlasCompactionWork(*cl);
+    cl->End();
+    device.ExecuteCommandLists({cl.get()});
+    device.WaitForIdle();
+}
+}  // namespace
+
+TEST(MetalAccelerationStructures, BlasCompactionShrinksStoragePreservesHitsAndGatesOnTimeline)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "No headless Metal device available";
+    }
+    auto* rawBackend = device->GetAccelerationStructureBackend();
+    if (rawBackend == nullptr)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Metal device lacks acceleration-structure support";
+    }
+    auto* backend = static_cast<MetalAccelerationStructures*>(rawBackend);
+
+    constexpr uint32_t kGridCells   = 32u;
+    constexpr uint32_t kVertsPerRow = kGridCells + 1u;
+    std::vector<GameEngine::Mathematics::Vector3> vertices;
+    vertices.reserve(static_cast<size_t>(kVertsPerRow) * kVertsPerRow);
+    for (uint32_t row = 0u; row < kVertsPerRow; ++row)
+    {
+        const float y = (static_cast<float>(row) / static_cast<float>(kGridCells) * 2.0f - 1.0f) * 3.0f;
+        for (uint32_t col = 0u; col < kVertsPerRow; ++col)
+        {
+            const float x = (static_cast<float>(col) / static_cast<float>(kGridCells) * 2.0f - 1.0f) * 3.0f;
+            const float z = 0.1f * std::sin(x * 1.2f) * std::cos(y * 1.4f);
+            vertices.emplace_back(x, y, z);
+        }
+    }
+    std::vector<uint32_t> indices;
+    indices.reserve(static_cast<size_t>(kGridCells) * kGridCells * 6u);
+    for (uint32_t row = 0u; row < kGridCells; ++row)
+    {
+        for (uint32_t col = 0u; col < kGridCells; ++col)
+        {
+            const uint32_t i0 = row * kVertsPerRow + col;
+            const uint32_t i1 = i0 + 1u;
+            const uint32_t i2 = i0 + kVertsPerRow;
+            const uint32_t i3 = i2 + 1u;
+            indices.push_back(i0);
+            indices.push_back(i1);
+            indices.push_back(i2);
+            indices.push_back(i1);
+            indices.push_back(i3);
+            indices.push_back(i2);
+        }
+    }
+
+    BufferDesc vbDesc{};
+    vbDesc.size        = vertices.size() * sizeof(GameEngine::Mathematics::Vector3);
+    vbDesc.usage       = static_cast<uint32_t>(BufferUsage::Vertex | BufferUsage::AccelerationStructureBuildInput
+                                         | BufferUsage::ShaderDeviceAddress | BufferUsage::TransferDst);
+    vbDesc.memoryUsage = BufferMemoryUsage::Upload;
+    vbDesc.debugName   = "MetalCompact.VB";
+    const BufferHandle vb = device->CreateBuffer(vbDesc);
+    ASSERT_TRUE(vb.IsValid());
+    device->UpdateBuffer(vb, 0u, vbDesc.size, vertices.data());
+
+    BufferDesc ibDesc{};
+    ibDesc.size        = indices.size() * sizeof(uint32_t);
+    ibDesc.usage       = static_cast<uint32_t>(BufferUsage::Index | BufferUsage::AccelerationStructureBuildInput
+                                         | BufferUsage::ShaderDeviceAddress | BufferUsage::TransferDst);
+    ibDesc.memoryUsage = BufferMemoryUsage::Upload;
+    ibDesc.debugName   = "MetalCompact.IB";
+    const BufferHandle ib = device->CreateBuffer(ibDesc);
+    ASSERT_TRUE(ib.IsValid());
+    device->UpdateBuffer(ib, 0u, ibDesc.size, indices.data());
+
+    BlasTriangleGeometry geometry{};
+    geometry.VertexAddress     = device->GetBufferDeviceAddress(vb);
+    geometry.VertexStrideBytes = static_cast<uint32_t>(sizeof(GameEngine::Mathematics::Vector3));
+    geometry.FirstVertex       = 0u;
+    geometry.MaxVertex         = static_cast<uint32_t>(vertices.size() - 1u);
+    geometry.IndexAddress      = device->GetBufferDeviceAddress(ib);
+    geometry.FirstIndex        = 0u;
+    geometry.IndexCount        = static_cast<uint32_t>(indices.size());
+    geometry.IndexKind         = IndexType::Uint32;
+
+    const AccelerationStructureHandle sourceBlas =
+        backend->CreateBlas(BlasDesc{geometry, BlasBuildFlags::AllowCompaction, "MetalCompact.Grid"});
+    ASSERT_TRUE(sourceBlas.IsValid());
+    const uint64_t originalBytes = backend->GetTotalBlasMemoryBytes();
+    BuildSingleBlasOnGpu(*device, *backend, sourceBlas, geometry);
+
+    const TlasSlotHandle tlasSlot = backend->AcquireTlasSlot("MetalCompact.Tlas");
+    ASSERT_TRUE(tlasSlot.IsValid());
+    BufferDesc instDesc{};
+    instDesc.size        = sizeof(TlasInstanceData);
+    instDesc.usage       = static_cast<uint32_t>(BufferUsage::AccelerationStructureBuildInput);
+    instDesc.memoryUsage = BufferMemoryUsage::Upload;
+    instDesc.flags       = BufferCreateFlags::PersistentlyMapped;
+    instDesc.debugName   = "MetalCompact.Instance";
+    const BufferHandle instBuffer = device->CreateBuffer(instDesc);
+    ASSERT_TRUE(instBuffer.IsValid());
+    auto* instanceData = static_cast<TlasInstanceData*>(device->MapBuffer(instBuffer));
+    ASSERT_NE(instanceData, nullptr);
+    *instanceData = MakeTranslatedTlasInstance(
+        GameEngine::Mathematics::Vector3(0.0f, 0.0f, 0.0f), 17u, backend->GetBlasDeviceAddress(sourceBlas));
+    BuildMetalTlasFrame(*device, *backend, tlasSlot, instBuffer, 1u);
+
+    const MetalRayQueryHarness harness = CreateMetalRayQueryHarness(*device, 4u);
+    ASSERT_TRUE(harness.Pipeline.IsValid());
+    const std::array<MetalRayQueryInput, 4> rays{{
+        MakeForwardZRay(-1.5f, -1.0f),
+        MakeForwardZRay(0.0f, 0.0f),
+        MakeForwardZRay(1.5f, 1.0f),
+        MakeForwardZRay(10.0f, 0.0f),
+    }};
+    const std::vector<MetalRayQueryOutput> baselineHits = TraceMetalTlasRays(*device, harness, tlasSlot, rays);
+    ASSERT_EQ(baselineHits.size(), 4u);
+    EXPECT_EQ(baselineHits[0].Hit, 1u);
+    EXPECT_EQ(baselineHits[1].Hit, 1u);
+    EXPECT_EQ(baselineHits[2].Hit, 1u);
+    EXPECT_EQ(baselineHits[3].Hit, 0u);
+
+    // Queue size query -> record & submit -> queue copy -> record & submit -> Ready.
+    ASSERT_EQ(backend->TryCompactBlas(sourceBlas).Status, BlasCompactionStatus::Pending);
+    EXPECT_TRUE(backend->HasPendingCompactionWork());
+    for (uint32_t tick = 0u; tick <= IDevice::kMaxSupportedFramesInFlight + 2u; ++tick)
+    {
+        backend->CollectGarbage();
+    }
+    EXPECT_EQ(backend->TryCompactBlas(sourceBlas).Status, BlasCompactionStatus::Pending);
+
+    RunMetalCompactionPass(*device, *backend);
+    ASSERT_EQ(backend->TryCompactBlas(sourceBlas).Status, BlasCompactionStatus::Pending);
+    EXPECT_TRUE(backend->HasPendingCompactionWork());
+    RunMetalCompactionPass(*device, *backend);
+
+    const BlasCompactionResult compacted = backend->TryCompactBlas(sourceBlas);
+    ASSERT_EQ(compacted.Status, BlasCompactionStatus::Ready);
+    ASSERT_TRUE(compacted.Handle.IsValid());
+    const uint64_t compactedBytes = backend->GetTotalBlasMemoryBytes() - originalBytes;
+    EXPECT_GT(compactedBytes, 0u);
+    EXPECT_LT(compactedBytes, originalBytes);
+
+    *instanceData = MakeTranslatedTlasInstance(
+        GameEngine::Mathematics::Vector3(0.0f, 0.0f, 0.0f), 17u, backend->GetBlasDeviceAddress(compacted.Handle));
+    BuildMetalTlasFrame(*device, *backend, tlasSlot, instBuffer, 1u);
+    backend->DestroyBlas(sourceBlas);
+    EXPECT_EQ(backend->GetTotalBlasMemoryBytes(), compactedBytes);
+    EXPECT_EQ(backend->GetLiveBlasCount(), 1u);
+
+    const std::vector<MetalRayQueryOutput> compactedHits = TraceMetalTlasRays(*device, harness, tlasSlot, rays);
+    ASSERT_EQ(compactedHits.size(), baselineHits.size());
+    for (size_t idx = 0u; idx < baselineHits.size(); ++idx)
+    {
+        EXPECT_EQ(compactedHits[idx].Hit, baselineHits[idx].Hit);
+        EXPECT_EQ(compactedHits[idx].CustomIndex, baselineHits[idx].CustomIndex);
+        EXPECT_NEAR(compactedHits[idx].HitT, baselineHits[idx].HitT, 1e-4f);
+    }
+
+    backend->ReleaseTlasSlot(tlasSlot);
+    backend->DestroyBlas(compacted.Handle);
+    for (uint32_t drainIndex = 0u; drainIndex <= IDevice::kMaxSupportedFramesInFlight + 2u; ++drainIndex)
+    {
+        backend->CollectGarbage();
+    }
+    DestroyMetalRayQueryHarness(*device, harness);
+    device->DestroyBuffer(instBuffer);
+    device->DestroyBuffer(ib);
+    device->DestroyBuffer(vb);
+    device->WaitForIdle();
+    device->Shutdown();
+}
+#endif

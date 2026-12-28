@@ -1,9 +1,9 @@
-// Async hot-reload pipeline (CheckForReloads -> StartAsyncReload ->
-// DrainCompletedReloads): changed files are read+decoded on workers and the
-// staged payload is adopted in place on the main thread. These tests lock the
-// three contract points: in-place swap with pointer stability, supersede
-// coalescing (drop/restart, no duplicate queueing), and failure keeping the
-// previous payload.
+// Async reload pipeline (StartAsyncReload -> DrainCompletedReloads): changed
+// files are read+decoded on workers and the staged payload is adopted in place
+// on the main thread. These tests lock the contract points: in-place swap with
+// pointer stability, supersede coalescing (drop/restart, no duplicate queueing),
+// failure keeping the previous payload, and a requested reload that lands
+// without hot reload.
 
 #include <gtest/gtest.h>
 
@@ -16,6 +16,7 @@
 #include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <atomic>
@@ -28,6 +29,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace GameEngine;
@@ -91,7 +93,29 @@ class AsyncReloadTestAsset final : public Asset
     {
         s_DecodeStarted.store(0);
         s_BlockDecodes.store(false);
+        std::lock_guard<std::mutex> lock(s_CreatedMutex);
+        s_CreatedName.clear();
+        s_CreatedExtension.clear();
     }
+
+    // The name and the extension of the metadata the factory last created an asset from. The factory
+    // runs on a decode worker.
+    static void RecordCreated(const AssetMetadata& metadata)
+    {
+        std::lock_guard<std::mutex> lock(s_CreatedMutex);
+        s_CreatedName = metadata.Name;
+        s_CreatedExtension = metadata.Extension;
+    }
+
+    static std::pair<std::string, std::string> LastCreated()
+    {
+        std::lock_guard<std::mutex> lock(s_CreatedMutex);
+        return {s_CreatedName, s_CreatedExtension};
+    }
+
+    static inline std::mutex s_CreatedMutex;
+    static inline std::string s_CreatedName;
+    static inline std::string s_CreatedExtension;
 
     AsyncReloadTestAsset(const GUID& guid, const std::filesystem::path& path)
         : Asset(guid, AssetType::XML, path)
@@ -100,7 +124,7 @@ class AsyncReloadTestAsset final : public Asset
 
     bool Load() override
     {
-        std::ifstream in(GetPath(), std::ios::binary);
+        std::ifstream in(GetPath().OnDisk(), std::ios::binary);
         if (!in.is_open())
             return false;
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -194,10 +218,11 @@ class AsyncReloadFixture
             AssetType::XML, {kTestExtension},
             [](const AssetMetadata& metadata) -> SharedPtr<Asset>
             {
+                AsyncReloadTestAsset::RecordCreated(metadata);
                 return std::static_pointer_cast<Asset>(
                     std::make_shared<AsyncReloadTestAsset>(metadata.Guid, metadata.Path));
             },
-            "AsyncReloadTest", 100);
+            100);
         Registered = Manager->GetAssetTypeRegistry().RegisterAssetType(registration);
     }
 
@@ -325,6 +350,37 @@ TEST(AsyncAssetReload, SwapsPayloadInPlace_PointerStable_FiresReloadedEvent)
     fx.Manager->GetEventDispatcher().RemoveCallback(callbackHandle);
 }
 
+// A reload of an asset that the registry no longer resolves (a rename or an eject race) names it by the
+// registry's one rule: `Marsh.daycycle.json` is "Marsh", with the whole extension, never the path's stem.
+TEST(AsyncAssetReload, AReloadTheRegistryNoLongerResolvesKeepsTheAssetsName)
+{
+    AsyncReloadFixture fx("ge_async_reload_unresolved_name");
+    ASSERT_TRUE(fx.Initialized);
+    ASSERT_TRUE(fx.Registered);
+
+    const std::filesystem::path relPath = std::filesystem::path("DayCycles") / "Marsh.daycycle.json";
+    WriteTextFile(fx.Root / "Assets" / relPath, "v1");
+    auto asset = fx.AddLoadedAsset(relPath);
+    ASSERT_NE(asset, nullptr);
+    const GUID guid = asset->GetGUID();
+
+    fx.Manager->GetRegistry().UnregisterAsset(guid);
+    SleepPastMtimeGranularity();
+    WriteTextFile(fx.Root / "Assets" / relPath, "v2");
+    ASSERT_TRUE(fx.Manager->RequestAsyncReload(guid));
+    ASSERT_TRUE(WaitUntil(
+        [&]
+        {
+            fx.Manager->Update();
+            return asset->Content() == "v2";
+        }))
+        << "the reload of an asset the registry no longer resolves never landed";
+
+    const auto [name, extension] = AsyncReloadTestAsset::LastCreated();
+    EXPECT_EQ(name, "Marsh");
+    EXPECT_EQ(extension, ".daycycle.json");
+}
+
 TEST(AsyncAssetReload, SecondChangeSupersedes_DropRestart_NoDuplicateAdopt)
 {
     AsyncReloadFixture fx("ge_async_reload_supersede");
@@ -440,6 +496,43 @@ TEST(AsyncAssetReload, ExplicitRequestRestartsWhenMtimeUnchanged)
         << "Explicit reload never adopted";
     EXPECT_EQ(asset->Content(), "v1");
     EXPECT_EQ(AsyncReloadTestAsset::s_DecodeStarted.load(), 2);
+}
+
+// Hot reload is the watch of the files. A reload that the engine asks for lands in a host without it, such as
+// the Player.
+TEST(AsyncAssetReload, ARequestedReloadLandsWhileHotReloadIsOff)
+{
+    AsyncReloadFixture fx("ge_async_reload_no_hot_reload");
+    ASSERT_TRUE(fx.Initialized);
+    ASSERT_TRUE(fx.Registered);
+    fx.Manager->SetHotReloadEnabled(false);
+
+    const std::filesystem::path relPath = std::filesystem::path("Textures") / (std::string("player") + kTestExtension);
+    WriteTextFile(fx.Root / "Assets" / relPath, "v1");
+    auto asset = fx.AddLoadedAsset(relPath);
+    ASSERT_NE(asset, nullptr);
+    const GUID guid = asset->GetGUID();
+    std::atomic<int> reloadedEvents{0};
+    const uint32 callbackHandle = fx.Manager->GetEventDispatcher().AddCallback(
+        [&reloadedEvents, guid](const AssetEvent& event)
+        {
+            if (event.EventType == AssetEventType::AssetReloaded && event.AssetGuid == guid)
+                reloadedEvents.fetch_add(1);
+        });
+
+    WriteTextFile(fx.Root / "Assets" / relPath, "v2");
+    ASSERT_TRUE(fx.Manager->RequestAsyncReload(guid));
+    EXPECT_TRUE(WaitUntil(
+        [&]
+        {
+            fx.Manager->Update();
+            return !fx.Manager->IsReloadInFlight(guid);
+        }))
+        << "the finished reload was never taken";
+    EXPECT_EQ(asset->Content(), "v2");
+    EXPECT_EQ(reloadedEvents.load(), 1);
+
+    fx.Manager->GetEventDispatcher().RemoveCallback(callbackHandle);
 }
 
 // A settings change during the asset's first load (a texture cook usage widened by a second
@@ -779,4 +872,69 @@ TEST(AsyncAssetReload, ReloadedEventCarriesTheGuidsThatRedirectToTheAsset)
     EXPECT_EQ(asset->AdoptCount(), 1) << "the reload must have taken the async path";
     EXPECT_NE(std::find(invalidated.begin(), invalidated.end(), redirectSource), invalidated.end())
         << "the async reload never reached a cache holding the asset under its redirect source";
+}
+
+// The folder name holds a Greek and a Hebrew letter, which no single-byte code page holds together.
+// The file change of an asset that is not loaded is announced with the path of the file.
+TEST(AsyncAssetReload, AFileChangeInAFolderWithLettersOutsideTheCodePageAnnouncesThePathOfTheFile)
+{
+    AsyncReloadFixture fx("ge_async_reload_change_code_page");
+    ASSERT_TRUE(fx.Initialized);
+    ASSERT_TRUE(fx.Registered);
+
+    const std::filesystem::path relPath = PathFromUtf8("\xCE\xA9\xD7\x90") / (std::string("changed") + kTestExtension);
+    const std::filesystem::path file = fx.Root / "Assets" / relPath;
+    WriteTextFile(file, "v1");
+    const GUID guid = fx.Manager->ResolveAssetGuid(relPath);
+    ASSERT_FALSE(guid.IsNull());
+
+    std::vector<std::filesystem::path> modifiedPaths;
+    const uint32 handle = fx.Manager->GetEventDispatcher().AddCallback(
+        [&modifiedPaths, guid](const AssetEvent& event)
+        {
+            if (event.EventType == AssetEventType::AssetModified && event.AssetGuid == guid)
+                modifiedPaths.push_back(event.AssetPath);
+        });
+    WriteTextFile(file, "v2");
+    ReportEdit(*fx.Manager, file);
+    fx.Manager->GetEventDispatcher().RemoveCallback(handle);
+
+    ASSERT_EQ(modifiedPaths.size(), 1u);
+    std::error_code ec;
+    EXPECT_TRUE(std::filesystem::equivalent(modifiedPaths.front(), file, ec)) << PathToUtf8(modifiedPaths.front());
+}
+
+// The asynchronous reload of an asset in such a folder is announced with the path of the file.
+TEST(AsyncAssetReload, AReloadInAFolderWithLettersOutsideTheCodePageAnnouncesThePathOfTheFile)
+{
+    AsyncReloadFixture fx("ge_async_reload_code_page");
+    ASSERT_TRUE(fx.Initialized);
+    ASSERT_TRUE(fx.Registered);
+
+    const std::filesystem::path relPath = PathFromUtf8("\xCE\xA9\xD7\x90") / (std::string("reloaded") + kTestExtension);
+    const std::filesystem::path file = fx.Root / "Assets" / relPath;
+    WriteTextFile(file, "v1");
+    auto asset = fx.AddLoadedAsset(relPath);
+    ASSERT_NE(asset, nullptr);
+
+    std::vector<std::filesystem::path> reloadedPaths;
+    const uint32 handle = fx.Manager->GetEventDispatcher().AddCallback(
+        [&reloadedPaths, guid = asset->GetGUID()](const AssetEvent& event)
+        {
+            if (event.EventType == AssetEventType::AssetReloaded && event.AssetGuid == guid)
+                reloadedPaths.push_back(event.AssetPath);
+        });
+    ASSERT_TRUE(fx.Manager->RequestAsyncReload(asset->GetGUID()));
+    const bool announced = WaitUntil(
+        [&]
+        {
+            fx.Manager->Update();
+            return !reloadedPaths.empty();
+        });
+    fx.Manager->GetEventDispatcher().RemoveCallback(handle);
+
+    ASSERT_TRUE(announced) << "the reload was never announced";
+    EXPECT_EQ(asset->AdoptCount(), 1) << "the reload must have taken the async path";
+    std::error_code ec;
+    EXPECT_TRUE(std::filesystem::equivalent(reloadedPaths.front(), file, ec)) << PathToUtf8(reloadedPaths.front());
 }

@@ -266,8 +266,8 @@ TEST(GeneratedEntityGuard, HierarchyRebuildListsNoGeneratedEntity)
     ExpectOnlyAuthoredRows(rows, scene);
 }
 
-// A generated entity created after the rows are built makes no row on the incremental insert.
-TEST(GeneratedEntityGuard, HierarchyIncrementalInsertListsNoGeneratedEntity)
+// A generated entity created after the rows are built makes no row when the rows sync.
+TEST(GeneratedEntityGuard, HierarchySyncListsNoGeneratedEntity)
 {
     HierarchyScene scene;
     HierarchyDataProvider rows(nullptr);
@@ -275,9 +275,7 @@ TEST(GeneratedEntityGuard, HierarchyIncrementalInsertListsNoGeneratedEntity)
     ExpectOnlyAuthoredRows(rows, scene);
 
     scene.AddGeneratedSections();
-    const auto diff = rows.ApplyIdentityDiff();
-
-    ASSERT_FALSE(diff.Escalate) << "the insert fell back to a full rebuild";
+    ASSERT_FALSE(rows.Sync(GameEngine::TreeView{}).AnyRowDiffers());
     ExpectOnlyAuthoredRows(rows, scene);
 }
 

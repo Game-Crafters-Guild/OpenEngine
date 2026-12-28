@@ -85,16 +85,17 @@ class ThumbnailService : public IThumbnailProvider
     size_t GenerateFolderThumbnails(const std::filesystem::path& folder) override;
     void SetFolderBakeListener(std::function<void(const FolderBakeReport&)> listener) override;
 
-    // Register ready (non-in-flight) thumbnails with UIManager so the UI pass
-    // declares proper read dependencies (barrier generation).
-    // Returns true when external texture bindings changed.
-    bool RegisterReadyThumbnails(uint64_t windowId, class UIManager* ui);
-    // RenderGraph-mode binding: per-frame publish on pure frames (pureFrame != null),
-    // stable device-handle binds on hybrid frames (pureFrame == null).
+    // Binds the window's ready thumbnails to its UI and publishes them into `frame`, so the UI pass
+    // declares its sampled reads. Call once per window frame, before the UI declares. Returns true
+    // when a binding was added or removed.
     bool RegisterReadyThumbnailsRG(uint64_t windowId, class UIManager* ui,
-                                   Rendering::RenderGraph::RGFrame* pureFrame);
+                                   Rendering::RenderGraph::RGFrame& frame);
 
     void RegisterHandler(AssetType type, std::unique_ptr<AssetThumbnailHandler> handler) override;
+
+    /// The file name, in the thumbnail cache root, of the screenshot of the scene at `scenePath`: keyed on the path's
+    /// native UTF-8 text. The scene thumbnail capture writes the file, and the service reads it.
+    static std::string MakeSceneCacheFileName(const std::filesystem::path& scenePath);
 
   private:
     struct BrowserRequest

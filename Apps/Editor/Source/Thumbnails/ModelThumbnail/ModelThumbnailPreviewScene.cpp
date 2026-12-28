@@ -23,6 +23,7 @@
 #include "ECSModules/Rendering/ClipStore.h"
 #include "ECSModules/Rendering/Systems/AnimationSystem.h"
 #include "ECSModules/Rendering/Systems/HumanoidRetargetSystem.h"
+#include "Engine/Rendering/Playback/Playback.h"
 #include "ECSModules/Rendering/Systems/RenderExtractionSystem.h"
 #include "ECSModules/Rendering/Systems/SkinningUploadSystem.h"
 #include "ECSModules/Rendering/Systems/TransformHierarchySystem.h"
@@ -102,7 +103,7 @@ bool ModelThumbnailHandler::EnsureAssetLoaded(WindowState& ws, const GUID& guid,
     std::shared_ptr<ModelAsset> modelAsset = AcquireSlotModel(slot, guid);
     if (!modelAsset)
     {
-        // A failed import is load-suppressed and never retried.
+        // A failed import is not retried here: RetryFailedImports does it when the file changes.
         if (IsSlotModelImporting(slot))
             EnqueuePending(ws, guid, slot.listStaticThumb);
         return false;
@@ -419,14 +420,14 @@ void ModelThumbnailHandler::RunAnimationClipManagement(RenderLane& lane, Slot& s
             {
                 if (!entity.IsValid())
                     continue;
-                auto* animRef = thumbWorld.GetComponentForWrite<Components::AnimatorRef>(entity);
-                if (animRef)
-                {
-                    animRef->ClipIndex = slot.cachedClipIndex;
-                    animRef->Time = slot.animTime;
-                    animRef->Speed = 0.0f;
-                    animRef->Flags = Components::AnimatorRef::kFlag_Loop;
-                }
+                if (!thumbWorld.GetComponent<Components::AnimatorRef>(entity))
+                    continue;
+                Components::AnimatorRef state = Engine::Renderer::Playback::Snapshot(thumbWorld, entity);
+                state.ClipIndex = slot.cachedClipIndex;
+                state.AnchorTime = slot.animTime;
+                state.Speed = 0.0f;
+                state.Flags = Components::AnimatorRef::kFlag_Loop;
+                Engine::Renderer::Playback::Reanchor(thumbWorld, entity, state);
             }
         }
     }
@@ -509,7 +510,7 @@ void ModelThumbnailHandler::TickThumbnailSystems(ECS::World& thumbWorld)
 {
     // Order mirrors RegisterRenderingSystems:
     // Animation -> HumanoidRetarget -> Skinning -> TransformHierarchy -> RenderExtraction.
-    // deltaTime is 0 because the handler manages AnimatorRef.Time directly.
+    // deltaTime is 0 because the handler sets the clip time itself (Playback::Reanchor).
     //
     // HumanoidRetargetSystem runs after AnimationSystem so the cross-rig
     // auto-bootstrap (which adds HumanoidRetargeterComponent on detected

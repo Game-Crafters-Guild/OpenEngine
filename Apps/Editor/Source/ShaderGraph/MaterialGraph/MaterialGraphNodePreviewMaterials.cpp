@@ -9,6 +9,7 @@
 #include "ShaderGraph/GraphPreview/GraphPreviewMaterialRuntime.h"
 #include "ShaderGraph/MaterialGraph/MaterialGraphPreviewModel.h"
 #include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <nlohmann/json.hpp>
@@ -158,7 +159,7 @@ MaterialGraphNodePreviewMaterials::Sync(const EditorContext* ctx, const Graph::M
         // material whose directory is not this one, so a relative reference
         // resolves elsewhere, the #include yields no EvaluateSurface, and the
         // fragment falls back to the magenta missing-texture.
-        matDoc.surfaceShader = glslPath.string();
+        matDoc.surfaceShader = PathToUtf8(glslPath);
         const std::filesystem::path matPath =
             cacheDir / (kNodeSurfaceStem + node.Id + ".material");
         if (!WriteGraphPreviewMaterialFile(matPath, matDoc))
@@ -224,7 +225,7 @@ bool MaterialGraphNodePreviewMaterials::RefreshProperties(const EditorContext* c
     for (const auto& [nodeId, entry] : m_Entries)
     {
         MaterialDocument doc = sharedDoc;
-        doc.surfaceShader = (cacheDir / (kNodeSurfaceStem + nodeId + ".glsl")).string();
+        doc.surfaceShader = PathToUtf8(cacheDir / (kNodeSurfaceStem + nodeId + ".glsl"));
         SyncGraphPreviewMaterial(ctx, cacheDir / (kNodeSurfaceStem + nodeId + ".material"), doc,
                                  GraphPreviewCompile::PropertiesOnly, cacheSource.Alias);
     }

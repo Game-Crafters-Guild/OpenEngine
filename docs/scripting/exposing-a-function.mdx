@@ -10,8 +10,8 @@ This page is for engine developers. You write a function once, in C++, and mark 
 :::steps
 
 1. Declare the function in a script API header of the module, `Engine/Modules/<Module>/Include/<Module>/<Name>ScriptApi.h`, as a free function in the `GameEngine::<Module>::Script` namespace. The header's `<Name>` names the script module: its description, its C# class and its view of an entity. `PhysicsECS/PhysicsScriptApi.h` is the `Physics` module. Give it a `///` comment: the comment is the documentation a script author reads. [Script API markers](../contributing/script-api-markers.mdx) gives the markers, the kinds a declaration may use, and the refusals.
-2. Mark it `// @ge-script`. If the function reaches a running system, take that system as the first parameter and mark it `@ge-context`. Add `@ge-engine-thread` or `@ge-any-thread` when the function may run off the main thread.
-3. Write the body in the module, in `Source/<Module>ScriptApi.cpp`.
+2. Mark it `// @ge-script`. If the function reaches a running system, take that system as the first parameter and mark it `@ge-context`, or let the body [ask the engine for it](../contributing/script-api-markers.mdx#the-facade-headers). Add `@ge-engine-thread` or `@ge-any-thread` when the function may run off the main thread.
+3. Write the body in the module, in `Source/<Module>ScriptApi.cpp`, or in `Engine/Source` when it asks the engine.
 4. Build. The build scans the headers and generates the native binding. A declaration the generators cannot emit fails the build with its file, its line and the fix.
 5. Build the `UpdateEngineApi` target, and commit the two files it rewrites with the header change: the description, `Engine/Scripting/engine-api/<Name>.json`, and the C# binding, `Managed/Scripting.Bindings/Generated/<Name>.g.cs`. `ComponentScannerTests` fails while either differs from a fresh scan.
 
@@ -23,8 +23,8 @@ namespace GameEngine::Input::Script
 
 /// Asks the host to hide the cursor and hold the pointer in the window, so the mouse steers
 /// the game. The request stays until UnlockPointer or the end of the session.
-// @ge-script @ge-context @ge-engine-thread
-void LockPointer(InputSystem& input);
+// @ge-script @ge-engine-thread
+void LockPointer();
 
 } // namespace GameEngine::Input::Script
 ```
@@ -41,7 +41,7 @@ Input.LockPointer();
 | `<build>/generated/scripting/<Name>.script.gen.cpp` and `.h` | no | One native function per marked function (the thunk), two per event, and the module's function table. |
 | `Managed/Scripting.Bindings/Generated/<Name>.g.cs` | yes | The C# enums, records, event handler delegates, the static class `<Name>` in `GameEngine.Scripting`, and its view of an entity, `entity.<Name>`: an extension property of `Entity` in the static class `<Name>EntityExtensions` of `GameEngine.Scripting`. |
 
-The thunk is what a script calls. Before it calls your function it checks the arguments, starts the engine in a process that has none (a `dotnet test` host), applies the thread rule, and gets the system from `ScriptContext` in `Engine/Source/Scripting/ScriptThunks.h`. A new `@ge-context` type needs one specialization there that returns the running system. The thunk catches every exception of your function. It never lets one cross into the script.
+The thunk is what a script calls. Before it calls your function it checks the arguments, starts the engine in a process that has none (a `dotnet test` host), applies the thread rule, and gets the system of a `@ge-context` function from `ScriptContext` in `Engine/Source/Scripting/ScriptThunks.h`. A new `@ge-context` type needs one specialization there that returns the running system. The thunk catches every exception of your function. It never lets one cross into the script.
 
 The function table carries the module's hash. A C# binding built from another description is refused when it binds the table, at its first call, with both hashes in the message. The usual cause is a changed `*ScriptApi.h` whose C# was not regenerated: build the `UpdateEngineApi` target and rebuild. Otherwise rebuild the engine and the managed assemblies from one source tree. On the web, each thunk is also a named export, `ge_<module>_<function>`.
 

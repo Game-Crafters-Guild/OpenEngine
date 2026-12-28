@@ -8,9 +8,11 @@ struct Vector3Int;
 
 namespace GameEngine::Engine::Renderer {
 
-// std140 layout shared by volumetric_clouds_march.frag (CloudParamsBlock) and
-// VolumetricCloudsParamsUploadNode. Scalar members only, so field order here
-// IS the GPU ABI — keep in lockstep with the shader block.
+// std140 layout shared by VolumetricCloudsParamsUploadNode and the blocks of
+// volumetric_clouds_params_fields.glsl (the march and the shadow), volumetric_clouds_resolve.frag and
+// volumetric_clouds_composite.frag. Scalars, then one vec4 on a 16-byte
+// boundary, so field order here IS the GPU ABI — keep in lockstep with the
+// three shader blocks.
 struct VolumetricCloudsParamsUBO
 {
     float radius = 0.0f;
@@ -42,7 +44,7 @@ struct VolumetricCloudsParamsUBO
     float darknessThreshold = 0.2f;
     float phaseForward = 0.83f;
     float phaseBack = 0.3f;
-    float phaseBase = 0.8f;
+    float phaseBase = 0.4f;
     float phaseFactor = 0.15f;
     float timeScale = 1.0f;
     float baseSpeed = 1.0f;
@@ -62,13 +64,19 @@ struct VolumetricCloudsParamsUBO
     float detailOriginX = 0.0f;
     float detailOriginY = 0.0f;
     float detailOriginZ = 0.0f;
+    float multipleScattering = 1.0f;
+    float skyLighting = 1.0f; // times the view's image-based light intensity; 0 = the view has none
+    float marchPhase = 0.0f; // 0 to 3: the pixel of each 2x2 block that this frame marches
+    float padding1 = 0.0f;
+    // xyz = the up along which the irradiance cube holds its sky, w unused.
+    float iblUp[4] = {0.0f, 1.0f, 0.0f, 0.0f};
 };
 
-static_assert(sizeof(VolumetricCloudsParamsUBO) == 192,
-              "VolumetricCloudsParamsUBO must be 192 bytes");
+static_assert(sizeof(VolumetricCloudsParamsUBO) == 224,
+              "VolumetricCloudsParamsUBO must be 224 bytes");
 
 /// Noise tiles per meter of the cloud shape volume at CloudScale 1. Mirror of kBaseScale in
-/// volumetric_clouds_march.frag.
+/// volumetric_clouds_density.glsl.
 inline constexpr float64 kVolumetricCloudsNoiseFrequency = 1.0 / 1000.0;
 
 void FillVolumetricCloudsParamsUBO(const struct PostProcessSettings& settings,

@@ -1,6 +1,6 @@
 // The script writes of the ECS ABI, with no CLR, against the engine's own registrations: ComponentType<T>.Set keeps
 // the engine's fields, refuses a component the engine owns and merges a queued write; GetComponentDefaults gives
-// the mirrors' default bytes.
+// the mirrors' default bytes. A name from a script is cut between characters.
 
 #include <gtest/gtest.h>
 
@@ -13,6 +13,7 @@
 #include "Components/ComponentRegistration.h"
 #include "Components/Rendering/MeshGPUData.h"
 #include "Components/Rendering/MeshRenderer.h"
+#include "Components/SceneEntityTag.h"
 #include "Components/Transform.h"
 #include "ECS/Component/ComponentFactory.h"
 #include "ECS/ECSTemplates.h"
@@ -102,13 +103,13 @@ TEST(ScriptComponentWriteAbi, KeepsThePlaybackStateTheAnimationSystemWritesOnARe
     HumanoidRetargeterComponent engine{};
     engine.SourceClipIndex = 4;
     engine.SourceSkeletonId = 9;
-    engine.ClipTimeSeconds = 1.5f;
+    engine.ClipAnchorSeconds = 1.5f;
     world.AddComponentImmediate(entity, engine);
 
     HumanoidRetargeterComponent script = engine;
     script.SourceClipIndex = 5;
     script.SourceSkeletonId = 12;
-    script.ClipTimeSeconds = 3.0f;
+    script.ClipAnchorSeconds = 3.0f;
     script.IKEnabled = false;
     ASSERT_EQ(GE_ECSABI_SetComponentBytesFromScript(HandleOf(&world), AbiEntity(entity),
                                                     GameEngine::ECS::GetComponentTypeId<HumanoidRetargeterComponent>(),
@@ -120,7 +121,7 @@ TEST(ScriptComponentWriteAbi, KeepsThePlaybackStateTheAnimationSystemWritesOnARe
     EXPECT_FALSE(written->IKEnabled) << "a field a script may write takes the script's value";
     EXPECT_EQ(written->SourceClipIndex, 4u) << "the clip index keeps the animation system's value";
     EXPECT_EQ(written->SourceSkeletonId, 9u) << "the source skeleton keeps the animation system's value";
-    EXPECT_EQ(written->ClipTimeSeconds, 1.5f) << "the clip time keeps the animation system's value";
+    EXPECT_EQ(written->ClipAnchorSeconds, 1.5f) << "the clip anchor keeps the engine's value";
 }
 
 TEST(ScriptComponentWriteAbi, AQueuedWriteMergesWithTheValueAtTheFlush)
@@ -191,6 +192,14 @@ TEST(ScriptComponentWriteAbi, TheRawByteWriteRefusesAComponentTheEngineOwnsAsThe
     const GameEngine::ECS::EntityHandle entity = world.CreateEntity();
     const GameEngine::Components::WorldTransform placed{};
     const GameEngine::Components::MeshGPUData slot{};
+    const GameEngine::Components::SceneEntityTag tag = GameEngine::Components::MakeSceneEntityTag("village.guard");
+
+    EXPECT_EQ(GE_ECSABI_SetComponentBytes(HandleOf(&world), AbiEntity(entity),
+                                          GameEngine::ECS::GetComponentTypeId<GameEngine::Components::SceneEntityTag>(),
+                                          reinterpret_cast<const uint8_t*>(&tag), sizeof(tag)),
+              GE_Result_InvalidArg);
+    EXPECT_NE(LastScriptError().find("cannot write SceneEntityTag"), std::string::npos) << LastScriptError();
+    EXPECT_FALSE(world.HasComponent<GameEngine::Components::SceneEntityTag>(entity));
 
     EXPECT_EQ(GE_ECSABI_SetComponentBytes(HandleOf(&world), AbiEntity(entity),
                                           GameEngine::ECS::GetComponentTypeId<GameEngine::Components::WorldTransform>(),
@@ -367,4 +376,24 @@ TEST(ScriptComponentWriteAbi, TransformBytesGetSetCycleAt300KmKeepsTheDoubles)
     EXPECT_EQ(transform->Position.X, far.X);
     EXPECT_EQ(transform->Position.Y, far.Y);
     EXPECT_EQ(transform->Position.Z, far.Z);
+}
+
+TEST(ScriptEntityNameAbi, ALongNameIsCutBetweenCharacters)
+{
+    World world(nullptr);
+    const std::string cut(62, 'a');
+    const std::string name = cut + "\xC3\xA9"; // a letter of two bytes ends at byte 64
+    GE_ECS_Entity created = 0;
+    const uint32_t bytes = static_cast<uint32_t>(name.size());
+    ASSERT_EQ(GE_ECSABI_CreateEmptyEntity(HandleOf(&world), name.data(), bytes, 0, &created), GE_Result_Ok);
+    const GameEngine::ECS::EntityHandle renamed = world.CreateEntity();
+    ASSERT_EQ(GE_ECSABI_SetName(HandleOf(&world), AbiEntity(renamed), name.data(), bytes), GE_Result_Ok);
+
+    for (const GE_ECS_Entity entity : {created, AbiEntity(renamed)})
+    {
+        char text[64] = {};
+        uint32_t length = 0;
+        ASSERT_EQ(GE_ECSABI_GetName(HandleOf(&world), entity, text, sizeof(text), &length), GE_Result_Ok);
+        EXPECT_EQ(std::string(text, length), cut);
+    }
 }

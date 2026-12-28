@@ -15,6 +15,7 @@
 #include "SceneView/SceneViewEvents.h"
 #include "SceneView/SceneViewProjection.h"
 #include "SceneView/SceneViewController.h"
+#include "Types/StringId.h"
 #include "UI/Controls/Label.h"
 #include "UI/StyleProperties.h"
 #include "UI/StyleUtil.h"
@@ -42,7 +43,7 @@ constexpr const char* kStyleAssetPath = "UI/controls/Markups/MarkupLabelOverlay.
 constexpr float kAnchorWidth = 240.0f;
 // The class of a pane's axis widget (ViewportRotationGizmo), a child of the viewport the
 // labels sit on, and the gap a pill keeps from it.
-constexpr const char* kAxisWidgetClass = "viewport-rotation-gizmo";
+constexpr StringId kAxisWidgetClass = "viewport-rotation-gizmo"_sid;
 constexpr float kReservedGap = 4.0f;
 
 bool InView(const Mathematics::Vector2& pixel, const SceneTools::ScenePointerEvent& view)
@@ -145,7 +146,7 @@ Mathematics::Rect AxisWidgetRect(const UIElement& viewport)
 {
     for (const std::unique_ptr<UIElement>& child : viewport.GetChildren())
     {
-        if (!child->HasClass(kAxisWidgetClass) || child->HasClass("hidden"))
+        if (!child->HasClass(kAxisWidgetClass) || child->HasClass("hidden"_sid))
             continue;
         return Mathematics::Rect{child->GetLayoutX() - viewport.GetLayoutX(), child->GetLayoutY() - viewport.GetLayoutY(),
                                  child->GetLayoutWidth(), child->GetLayoutHeight()};

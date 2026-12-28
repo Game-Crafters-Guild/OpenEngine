@@ -772,9 +772,9 @@ HRM_READY:
     {
         try
         {
-            if (!EnsureHotReloadTypeLoaded()) { Console.WriteLine("[CoreBridge] ❌ HRM type not loaded in LoadFromBytesCore"); DebugWrite("LoadFromBytesCore: HRM type not loaded"); return -3; }
-            if (s_miLoadFromBytes == null) { Console.WriteLine("[CoreBridge] ❌ s_miLoadFromBytes is null (LoadCompiledAssembly not found)"); DebugWrite("LoadFromBytesCore: s_miLoadFromBytes is null"); return -3; }
-            if (bytes == null || len == 0) { Console.WriteLine("[CoreBridge] ❌ LoadFromBytesCore got empty buffer"); DebugWrite("LoadFromBytesCore: empty buffer"); return -2; }
+            if (!EnsureHotReloadTypeLoaded()) { Console.WriteLine("[CoreBridge] HRM type not loaded in LoadFromBytesCore"); DebugWrite("LoadFromBytesCore: HRM type not loaded"); return -3; }
+            if (s_miLoadFromBytes == null) { Console.WriteLine("[CoreBridge] s_miLoadFromBytes is null (LoadCompiledAssembly not found)"); DebugWrite("LoadFromBytesCore: s_miLoadFromBytes is null"); return -3; }
+            if (bytes == null || len == 0) { Console.WriteLine("[CoreBridge] LoadFromBytesCore got empty buffer"); DebugWrite("LoadFromBytesCore: empty buffer"); return -2; }
             if (s_verbose) try { Console.WriteLine($"[CoreBridge] LoadFromBytesCore len={len}"); } catch { } if (s_verbose) DebugWrite($"LoadFromBytesCore: len={len}");
             var managed = new ReadOnlySpan<byte>(bytes, (int)len).ToArray();
             var result = s_miLoadFromBytes.Invoke(null, new object[] { managed });
@@ -793,7 +793,7 @@ HRM_READY:
                 else if (inner is System.BadImageFormatException) code = -202;
                 else if (inner is System.TypeLoadException) code = -203;
                 else if (inner is System.IO.FileNotFoundException) code = -204;
-                Console.WriteLine($"[CoreBridge] ❌ LoadFromBytesCore failed: {inner.GetType().Name}: {inner.Message} (code={code})");
+                Console.WriteLine($"[CoreBridge] LoadFromBytesCore failed: {inner.GetType().Name}: {inner.Message} (code={code})");
                 DebugWrite($"LoadFromBytesCore: exception {inner.GetType().Name}: {inner.Message} (code={code})");
                 return code;
             }
@@ -806,11 +806,11 @@ HRM_READY:
         try
         {
             if (!EnsureHotReloadTypeLoaded()) {
-                Console.WriteLine("[CoreBridge] ❌ HotReload type not found (EnsureHotReloadTypeLoaded failed)");
+                Console.WriteLine("[CoreBridge] HotReload type not found (EnsureHotReloadTypeLoaded failed)");
                 return -3;
             }
             if (s_miCall == null) {
-                Console.WriteLine("[CoreBridge] ❌ HotReloadManager.CallMethodInUserScripts method not found");
+                Console.WriteLine("[CoreBridge] HotReloadManager.CallMethodInUserScripts method not found");
                 return -3;
             }
             string raw = (methodNameUtf8 == null || len == 0) ? string.Empty : System.Text.Encoding.UTF8.GetString(methodNameUtf8, (int)len);
@@ -858,13 +858,13 @@ HRM_READY:
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[CoreBridge] ❌ Invoking HotReloadManager.CallMethodInUserScripts failed: {ex.GetType().Name}: {ex.Message}");
+                Console.WriteLine($"[CoreBridge] Invoking HotReloadManager.CallMethodInUserScripts failed: {ex.GetType().Name}: {ex.Message}");
                 return -1; // general/unexpected error
             }
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[CoreBridge] ❌ CallUserScriptsMethodCore wrapper failed: {ex.GetType().Name}: {ex.Message}");
+            Console.WriteLine($"[CoreBridge] CallUserScriptsMethodCore wrapper failed: {ex.GetType().Name}: {ex.Message}");
             return -1;
         }
     }
@@ -1062,7 +1062,7 @@ HRM_READY:
                 bool disableRedirect = false; try { disableRedirect = Environment.GetEnvironmentVariable("GE_DISABLE_CONSOLE_REDIRECT") == "1"; } catch { }
                 if (!disableRedirect)
                 {
-                    try { Console.SetOut(new EngineLogWriter()); Console.SetError(new EngineLogWriter()); } catch { }
+                    try { Console.SetOut(new EngineLogWriter(EngineLogWriter.kInfoLevel)); Console.SetError(new EngineLogWriter(EngineLogWriter.kErrorLevel)); } catch { }
                 }
                 if (!EnsureHotReloadTypeLoaded())
                 {
@@ -1493,7 +1493,7 @@ HRM_READY:
 		{
 			try
 			{
-				if (!EnsureHotReloadTypeLoaded()) { try { Console.WriteLine("[CoreBridge] ❌ EnsureHotReloadTypeLoaded returned false in InvokeInDomain"); } catch { } return -3; }
+				if (!EnsureHotReloadTypeLoaded()) { try { Console.WriteLine("[CoreBridge] EnsureHotReloadTypeLoaded returned false in InvokeInDomain"); } catch { } return -3; }
 				if (s_verbose) { try { Console.WriteLine($"[CoreBridge] HRM s_hotReloadType='{s_hotReloadType?.Assembly?.Location}'"); } catch { } }
 
 				try { DebugWrite($"InvokeInDomain: HRM loaded alcAsm='{s_hotReloadType?.Assembly?.Location}'"); } catch { }
@@ -1503,10 +1503,10 @@ HRM_READY:
 
 				try { DebugWrite($"InvokeInDomain: s_miCallInDomain null={(mi==null)}"); } catch { }
 
-				if (mi == null) { try { Console.WriteLine("[CoreBridge] ❌ HotReloadManager.CallMethodInDomain method not found"); } catch { } return -3; }
+				if (mi == null) { try { Console.WriteLine("[CoreBridge] HotReloadManager.CallMethodInDomain method not found"); } catch { } return -3; }
 
 				string method = (methodNameUtf8 == null || len == 0) ? string.Empty : System.Text.Encoding.UTF8.GetString(methodNameUtf8, (int)len);
-				if (s_verbose) { try { Console.WriteLine($"[CoreBridge] → HRM.CallMethodInDomain(domain={domain}, method='{method}')"); } catch { } }
+				if (s_verbose) { try { Console.WriteLine($"[CoreBridge] -> HRM.CallMethodInDomain(domain={domain}, method='{method}')"); } catch { } }
 				try { DebugWrite($"InvokeInDomain: method='{method}' domain={domain}"); } catch { }
 
 
@@ -1533,7 +1533,7 @@ HRM_READY:
 			}
 
 
-			catch (Exception ex) { try { Console.WriteLine($"[CoreBridge] ❌ InvokeInDomain failed: {ex.GetType().Name}: {ex.Message}"); } catch { } return -1; }
+			catch (Exception ex) { try { Console.WriteLine($"[CoreBridge] InvokeInDomain failed: {ex.GetType().Name}: {ex.Message}"); } catch { } return -1; }
 		}
 
 			/// <summary>

@@ -1,6 +1,7 @@
 #include "Scene/TerrainPicking.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 
@@ -38,7 +39,7 @@ struct PlanarPickBest
     bool Hit = false;
 };
 
-// Marches a pick past its first hit at most this many more times: each march after the first reads
+// Casts a pick again past its first hit at most this many times: each cast after the first reads
 // the finest page fetched under the previous hit, which can move the hit onto a neighboring page.
 constexpr uint32 kPickRefinements = 2;
 
@@ -64,33 +65,68 @@ bool ReadsCoarse(const TerrainECS::SurfaceHeightQuery& surface, const WorldPosit
            sample.Detail == TerrainECS::SurfaceHeightDetail::Coarse;
 }
 
-// Central-difference normal of `surface` at `point`, stepped at the terrain's own sample spacing
-// (`samplesPerMeter`). +Y wherever a tap has no height.
-Vector3 PickSurfaceNormal(const TerrainECS::SurfaceHeightQuery& surface, float32 samplesPerMeter,
-                          const WorldPosition& point)
+// The normal of a hit. Coarse: one of the heights it reads came from a coarser level than the terrain's finest.
+struct PickNormal
 {
-    const float32 step = 1.0f / std::clamp(samplesPerMeter, 0.05f, 20.0f);
-    float32 heightPlusX = 0.0f, heightMinusX = 0.0f, heightPlusZ = 0.0f, heightMinusZ = 0.0f;
-    if (!SamplePickHeight(surface, point, step, 0.0f, heightPlusX) ||
-        !SamplePickHeight(surface, point, -step, 0.0f, heightMinusX) ||
-        !SamplePickHeight(surface, point, 0.0f, step, heightPlusZ) ||
-        !SamplePickHeight(surface, point, 0.0f, -step, heightMinusZ))
-        return Vector3(0.0f, 1.0f, 0.0f);
-    // Heightfield y = h(x, z) has normal along (-dh/dx, 1, -dh/dz).
-    const float32 inverseSpan = 1.0f / (2.0f * step);
-    const Vector3 normal((heightMinusX - heightPlusX) * inverseSpan, 1.0f, (heightMinusZ - heightPlusZ) * inverseSpan);
-    return normal * (1.0f / std::sqrt(Vector3::Dot(normal, normal)));
+    Vector3 Normal{0.0f, 1.0f, 0.0f};
+    bool Coarse = false;
+};
+
+// Reads the height at `point`. Where it comes from a coarse page and `heights` is Finest, it loads the finest page
+// there, if there is one, and reads the height again. False where no page is on the CPU or `point` is off the footprint.
+bool ReadPickHeight(TerrainECS::TerrainService& service, const Components::Terrain& terrain,
+                    const Components::WorldTransform& worldTransform, TerrainPickHeights heights,
+                    const WorldPosition& point, TerrainECS::SurfaceHeightQuery& surface,
+                    TerrainECS::SurfaceHeightSample& out)
+{
+    if (!surface.SampleHeight(point, TerrainECS::SurfaceHeightPolicy::AcceptCoarse, out))
+        return false;
+    if (out.Detail == TerrainECS::SurfaceHeightDetail::Finest || heights == TerrainPickHeights::Loaded)
+        return true;
+    service.FetchFinestHeightPage(terrain, point);
+    surface = service.SurfaceQuery(terrain, worldTransform);
+    return surface.SampleHeight(point, TerrainECS::SurfaceHeightPolicy::AcceptCoarse, out);
 }
 
-// Marches `ray` against one planar terrain and keeps the hit in `best` when it is nearer.
-//
-// A paged terrain is marched on its CPU pages. Where the hit read a coarse page (no CPU window
-// reaches it), the finest page under the hit is fetched now (TerrainService::FetchFinestHeightPage:
-// one page's read and decode for the click) and the ray marched again, so a pick lands on the finest
-// height the terrain has, as far from the camera as it is.
+// The central-difference normal at `point`, from the heights one terrain sample away on +X, -X, +Z and -Z. Near a
+// page's edge they lie on the next page too. +Y where one of them has no height.
+PickNormal ReadPickNormal(TerrainECS::TerrainService& service, const Components::Terrain& terrain,
+                          const Components::WorldTransform& worldTransform, TerrainPickHeights heights,
+                          const WorldPosition& point, TerrainECS::SurfaceHeightQuery& surface)
+{
+    const float32 step = 1.0f / std::clamp(terrain.SamplesPerMeter, 0.05f, 20.0f);
+    const std::array<Vector3, 4> offsets{Vector3(step, 0.0f, 0.0f), Vector3(-step, 0.0f, 0.0f),
+                                         Vector3(0.0f, 0.0f, step), Vector3(0.0f, 0.0f, -step)};
+    std::array<float32, 4> heightAt{};
+    PickNormal result;
+    bool complete = true;
+    for (std::size_t i = 0; i < offsets.size(); ++i)
+    {
+        TerrainECS::SurfaceHeightSample sample;
+        if (!ReadPickHeight(service, terrain, worldTransform, heights, point + offsets[i], surface, sample))
+        {
+            complete = false;
+            continue;
+        }
+        heightAt[i] = static_cast<float32>(static_cast<float64>(sample.Height) - point.Y);
+        result.Coarse = result.Coarse || sample.Detail == TerrainECS::SurfaceHeightDetail::Coarse;
+    }
+    if (!complete)
+        return result;
+    // Heightfield y = h(x, z) has normal along (-dh/dx, 1, -dh/dz).
+    const float32 inverseSpan = 1.0f / (2.0f * step);
+    const Vector3 normal((heightAt[1] - heightAt[0]) * inverseSpan, 1.0f, (heightAt[3] - heightAt[2]) * inverseSpan);
+    result.Normal = normal * (1.0f / std::sqrt(Vector3::Dot(normal, normal)));
+    return result;
+}
+
+// Casts `ray` at one planar terrain on its CPU pages and keeps the hit in `best` when it is nearer.
+// Where the hit read a coarse page and `heights` is Finest, the finest page under it is fetched now
+// (TerrainService::FetchFinestHeightPage) and the ray cast again; the pages that the normal reads are fetched
+// too. With Loaded the hit keeps the coarse height.
 void PickPlanarTerrain(TerrainECS::TerrainService& service, const WorldRay& ray, ECS::EntityHandle entity,
                        const Components::Terrain& terrain, const Components::WorldTransform& worldTransform,
-                       PlanarPickBest& best)
+                       TerrainPickHeights heights, PlanarPickBest& best)
 {
     if (terrain.Domain != Components::TerrainDomain::Planar)
         return;
@@ -103,7 +139,7 @@ void PickPlanarTerrain(TerrainECS::TerrainService& service, const WorldRay& ray,
     // Terrain world AABB: XZ is the footprint; Y spans the range the field holds (HeightRange: a
     // modifier volume drives samples outside the nominal band and the renderer draws them there). A
     // small Y margin keeps a ray grazing the exact peak or trough from being clipped out by rounding.
-    // The marcher reach is this box regardless of size, so far-side hits on large terrains land.
+    // The ray's reach is this box regardless of size, so far-side hits on large terrains land.
     constexpr float32 kHeightMargin = 1.0f;
     float32 lowY = 0.0f;
     float32 highY = 0.0f;
@@ -113,7 +149,7 @@ void PickPlanarTerrain(TerrainECS::TerrainService& service, const WorldRay& ray,
                                highY + kHeightMargin,
                                surface.FootprintOriginZ() + static_cast<float64>(surface.FootprintSizeZ())};
 
-    // The march runs in the frame of the ray's origin: the ray starts at 0, and the box, each sample and
+    // The cast runs in the frame of the ray's origin: the ray starts at 0, and the box, each sample and
     // the hit are offsets from the origin. So far from the world origin it keeps the precision of its reach.
     const WorldPosition& origin = ray.Origin;
     const Mathematics::Ray3D originRay{Vector3{}, ray.Direction};
@@ -123,7 +159,7 @@ void PickPlanarTerrain(TerrainECS::TerrainService& service, const WorldRay& ray,
     float32 hitT = 0.0f;
     WorldPosition hitPoint{};
     bool coarse = false;
-    for (uint32 march = 0; march <= kPickRefinements; ++march)
+    for (uint32 cast = 0; cast <= kPickRefinements; ++cast)
     {
         const auto sampleHeight = [&surface, &origin](float32 offsetX, float32 offsetZ, float32& outY) {
             return SamplePickHeight(surface, origin, offsetX, offsetZ, outY);
@@ -133,17 +169,20 @@ void PickPlanarTerrain(TerrainECS::TerrainService& service, const WorldRay& ray,
             return;
         hitPoint = origin + hitOffset;
         coarse = ReadsCoarse(surface, hitPoint);
-        if (march == kPickRefinements || !coarse || !service.FetchFinestHeightPage(terrain, hitPoint))
+        if (cast == kPickRefinements || !coarse || heights == TerrainPickHeights::Loaded ||
+            !service.FetchFinestHeightPage(terrain, hitPoint))
             break;
         surface = service.SurfaceQuery(terrain, worldTransform);
     }
-    if (hitT >= best.Distance)
+    // The first terrain can answer at the pick's farthest distance; a later one must be nearer than the best.
+    if (best.Hit && hitT >= best.Distance)
         return;
+    const PickNormal normal = ReadPickNormal(service, terrain, worldTransform, heights, hitPoint, surface);
     best.Distance = hitT;
     best.Position = hitPoint;
-    best.Normal = PickSurfaceNormal(surface, terrain.SamplesPerMeter, hitPoint);
+    best.Normal = normal.Normal;
     best.Entity = entity;
-    best.CoarseHeight = coarse;
+    best.CoarseHeight = coarse || normal.Coarse;
     best.Hit = true;
 }
 
@@ -154,6 +193,7 @@ void PickPlanarTerrain(TerrainECS::TerrainService& service, const WorldRay& ray,
 bool RaycastPlanarTerrains(const WorldRay& ray,
                            GameEngine::ECS::World& world,
                            float32 maxDistance,
+                           TerrainPickHeights heights,
                            TerrainPickHit& outHit)
 {
     // The service owns the heightfields, so without it there is nothing planar to march.
@@ -164,9 +204,9 @@ bool RaycastPlanarTerrains(const WorldRay& ray,
     PlanarPickBest best;
     best.Distance = maxDistance;
     world.Query<ECS::Read<Components::Terrain>, ECS::Read<Components::WorldTransform>>().Each(
-        [terrainService, &ray, &best](ECS::EntityHandle entity, const Components::Terrain& terrain,
-                                      const Components::WorldTransform& worldTransform) {
-            PickPlanarTerrain(*terrainService, ray, entity, terrain, worldTransform, best);
+        [terrainService, &ray, heights, &best](ECS::EntityHandle entity, const Components::Terrain& terrain,
+                                               const Components::WorldTransform& worldTransform) {
+            PickPlanarTerrain(*terrainService, ray, entity, terrain, worldTransform, heights, best);
         });
     if (!best.Hit)
         return false;
@@ -245,6 +285,7 @@ float32 DrawnPlanetHeight::operator()(float32 dx, float32 dy, float32 dz)
 bool RaycastTerrain(const Mathematics::WorldRay& ray,
                     GameEngine::ECS::World& world,
                     float32 maxDistance,
+                    TerrainPickHeights heights,
                     TerrainPickHit& outHit)
 {
     bool    anyHit = false;
@@ -252,7 +293,7 @@ bool RaycastTerrain(const Mathematics::WorldRay& ray,
     TerrainPickHit best{};
     TerrainPickHit hit{};
 
-    if (RaycastPlanarTerrains(ray, world, bestT, hit))
+    if (RaycastPlanarTerrains(ray, world, bestT, heights, hit))
     {
         best   = hit;
         bestT  = hit.Distance;
